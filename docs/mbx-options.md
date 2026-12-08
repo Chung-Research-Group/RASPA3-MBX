@@ -1,0 +1,52 @@
+# MBX options
+
+## `simulation.json`
+
+Set these keys in the relevant entry of `Systems`. Defaults below assume a fresh run with no environment overrides. The minimum MBX input is `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same entry.
+
+| Potential and Monte Carlo | Default | Effect |
+| --- | --- | --- |
+| `UseMBX` | `false` | Use MBX for the guest molecules. Requires an MBX-enabled build. |
+| `MBXSettingsFile` | Required with `UseMBX` | MBX JSON file. Relative paths resolve from the directory containing `simulation.json`. |
+| `MBXMutualInduction` | `true` | Solve for mutually induced dipoles. Setting this to `false` selects a different potential with direct polarization only and precludes polarization blocks. |
+| `MBXDelayedAcceptance` | `true` | Screen eligible moves with the classical force field, then apply the MBX correction. Inner block moves and TMMC swaps use their own acceptance rules. |
+| `MBXCBMCBlockLength` | `0` | Zero selects per-move sampling. A positive integer groups that many **attempted molecular moves** into one proposal with a full-energy endpoint correction. Requires single-box Monte Carlo. |
+| `MBXBlockDuringEquilibration` | `false` | Also use the configured blocks during equilibration. |
+| `MBXBlockGuestEwald` | `false` | Use incremental permanent-charge Ewald sums inside a block for rigid CO₂ (bulk, or with a cached rigid framework field) or pure bulk rigid MB-pol water. The full endpoint energy corrects the reference. |
+| `MBXBlockWasteRecycling` | `false` | Average candidate and starting loadings and energies with their acceptance weights at production block endpoints. The sampled trajectory follows the usual accept/reject decisions. |
+| `TrackMBXInductionFraction` | `true` for positive block length, otherwise `false` | Report the signed induction fraction, `100 × Σ E_ind / Σ U_interaction`, from retained production configurations. |
+
+| Energy and field evaluation | Default | What is reused or calculated |
+| --- | --- | --- |
+| `MBXReuseStateEnergy` | `true` | Reuse a previously evaluated energy for a matching configuration, including species, coordinates, cell, framework and MBX settings. Full and reference energies have separate entries. |
+| `MBXCacheFrameworkField` | `false` | Store the reciprocal potential grid of a rigid, fixed-charge framework. Evaluate its potential and field at guest sites, including the real-space contribution. |
+| `MBXReuseFrameworkSiteFields` | `false` | With the framework cache, reuse the host potential and field at unchanged guest-site coordinates on supported paths. Guest-induced dipoles still respond to the full configuration. |
+| `MBXUseGPUPME` | `false` | Enable supported guest electrostatics on the GPU. The CUDA companion can offload reciprocal-space PME alone. See the process options below for full guest electrostatics and framework fields. Set this key again on restart. |
+
+| PME override | Electrostatics | Dispersion | Accepted values |
+| --- | --- | --- | --- |
+| Ewald splitting parameter | `MBXEwaldAlphaElectrostatics` | `MBXEwaldAlphaDispersion` | Positive, in Å⁻¹ |
+| Mesh density | `MBXGridDensityElectrostatics` | `MBXGridDensityDispersion` | Positive, in grid points per Å. Leave the corresponding `grid_fftdim_elec` or `grid_fftdim_disp` empty or unset in the MBX file. |
+| B-spline order | `MBXSplineOrderElectrostatics` | `MBXSplineOrderDispersion` | Integer ≥ 4 for electrostatics, ≥ 3 for dispersion |
+
+Omitted PME overrides inherit the MBX settings. A binary continuation keeps the saved PME values and mutual-induction model. [Restart and block options](mbx-cbmc-block.md#input-options)
+
+Two related system flags default to `false`. `PrintEnergyTerms` (alias `WriteEnergyLog`) writes accepted-move and conventional Widom energies. `ComputeZeroLoadingHeatOfAdsorption` enables the Widom estimator for a rigid test molecule in an empty, rigid framework at fixed volume with positive `WidomProbability`. [Input manual](manual/commands.md)
+
+## Process environment
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `MBX_GPU_ELECTROSTATICS` | `0` | With `MBXUseGPUPME`, enable real- and reciprocal-space guest electrostatics and the induced-dipole solver for supported water and CO₂ systems. |
+| `MBX_GPU_FRAMEWORK_FIELD` | `0` | With full GPU guest electrostatics and `MBXCacheFrameworkField`, evaluate the rigid framework potential and field at CO₂ sites on the GPU. |
+| `MBX_GPU_FULL_SETUP_REUSE` | `1` | Reuse compatible full-solver PME setup and site parameters. The solver uses the current coordinates at each evaluation. |
+| `MBX_DISPERSION_ENERGY_ONLY` | `0` | Use the CPU energy-only reciprocal dispersion routine for scalar MC energies in a prepared MBX build. |
+| `RASPA_MBX_GPU_DEVICE` | Automatic | Select the RASPA device backend with `metal`, `cuda` or `opencl`. |
+
+`RASPA_MBX_CBMC_BLOCK`, `RASPA_MBX_HOST_CACHE` and `RASPA_MBX_OLD_CACHE` are fallbacks for block length, framework-field caching and state-energy reuse, respectively. Explicit JSON values take precedence. `RASPA_MBX_STEPS_PER_CYCLE` overrides the production cycle length in attempted moves, independently of block length.
+
+Set `RASPA_MBX_CACHE_STATS=1` for cache and GPU counters, `RASPA_MBX_TRACE_BLOCKS=1` for block decisions, `MBX_DISPERSION_STATS=1` for dispersion plan reuse, or `MBX_GPU_PME_REUSE_STATS=1` for standalone CUDA mesh and parameter-transfer counters. [Supported GPU paths and examples](../src/raspakit/mbx/gpu-pme/README.md)
+
+## Build options
+
+The CMake defaults for `BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` and `BUILD_TESTING_MBX` are all `OFF`. Enable `BUILD_MBX` to build with MBX and `BUILD_MBX_GPU_PME` for GPU electrostatics support. An MBX build fetches the pinned library unless `MBX_ROOT` specifies an installation prefix or `RASPA_USE_SYSTEM_MBX` selects an installed library. The Linux `raspa-mbx` preset selects an installed MBX. `BUILD_TESTING_MBX` enables the MBX tests when the general test suite is disabled. [Installation](../INSTALLATION.md#optional-mbx-support)

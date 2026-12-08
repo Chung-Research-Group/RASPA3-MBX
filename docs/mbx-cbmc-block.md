@@ -4,6 +4,8 @@ Nested Monte Carlo groups a fixed number of attempted molecular moves into one p
 
 ## Input options
 
+See the [MBX option reference](mbx-options.md) for all system keys, defaults, GPU environment variables and build options.
+
 Set the keys in the MBX-enabled `Systems` entry of `simulation.json`. On a fresh run, `MBXReuseStateEnergy` is on by default. The other cache and block options are off by default, except where the table gives a different default.
 
 | System option | Effect |
