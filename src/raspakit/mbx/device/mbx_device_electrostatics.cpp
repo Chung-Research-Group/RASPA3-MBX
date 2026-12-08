@@ -206,6 +206,7 @@ struct Workspace
       if (backend == MBXDevice::Backend::OpenCL) source += "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n";
       source += "#define REAL double\n#define RL(x) x\n#define REAL_EPSILON 2.220446049250313e-16\n"
                 "#define REAL_HUGE 1.0e300\n#define REAL_TINY 1.0e-300\n#define REAL_EXP_RANGE 700.0\n"
+                "#define REAL_SERIES_LIMIT 0.5\n"
                 "#define REAL_NOT_A_NUMBER (sqrt(-1.0))\n";
       program = "mbx_electrostatics_double";
     }
@@ -213,6 +214,7 @@ struct Workspace
     {
       source += "#define REAL float\n#define RL(x) x##f\n#define REAL_EPSILON 1.1920929e-7f\n"
                 "#define REAL_HUGE 1.0e30f\n#define REAL_TINY 1.0e-30f\n#define REAL_EXP_RANGE 80.0f\n"
+                "#define REAL_SERIES_LIMIT 1.0f\n"
                 "#define REAL_NOT_A_NUMBER (sqrt(-1.0f))\n";
       program = "mbx_electrostatics_single";
     }
@@ -298,8 +300,9 @@ struct Workspace
   void launch(std::string_view name, std::span<const DeviceArg> arguments, std::size_t items)
   {
     const DeviceKernel k = kernel(name);
-    // (a context that can not tell the limit of a kernel answers 0)
-    const std::size_t group = std::max<std::size_t>(std::min(groupSize, context->maxGroupSize(k)), 1);
+    // (a context that can not tell the limit of a kernel answers 0: the size that was asked for is used then)
+    const std::size_t limit = context->maxGroupSize(k);
+    const std::size_t group = std::max<std::size_t>(limit ? std::min(groupSize, limit) : groupSize, 1);
     context->launch(k, arguments, (std::max<std::size_t>(items, 1) + group - 1) / group, group);
   }
 
@@ -486,6 +489,25 @@ Workspace& workspace()
 {
   if (!workspaceOfThread) workspaceOfThread = std::make_unique<Workspace>(resolveBackend());
   return *workspaceOfThread;
+}
+
+void releaseFramework(Workspace& ws)
+{
+  ws.framework = 0;
+  ws.frameworkMesh = {};
+  ws.frameworkPosition = {};
+  ws.frameworkCharge = {};
+}
+
+// The mesh and the charges of a framework on the device of this thread.
+void uploadFramework(Workspace& ws, const mbx_gpu_framework_field& framework)
+{
+  if (ws.framework == framework.id) return;
+  ws.framework = 0;
+  ws.uploadReals(ws.frameworkMesh, framework.mesh);
+  ws.uploadReals(ws.frameworkPosition, framework.positions);
+  ws.uploadReals(ws.frameworkCharge, framework.charges);
+  ws.framework = framework.id;
 }
 
 std::array<std::uint32_t, 3> meshDimensions(int a, int b, int c, int order)
@@ -677,7 +699,7 @@ void solve(const Model& model, int numberOfMolecules, const double* xyz, const d
       throw std::invalid_argument(std::format("invalid {} electrostatic parameters", model.name));
   }
   // (the pairs of a molecule are taken from the cut-off sphere of the others: it has to hold a molecule)
-  if (numberOfMolecules <= 0 || !(alpha > 0) || !(cutoff > 3.0) || !(acc > 0) || !(tolerance > 0) || maxiter <= 0 ||
+  if (numberOfMolecules <= 0 || !(alpha > 0) || !(cutoff > 3.0) || !(acc > 0) || !(gamma34 > 0) || !(tolerance > 0) || maxiter <= 0 ||
       order != splineOrder)
     throw std::invalid_argument(std::format("invalid {} electrostatic parameters", model.name));
   const std::size_t n = static_cast<std::size_t>(numberOfMolecules) * model.sitesPerMolecule;
@@ -713,7 +735,8 @@ void solve(const Model& model, int numberOfMolecules, const double* xyz, const d
   const double determinant = box[0] * (box[4] * box[8] - box[5] * box[7]) -
                              box[1] * (box[3] * box[8] - box[5] * box[6]) +
                              box[2] * (box[3] * box[7] - box[4] * box[6]);
-  if (!(determinant > 0)) throw std::invalid_argument("Invalid PME lattice determinant");
+  if (!isFiniteDouble(determinant) || !(determinant > 0))
+    throw std::invalid_argument("Invalid PME lattice determinant");
   double* inverse = cell.data() + 9;
   for (std::size_t i = 0; i < 3; ++i)
   {
@@ -727,7 +750,7 @@ void solve(const Model& model, int numberOfMolecules, const double* xyz, const d
   {
     const double inverseHeight =
         std::sqrt(inverse[k] * inverse[k] + inverse[k + 3] * inverse[k + 3] + inverse[k + 6] * inverse[k + 6]);
-    if (!(inverseHeight > 0 && 2 * cutoff * inverseHeight < 1))
+    if (!isFiniteDouble(inverseHeight) || !(inverseHeight > 0 && 2 * cutoff * inverseHeight < 1))
       throw std::invalid_argument(
           std::format("{} real-space cutoff reaches half a cell face separation", model.name));
   }
@@ -824,14 +847,7 @@ void solve(const Model& model, int numberOfMolecules, const double* xyz, const d
   if (model.framework)
   {
     const mbx_gpu_framework_field& framework = *model.framework;
-    if (ws.framework != framework.id)
-    {
-      ws.framework = 0;
-      ws.uploadReals(ws.frameworkMesh, framework.mesh);
-      ws.uploadReals(ws.frameworkPosition, framework.positions);
-      ws.uploadReals(ws.frameworkCharge, framework.charges);
-      ws.framework = framework.id;
-    }
+    uploadFramework(ws, framework);
     ws.reserveReals(ws.hostPhi, n);
     ws.reserveReals(ws.hostField, dims);
     // the splines of the sites on the mesh of the framework: those of the molecules, where the two meshes agree
@@ -1201,7 +1217,42 @@ extern "C"
     framework->cutoffSquared = cutoffSquared;
     framework->mesh.assign(grid, grid + points);
     framework->positions.assign(hostXyz, hostXyz + 3 * nhost);
+    // The charges in the cell at the origin, as the molecules are: a device in single precision has seven digits
+    // for a position, and loses those of the cells that a charge lies away on its distance to a site.
+    {
+      const double* a = lattice;
+      const double determinant = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) +
+                                 a[2] * (a[3] * a[7] - a[4] * a[6]);
+      if (!isFiniteDouble(determinant) || determinant == 0.0)
+        throw std::invalid_argument("invalid rigid-framework device field");
+      // (the lattice vectors are the rows: the fractional coordinate d of r is sum_c r_c inverse[3 c + d])
+      const std::array<double, 9> inverse{
+          (a[4] * a[8] - a[5] * a[7]) / determinant, (a[2] * a[7] - a[1] * a[8]) / determinant,
+          (a[1] * a[5] - a[2] * a[4]) / determinant, (a[5] * a[6] - a[3] * a[8]) / determinant,
+          (a[0] * a[8] - a[2] * a[6]) / determinant, (a[2] * a[3] - a[0] * a[5]) / determinant,
+          (a[3] * a[7] - a[4] * a[6]) / determinant, (a[1] * a[6] - a[0] * a[7]) / determinant,
+          (a[0] * a[4] - a[1] * a[3]) / determinant};
+      for (std::size_t host = 0; host < nhost; ++host)
+      {
+        double* r = framework->positions.data() + 3 * host;
+        double shift[3];
+        for (std::size_t d = 0; d < 3; ++d)
+          shift[d] = std::floor(r[0] * inverse[d] + r[1] * inverse[3 + d] + r[2] * inverse[6 + d]);
+        for (std::size_t c = 0; c < 3; ++c) r[c] -= shift[0] * a[c] + shift[1] * a[3 + c] + shift[2] * a[6 + c];
+      }
+    }
     framework->charges.assign(hostCharge, hostCharge + nhost);
+    // A framework that the device of this thread can not hold is not made (framework_field_cuda.h): the caller
+    // then samples it on the CPU. Found at the first evaluation, it would end the run.
+    try
+    {
+      uploadFramework(workspace(), *framework);
+    }
+    catch (const std::exception&)
+    {
+      if (workspaceOfThread) releaseFramework(*workspaceOfThread);
+      return nullptr;
+    }
     return framework.release();
   }
 
@@ -1209,7 +1260,9 @@ extern "C"
   {
     if (!framework) return;
     if (activeFramework == framework) activeFramework = nullptr;
-    // (an identifier is not given twice: what a thread still has of this framework on its device is not used again)
+    // (an identifier is not given twice: what another thread still has of this framework on its device is not used
+    // again, and goes with its workspace)
+    if (workspaceOfThread && workspaceOfThread->framework == framework->id) releaseFramework(*workspaceOfThread);
     delete framework;
   }
 
