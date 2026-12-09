@@ -147,7 +147,8 @@ struct GuestPMEScope
         (options.gpuInductionGeometryGuess && (!setGuess || !guessCalls || !fullCUDA)))
     {
       mbx_gpu_pme_set_enabled(previous);
-      throw std::invalid_argument("The experimental induction solver requires the corresponding full CUDA companion.");
+      throw std::invalid_argument(
+          "The requested MBX induction option requires a full CUDA companion with its solver extension.");
     }
     if (options.gpuInductionMolecularPCG)
     {
@@ -1088,12 +1089,14 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
   if (options.gpuInductionStreamOverlap || options.gpuInductionGeometryGuess)
   {
 #ifndef BUILD_MBX_GPU_PME
-    throw std::invalid_argument("Experimental induction options require CUDA.");
+    throw std::invalid_argument("MBX induction stream overlap and the molecular initial guess require CUDA.");
 #else
-    if (!options.gpuPME) throw std::invalid_argument("Experimental induction options require MBXUseGPUPME.");
+    if (!options.gpuPME)
+      throw std::invalid_argument("MBX induction stream overlap and the molecular initial guess require MBXUseGPUPME.");
     if (options.gpuInductionGeometryGuess &&
         (!options.gpuInductionMolecularPCG || !host.charges.empty() ||
-         (!configuration.xyz.empty() && (configuration.runs.size() != 1 || configuration.runs.front().monomer != "h2o"))))
+         (!configuration.xyz.empty() &&
+          (configuration.runs.size() != 1 || configuration.runs.front().monomer != "h2o"))))
       throw std::invalid_argument("The geometry initial guess requires bulk water with molecular PCG.");
 #endif
   }
@@ -1236,7 +1239,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
       hostContribution = 2.0 * slot.system.GetPermanentElectrostaticEnergyExternalFieldContribution();
 #ifdef BUILD_MBX_GPU_PME
     if ((guess && guessCalls() == guessBefore) || (overlap && overlapCalls() == overlapBefore))
-      throw std::runtime_error("Requested experimental CUDA induction path did not execute.");
+      throw std::runtime_error("The requested CUDA induction path did not execute.");
     if (molecularPCG && molecularPCGCalls() == pcgBefore)
       throw std::runtime_error("MBXGPUInductionMolecularPCG could not solve the requested configuration on CUDA");
     statistics.gpuPMECalls += mbx_gpu_pme_call_count() - callsBefore;

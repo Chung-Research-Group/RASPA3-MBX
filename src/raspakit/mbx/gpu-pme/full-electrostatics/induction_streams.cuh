@@ -66,14 +66,20 @@ public:
             ++concurrent_;
             checkCuda(cudaEventRecord(scaled_,nullptr),"record scaled SCF vector");
             checkCuda(cudaStreamWaitEvent(real_,scaled_,0),"wait for scaled SCF vector");
-            stamp(1,real_);real(real_);stamp(2,real_);
-            checkCuda(cudaEventRecord(realDone_,real_),"record real induction field");
-            stamp(3);reciprocal();stamp(4);
-            checkCuda(cudaStreamWaitEvent(nullptr,realDone_,0),"join induction field branches");
-            // The first mark on the critical path cannot be used as the start of combine:
-            // reciprocal or real may complete last. Subtract the later endpoint below.
-            combine();
-            ++mbx_gpu::inductionStreamOverlapCalls;
+            try {
+                stamp(1,real_);real(real_);stamp(2,real_);
+                checkCuda(cudaEventRecord(realDone_,real_),"record real induction field");
+                stamp(3);reciprocal();stamp(4);
+                checkCuda(cudaStreamWaitEvent(nullptr,realDone_,0),"join induction field branches");
+                // The first mark on the critical path cannot be used as the start of combine:
+                // reciprocal or real may complete last. Subtract the later endpoint below.
+                combine();
+                ++mbx_gpu::inductionStreamOverlapCalls;
+            } catch (...) {
+                // An exception before the join must release workspace buffers only after their last read.
+                cudaStreamSynchronize(real_);
+                throw;
+            }
         } else {
             ++serial_;
             stamp(3);reciprocal();stamp(4);stamp(1);fused();stamp(2);

@@ -1836,6 +1836,8 @@ reported separately at the end of the simulation.
     set `MBX_GPU_FRAMEWORK_FIELD=1` to evaluate the framework potential and field at CO₂ sites on the GPU
     (default: CPU). See the [supported paths and examples](../../src/raspakit/mbx/gpu-pme/).
 
+See the [GPU mutual induction inputs](../mbx-cbmc-block.md#gpu-mutual-induction) for the optional overlapping CUDA streams (`MBXGPUInductionStreamOverlap`) and the molecular initial guess for water (`MBXGPUInductionGeometryGuess`). Both default to `false`.
+
 -   `"MBXSettingsFile" : string`\
     Path to the MBX JSON settings file. It is required when `"UseMBX"` is
     `true`; relative paths are resolved from the directory containing
