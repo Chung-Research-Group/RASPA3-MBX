@@ -736,7 +736,7 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
       const auto oldCount = slot.waterTrimers.oldTermsReused;
       const auto newCount = slot.waterTrimers.newTermsEvaluated;
       const auto energy =
-          slot.waterTrimers.evaluate(mbx, engine.statistics.waterTrimerUpdates, engine.statistics.waterTrimerRebuilds, slot.gpuWaterTrimers);
+          slot.waterTrimers.evaluate(mbx, engine.statistics.waterTrimerUpdates, engine.statistics.waterTrimerRebuilds, slot.gpuWaterTrimers, slot.waterTrimerIncidentList, slot.gpuWaterTrimerParallelPIP);
       engine.statistics.waterTrimerOldTerms += slot.waterTrimers.oldTermsReused - oldCount;
       engine.statistics.waterTrimerNewTerms += slot.waterTrimers.newTermsEvaluated - newCount;
       return energy;
