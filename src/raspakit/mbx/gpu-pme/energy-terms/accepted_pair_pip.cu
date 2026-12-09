@@ -277,66 +277,82 @@ __global__ void initialRows(int n, int stride, const double* ledger, double* row
   }
 }
 
-// Each block builds and reduces one row. The old slot is read-only, so an insertion,
- // deletion or rejected trial never invalidates another cached configuration.
-__global__ void changedRows(int n, int previous, int removed, int added, int species, double cutoff2,
-                            const double* oldXyz, const double* moved, const double* oldLedger,
-                            const double* box, const double* inverse, double* newXyz,
-                            double* ledger, double* rows, int* members)
+// Prepare all changed-pair PIPs in contiguous warps. The N*N ledger copy and
+// reduction run separately so unchanged entries do not pay the PIP register cost.
+__global__ void patchIncidentPairs(int n, int removed, int added, int species, double cutoff2,
+    const double* oldXyz, const double* moved, const double* box, const double* inverse,
+    double* xyz, double* patch, int* flags, unsigned int* finished, int* members)
 {
-  const int i = blockIdx.x, lane = threadIdx.x;
-  const int pi = oldId(i, removed, added);
-  const double* ai = pi < 0 ? moved : oldXyz + 9*size_t(pi);
-  if (lane < 9) newXyz[9*size_t(i)+lane] = ai[lane];
-  __shared__ int count[2];
-  __shared__ double sums[128], magnitudes[128];
-  if (lane < 2) count[lane] = 0;
-  if (members && i == added && lane == 0) members[i] = 0;
+  const int j=blockIdx.x*blockDim.x + threadIdx.x;
+  __shared__ int cutoffStatus[2];
+  if (threadIdx.x < 2) cutoffStatus[threadIdx.x]=0;
+  if (j==0) *finished=0;
   __syncthreads();
-  double sum=0.0, magnitude=0.0;
-  for (int j=lane; j<n; j+=128)
+  bool included=false;
+  if (j<n)
+  {
+    const int prev=oldId(j,removed,added);
+    const double* site=prev<0 ? moved : oldXyz+9*size_t(prev);
+    for (int k=0;k<9;++k) xyz[9*size_t(j)+k]=site[k];
+    double value=0.0;
+    if (added>=0 && j!=added)
+    {
+      // Match the canonical order of the pair-table indices.
+      const double* a=j<added ? site : moved;
+      const double* b=j<added ? moved : site;
+      included=inRangeAt(a,b,box,inverse,cutoff2,cutoffStatus);
+      if (included) value=dimerAt(a,b,species,box,inverse);
+    }
+    patch[j]=value;
+    if (members) members[j]=int(included);
+  }
+  __syncthreads();
+  if (j<n) flags[j]=int(included) | (cutoffStatus[1] ? 2 : 0);
+}
+
+__global__ void commitDimerRows(int n, int previous, int removed, int added,
+    const double* oldLedger, const double* patch, const int* flags, double* ledger,
+    volatile double* rows, double* result, unsigned int* finished)
+{
+  const int i=blockIdx.x,lane=threadIdx.x,pi=oldId(i,removed,added);
+  __shared__ double values[128],mags[128];
+  __shared__ bool last;
+  double sum=0.0,mag=0.0;
+  for (int j=lane;j<n;j+=128)
   {
     double value=0.0;
-    if (j>i)
+    if (i<j)
     {
       const int pj=oldId(j,removed,added);
-      if (pi>=0 && pj>=0) value=oldLedger[size_t(pi)*previous+pj];
-      else
-      {
-        const double* aj=pj<0 ? moved : oldXyz+9*size_t(pj);
-        const bool use=inRangeAt(ai,aj,box,inverse,cutoff2,count);
-        if (members) members[i==added ? j : i]=int(use);
-        if (use)
-        {
-          value=dimerAt(ai,aj,species,box,inverse);
-          atomicAdd(count,1);
-        }
-      }
+      value=pi<0 ? patch[j] : pj<0 ? patch[i] : oldLedger[size_t(pi)*previous+pj];
     }
     ledger[size_t(i)*n+j]=value;
     sum+=value;
-    magnitude+=fabs(value);
+    mag+=fabs(value);
   }
-  sums[lane]=sum; magnitudes[lane]=magnitude;
+  values[lane]=sum;
+  mags[lane]=mag;
   __syncthreads();
-  for (int d=64; d; d/=2)
+  for (int d=64;d;d/=2)
   {
-    if (lane<d) { sums[lane]+=sums[lane+d]; magnitudes[lane]+=magnitudes[lane+d]; }
+    if (lane<d) { values[lane]+=values[lane+d]; mags[lane]+=mags[lane+d]; }
     __syncthreads();
   }
-  if (!lane)
+  if (lane==0)
   {
-    rows[i]=sums[0]; rows[n+i]=magnitudes[0];
-    rows[2*n+i]=count[0]; rows[3*n+i]=count[1];
+    rows[i]=values[0]; rows[n+i]=mags[0];
+    // Make both partials visible before this block signals completion.
+    __threadfence();
+    last=atomicInc(finished,n-1)==unsigned(n-1);
   }
-}
-
-__global__ void finishChangedRows(int n,const double* rows,double* out)
-{
-  const int field=threadIdx.x;
-  double value=0.0;
-  for (int i=0;i<n;++i) value+=rows[size_t(field)*n+i];
-  out[field]=value;
+  __syncthreads();
+  if (last && lane<4)
+  {
+    double value=0.0;
+    for (int j=0;j<n;++j)
+      value+=lane<2 ? rows[size_t(lane)*n+j] : double((flags[j]>>(lane-2))&1);
+    result[lane]=value;
+  }
 }
 }  // namespace pp
 extern "C" void* raspa_pair_pip_create() { return new (std::nothrow) pp::Workspace; }
@@ -402,16 +418,22 @@ extern "C" int raspa_pair_pip_evaluate_v2(void* opaque, int water, int slot, int
     w.geometry = true;
   }
   const bool local = base >= 0;
-  if (deviceList == 3 && local && !incremental)
+  if (deviceList == 3 && local && !incremental && n > 0)
   {
     target.energy.reserve(size_t(n)*n);
     w.row.reserve(size_t(4)*n);
     w.result.reserve(4);
     if (added >= 0) w.moved.upload(xyz,9);
     if (members) w.members.reserve(n);
-    pp::changedRows<<<n,128>>>(n,prev,removed,added,water,cutoff*cutoff,w.slot[base].xyz.p,w.moved.p,
-      w.slot[base].energy.p,w.box.p,w.inv.p,target.xyz.p,target.energy.p,w.row.p,members ? w.members.p : nullptr);
-    pp::finishChangedRows<<<1,4>>>(n,w.row.p,w.result.p);
+    w.keys.reserve(n);
+    w.count.reserve(1);
+    auto* finished=reinterpret_cast<unsigned int*>(w.count.p);
+    double* patch=w.row.p+2*size_t(n);
+    pp::patchIncidentPairs<<<(n+31)/32,32>>>(n,removed,added,water,cutoff*cutoff,
+      w.slot[base].xyz.p,w.moved.p,w.box.p,w.inv.p,target.xyz.p,patch,w.keys.p,finished,
+      members ? w.members.p : nullptr);
+    pp::commitDimerRows<<<n,128>>>(n,prev,removed,added,w.slot[base].energy.p,patch,w.keys.p,
+      target.energy.p,w.row.p,w.result.p,finished);
     pp::checkCuda(cudaGetLastError(),"launch changed dimer rows");
     double summary[4]{};
     pp::checkCuda(cudaMemcpy(summary,w.result.p,sizeof(summary),cudaMemcpyDeviceToHost),"read dimer rows");
