@@ -28,10 +28,12 @@ struct CBMCProfile
   using Clock = std::chrono::steady_clock;
   std::size_t batches{}, trials{};
   double pack{}, device[3]{}, unpack{};
+  std::size_t frameworkHits{}, frameworkMisses{};
   ~CBMCProfile()
   {
     if (batches) std::fprintf(stderr, "RASPA_CBMC_PROFILE batches=%zu trials=%zu host_pack_s=%.9f upload_s=%.9f gpu_score_s=%.9f readback_s=%.9f host_unpack_s=%.9f\n",
                               batches,trials,pack,device[0],device[1],device[2],unpack);
+    if (batches) std::fprintf(stderr,"RASPA_CBMC_HOST_FRAMEWORK hits=%zu misses=%zu\n",frameworkHits,frameworkMisses);
   }
 };
 
@@ -65,14 +67,37 @@ bool gpuTrialPairs(const CBMC::GrowContext& context, const Component& component,
     return true;
   };
   thread_local std::vector<Site> framework, guests, candidates;
-  framework.clear(); guests.clear(); candidates.clear();
+  // Packed sites depend on the complete input atom values and on type-range eligibility.
+  thread_local std::vector<std::byte> frameworkSnapshot;
+  thread_local std::size_t frameworkTypes{};
+  guests.clear(); candidates.clear();
   for (auto set : sets)
   {
     if (set.size()!=sets.front().size()) return false;
     for (const Atom& a : set)
       if (readsFrameworkGrid(context,a) || !pack(a,candidates)) return false;
   }
-  for (const Atom& a : context.frameworkAtoms) if (!pack(a,framework)) return false;
+  static_assert(std::is_trivially_copyable_v<Atom>);
+  const auto frameworkBytes = std::as_bytes(std::span<const Atom>(context.frameworkAtoms));
+  const bool reuseFramework = ff.gpuCBMCReusePacking && frameworkTypes == ff.numberOfPseudoAtoms &&
+                              frameworkSnapshot.size() == frameworkBytes.size() &&
+                              (frameworkBytes.empty() ||
+                               std::memcmp(frameworkSnapshot.data(), frameworkBytes.data(), frameworkBytes.size()) == 0);
+  if (!reuseFramework)
+  {
+    // Invalidate before packing: an ineligible trial or a partial failure must not publish its entries.
+    frameworkTypes = 0;
+    frameworkSnapshot.clear();
+    framework.clear();
+    for (const Atom& a : context.frameworkAtoms) if (!pack(a,framework)) return false;
+    if (ff.gpuCBMCReusePacking)
+    {
+      frameworkSnapshot.resize(frameworkBytes.size());
+      if (!frameworkBytes.empty())
+        std::memcpy(frameworkSnapshot.data(),frameworkBytes.data(),frameworkBytes.size());
+      frameworkTypes = ff.numberOfPseudoAtoms;
+    }
+  }
   for (const Atom& a : inputGuests) if (!pack(a,guests)) return false;
 
   thread_local std::vector<Potential> potentials;
@@ -93,8 +118,8 @@ bool gpuTrialPairs(const CBMC::GrowContext& context, const Component& component,
   const auto& a=box.cell;
   const auto& b=box.inverseCell;
   const auto& t=ff.ewaldRealSpaceTable;
-  const bool table=ff.useCharge && t.alpha==ff.EwaldAlpha && !t.coefficients.empty();
-  if (table && t.coefficients.size()>static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
+  const bool table=ff.useCharge && t.alpha==ff.EwaldAlpha && !t.coefficientValues().empty();
+  if (table && t.coefficientValues().size()>static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
   const Settings settings{
       {a.m11,a.m12,a.m13,a.m21,a.m22,a.m23,a.m31,a.m32,a.m33},
       {b.m11,b.m12,b.m13,b.m21,b.m22,b.m23,b.m31,b.m32,b.m33},
@@ -107,13 +132,15 @@ bool gpuTrialPairs(const CBMC::GrowContext& context, const Component& component,
   results.resize(sets.size());
   const auto packed = timed ? CBMCProfile::Clock::now() : CBMCProfile::Clock::time_point{};
   double phaseSeconds[3]{};
-  if (!raspa_device_cbmc_pairs_buffered(&settings,framework.data(),static_cast<int>(framework.size()),
+  if (!raspa_device_cbmc_pairs_cached(&settings,framework.data(),static_cast<int>(framework.size()),
                             guests.data(),static_cast<int>(guests.size()),candidates.data(),static_cast<int>(sets.size()),
-                            static_cast<int>(sets.front().size()),potentials.data(),t.coefficients.data(),
-                            table ? static_cast<int>(t.coefficients.size()) : 0,results.data(),ff.mbxGPUCBMCResidentGuests,
-                            context.acceptedGuestOwner, timed ? phaseSeconds : nullptr, ff.mbxGPUCBMCBufferedTransfers)) return false;
+                            static_cast<int>(sets.front().size()),potentials.data(),t.coefficientValues().data(),
+                            table ? static_cast<int>(t.coefficientValues().size()) : 0,results.data(),ff.mbxGPUCBMCResidentGuests,
+                            context.acceptedGuestOwner, timed ? phaseSeconds : nullptr, ff.mbxGPUCBMCBufferedTransfers,
+                            ff.gpuCBMCReusePacking && table ? t.coefficientVersion() : 0)) return false;
   if (timed)
   {
+    if (reuseFramework) ++profile.frameworkHits; else ++profile.frameworkMisses;
     profile.pack += std::chrono::duration<double>(packed - tick).count();
     for (int i=0;i<3;++i) profile.device[i] += phaseSeconds[i];
     tick = CBMCProfile::Clock::now();

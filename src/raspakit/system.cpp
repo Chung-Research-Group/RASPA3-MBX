@@ -2028,6 +2028,11 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
                                    .gpuInductionGraph = mbxMCAcceleration.gpuInductionGraph,
                                    .gpuInductionPollInterval = mbxMCAcceleration.gpuInductionPollInterval,
                                    .gpuWaterTrimers = mbxMCAcceleration.gpuWaterTrimers,
+                             .gpuInductionGraphReuse = mbxMCAcceleration.gpuInductionGraphReuse,
+                             .waterTrimerIncidentList = mbxMCAcceleration.waterTrimerIncidentList,
+                             .gpuWaterTrimerParallelPIP = mbxMCAcceleration.gpuWaterTrimerParallelPIP,
+                             .gpuFusedDimerRows = mbxMCAcceleration.gpuFusedDimerRows,
+                             .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                                    .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
                                    .gpuInductionBatchedChecks = mbxMCAcceleration.gpuInductionBatchedChecks,
                                    .gpuCO2SplineReuse = mbxMCAcceleration.gpuCO2SplineReuse};
@@ -2077,6 +2082,11 @@ double System::mbxEnergy(std::size_t component, std::optional<std::size_t> repla
                              .gpuInductionGraph = mbxMCAcceleration.gpuInductionGraph,
                              .gpuInductionPollInterval = mbxMCAcceleration.gpuInductionPollInterval,
                              .gpuWaterTrimers = mbxMCAcceleration.gpuWaterTrimers,
+                             .gpuInductionGraphReuse = mbxMCAcceleration.gpuInductionGraphReuse,
+                             .waterTrimerIncidentList = mbxMCAcceleration.waterTrimerIncidentList,
+                             .gpuWaterTrimerParallelPIP = mbxMCAcceleration.gpuWaterTrimerParallelPIP,
+                             .gpuFusedDimerRows = mbxMCAcceleration.gpuFusedDimerRows,
+                             .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                              .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
                              .gpuInductionBatchedChecks = mbxMCAcceleration.gpuInductionBatchedChecks,
                              .gpuCO2SplineReuse = mbxMCAcceleration.gpuCO2SplineReuse};
@@ -4020,6 +4030,13 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.mbxMCAcceleration.gpuInductionPollInterval;
   archive << s.mbxMCAcceleration.gpuWaterTrimers;
   archive << s.forceField.mbxGPUCBMCBufferedTransfers;
+  archive << s.mbxMCAcceleration.gpuInductionGraphReuse;
+  archive << s.mbxMCAcceleration.waterTrimerIncidentList;
+  archive << s.mbxMCAcceleration.gpuWaterTrimerParallelPIP;
+  archive << s.mbxMCAcceleration.gpuFusedDimerRows;
+  archive << s.mbxMCAcceleration.localMonomerEnergy;
+  archive << s.mbxMCAcceleration.gpuFrameworkPairDifference;
+  archive << s.mbxMCAcceleration.gpuCBMCReusePacking;
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -4359,6 +4376,25 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
     archive >> s.mbxMCAcceleration.gpuWaterTrimers;
     archive >> s.forceField.mbxGPUCBMCBufferedTransfers;
   }
+  s.mbxMCAcceleration.gpuInductionGraphReuse = false;
+  s.mbxMCAcceleration.waterTrimerIncidentList = false;
+  s.mbxMCAcceleration.gpuWaterTrimerParallelPIP = false;
+  s.mbxMCAcceleration.gpuFusedDimerRows = false;
+  s.mbxMCAcceleration.localMonomerEnergy = false;
+  s.mbxMCAcceleration.gpuFrameworkPairDifference = false;
+  s.mbxMCAcceleration.gpuCBMCReusePacking = false;
+  if (versionNumber >= 12)
+  {
+    archive >> s.mbxMCAcceleration.gpuInductionGraphReuse;
+    archive >> s.mbxMCAcceleration.waterTrimerIncidentList;
+    archive >> s.mbxMCAcceleration.gpuWaterTrimerParallelPIP;
+    archive >> s.mbxMCAcceleration.gpuFusedDimerRows;
+    archive >> s.mbxMCAcceleration.localMonomerEnergy;
+    archive >> s.mbxMCAcceleration.gpuFrameworkPairDifference;
+    archive >> s.mbxMCAcceleration.gpuCBMCReusePacking;
+  }
+  s.forceField.gpuFrameworkPairDifference = s.mbxMCAcceleration.gpuFrameworkPairDifference;
+  s.forceField.gpuCBMCReusePacking = s.mbxMCAcceleration.gpuCBMCReusePacking;
   s.forceField.mbxProfileCBMC = s.mbxMCAcceleration.profileCBMC;
   // the kept MBX systems and energies belong to the state that was replaced
   s.mbx.clear();

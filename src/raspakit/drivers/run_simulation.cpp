@@ -144,6 +144,22 @@ void runSimulation(InputReader& inputReader)
           system.mbxMCAcceleration.gpuInductionGraph = savedPairOptions.gpuInductionGraph;
         if (!options.mc.requested.contains("MBXGPUInductionPollInterval"))
           system.mbxMCAcceleration.gpuInductionPollInterval = savedPairOptions.gpuInductionPollInterval;
+        if (!options.mc.requested.contains("MBXGPUInductionGraphReuse"))
+          system.mbxMCAcceleration.gpuInductionGraphReuse = savedPairOptions.gpuInductionGraphReuse;
+        if (!options.mc.requested.contains("MBXWaterTrimerIncidentList"))
+          system.mbxMCAcceleration.waterTrimerIncidentList = savedPairOptions.waterTrimerIncidentList;
+        if (!options.mc.requested.contains("MBXGPUWaterTrimerParallelPIP"))
+          system.mbxMCAcceleration.gpuWaterTrimerParallelPIP = savedPairOptions.gpuWaterTrimerParallelPIP;
+        if (!options.mc.requested.contains("MBXGPUFusedDimerRows"))
+          system.mbxMCAcceleration.gpuFusedDimerRows = savedPairOptions.gpuFusedDimerRows;
+        if (!options.mc.requested.contains("MBXLocalMonomerEnergy"))
+          system.mbxMCAcceleration.localMonomerEnergy = savedPairOptions.localMonomerEnergy;
+        if (!options.mc.requested.contains("MBXGPUFrameworkPairDifference"))
+          system.mbxMCAcceleration.gpuFrameworkPairDifference = savedPairOptions.gpuFrameworkPairDifference;
+        if (!options.mc.requested.contains("MBXGPUCBMCReusePacking"))
+          system.mbxMCAcceleration.gpuCBMCReusePacking = savedPairOptions.gpuCBMCReusePacking;
+        system.forceField.gpuFrameworkPairDifference = system.mbxMCAcceleration.gpuFrameworkPairDifference;
+        system.forceField.gpuCBMCReusePacking = system.mbxMCAcceleration.gpuCBMCReusePacking;
         if (!options.mc.requested.contains("MBXGPUWaterTrimers"))
           system.mbxMCAcceleration.gpuWaterTrimers = savedPairOptions.gpuWaterTrimers;
         if ((system.mbxMCAcceleration.gpuInductionGraph || system.mbxMCAcceleration.gpuInductionPollInterval) &&

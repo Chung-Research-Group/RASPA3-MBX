@@ -41,11 +41,18 @@ export struct EwaldRealSpaceTable
   /// The Hermite cubic of interval k in t = (rr - node_k) / spacing as u = ((a t + b) t + c) t + d, stored as
   /// (a, b, c, d) at coefficients[4 k .. 4 k + 3]; one entry per node (the interval starting at it), so an index
   /// up to value.size() - 2 is valid, as with 'interpolate'.
+ private:
   std::vector<double> coefficients{};
+  std::uint64_t version_{};
+ public:
+  std::span<const double> coefficientValues() const { return coefficients; }
+  std::uint64_t coefficientVersion() const { return version_; }
 
   void build(double alphaValue, double rMaxValue, double spacingValue = defaultSpacing,
              std::size_t maximumIntervals = defaultMaximumIntervals)
   {
+    static std::atomic<std::uint64_t> nextVersion{1};
+    version_ = nextVersion.fetch_add(1, std::memory_order_relaxed);
     alpha = alphaValue;
     rrMin = 1.0;
     spacing = spacingValue;

@@ -125,12 +125,17 @@ export struct MBXEngine
     bool gpuInductionGraph{};
     int gpuInductionPollInterval{};
     bool gpuWaterTrimers{};
+    bool gpuInductionGraphReuse{};
+    bool waterTrimerIncidentList{};
+    bool gpuWaterTrimerParallelPIP{};
+    bool gpuFusedDimerRows{};
+    bool localMonomerEnergy{};
     bool gpuWaterPairTensorReuse{};
     bool gpuInductionBatchedChecks{};
     std::optional<bool> gpuCO2SplineReuse;
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
-    using LocalEnergyModes = std::array<bool, 27>;
+    using LocalEnergyModes = std::array<bool, 32>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -158,6 +163,11 @@ export struct MBXEngine
                         gpuInductionPollInterval == 1,
                         gpuInductionPollInterval == 2,
                         gpuWaterTrimers,
+                        gpuInductionGraphReuse,
+                        waterTrimerIncidentList,
+                        gpuWaterTrimerParallelPIP,
+                        gpuFusedDimerRows,
+                        localMonomerEnergy,
                         gpuWaterPairTensorReuse,
                         gpuInductionBatchedChecks};
     }

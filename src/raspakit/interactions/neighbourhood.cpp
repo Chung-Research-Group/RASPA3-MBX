@@ -611,7 +611,7 @@ template <Images Mode>
   constexpr double paddingId = static_cast<double>(paddingMoleculeId);
 
   const EwaldRealSpaceTable& table = forceField.ewaldRealSpaceTable;
-  const double* __restrict tableCoefficients = table.coefficients.data();
+  const double* __restrict tableCoefficients = table.coefficientValues().data();
   const double tableInverseSpacing = table.inverseSpacing;
   const double tableRRMin = table.rrMin;
   const double tableMaximumPosition = static_cast<double>(table.value.size() >= 2 ? table.value.size() - 2 : 0);
@@ -969,7 +969,7 @@ std::optional<RunningEnergy> evaluateKeptRecords(const ForceField& forceField, c
     }
 
     const EwaldRealSpaceTable& table = forceField.ewaldRealSpaceTable;
-    const double* __restrict tableCoefficients = table.coefficients.data();
+    const double* __restrict tableCoefficients = table.coefficientValues().data();
     const double tableInverseSpacing = table.inverseSpacing;
     const double tableRRMin = table.rrMin;
     const double tableMaximumPosition = static_cast<double>(table.value.size() >= 2 ? table.value.size() - 2 : 0);

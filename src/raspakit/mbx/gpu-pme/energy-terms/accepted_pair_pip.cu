@@ -51,9 +51,8 @@ __global__ void copySurvivors(int n, int prev, int removed, int added, const dou
   const int oldA = oldId(k / n, removed, added), oldB = oldId(k % n, removed, added);
   to[k] = (oldA < 0 || oldB < 0) ? 0.0 : from[size_t(oldA) * prev + oldB];
 }
-__device__ double dimerValue(int i, int j, int species, const double* xyz, const double* cell, const double* inv)
+__device__ double dimerAt(const double* a, const double* b, int species, const double* cell, const double* inv)
 {
-  const double *a = xyz + size_t(i) * 9, *b = xyz + size_t(j) * 9;
   double second[9], shift[3], frac[3];
   for (int c = 0; c < 3; c++)
   {
@@ -69,6 +68,10 @@ __device__ double dimerValue(int i, int j, int species, const double* xyz, const
       second[3 * site + c] = cell[c] * frac[0] + cell[c + 3] * frac[1] + cell[c + 6] * frac[2];
   }
   return species ? device_water::dimer(a, second) : device_co2::dimer(a, second);
+}
+__device__ double dimerValue(int i, int j, int species, const double* xyz, const double* cell, const double* inv)
+{
+  return dimerAt(xyz+size_t(i)*9, xyz+size_t(j)*9, species, cell, inv);
 }
 __global__ void rawEnergies(int n, int species, int npairs, const int* keys, const double* xyz, const double* cell,
                             const double* inv, double* energies)
@@ -122,10 +125,10 @@ __global__ void result(int n, const double* row, double* out)
 }
 // The first atom (oxygen or carbon) anchors the MBX cluster search. The caller
 // checks the single-image condition using the three reciprocal plane spacings.
-__device__ bool inRange(int i, int j, const double* xyz, const double* cell, const double* inv, double r2, int* count)
+__device__ bool inRangeAt(const double* a, const double* b, const double* cell, const double* inv, double r2, int* count)
 {
   double d[3], image[3];
-  for (int c = 0; c < 3; ++c) d[c] = xyz[9 * j + c] - xyz[9 * i + c];
+  for (int c = 0; c < 3; ++c) d[c] = b[c] - a[c];
   for (int c = 0; c < 3; ++c) image[c] = floor(inv[c] * d[0] + inv[c + 3] * d[1] + inv[c + 6] * d[2] + 0.5);
   for (int c = 0; c < 3; ++c) d[c] -= cell[c] * image[0] + cell[c + 3] * image[1] + cell[c + 6] * image[2];
   double r = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -135,6 +138,10 @@ __device__ bool inRange(int i, int j, const double* xyz, const double* cell, con
   return r < r2;
 }
 
+__device__ bool inRange(int i, int j, const double* xyz, const double* cell, const double* inv, double r2, int* count)
+{
+  return inRangeAt(xyz+9*i,xyz+9*j,cell,inv,r2,count);
+}
 __global__ void assignGeometryIds(int n, int removed, int added, int fresh, const int* old, int* dest)
 {
   const int i = blockDim.x * blockIdx.x + threadIdx.x;
@@ -270,6 +277,67 @@ __global__ void initialRows(int n, int stride, const double* ledger, double* row
   }
 }
 
+// Each block builds and reduces one row. The old slot is read-only, so an insertion,
+ // deletion or rejected trial never invalidates another cached configuration.
+__global__ void changedRows(int n, int previous, int removed, int added, int species, double cutoff2,
+                            const double* oldXyz, const double* moved, const double* oldLedger,
+                            const double* box, const double* inverse, double* newXyz,
+                            double* ledger, double* rows, int* members)
+{
+  const int i = blockIdx.x, lane = threadIdx.x;
+  const int pi = oldId(i, removed, added);
+  const double* ai = pi < 0 ? moved : oldXyz + 9*size_t(pi);
+  if (lane < 9) newXyz[9*size_t(i)+lane] = ai[lane];
+  __shared__ int count[2];
+  __shared__ double sums[128], magnitudes[128];
+  if (lane < 2) count[lane] = 0;
+  if (members && i == added && lane == 0) members[i] = 0;
+  __syncthreads();
+  double sum=0.0, magnitude=0.0;
+  for (int j=lane; j<n; j+=128)
+  {
+    double value=0.0;
+    if (j>i)
+    {
+      const int pj=oldId(j,removed,added);
+      if (pi>=0 && pj>=0) value=oldLedger[size_t(pi)*previous+pj];
+      else
+      {
+        const double* aj=pj<0 ? moved : oldXyz+9*size_t(pj);
+        const bool use=inRangeAt(ai,aj,box,inverse,cutoff2,count);
+        if (members) members[i==added ? j : i]=int(use);
+        if (use)
+        {
+          value=dimerAt(ai,aj,species,box,inverse);
+          atomicAdd(count,1);
+        }
+      }
+    }
+    ledger[size_t(i)*n+j]=value;
+    sum+=value;
+    magnitude+=fabs(value);
+  }
+  sums[lane]=sum; magnitudes[lane]=magnitude;
+  __syncthreads();
+  for (int d=64; d; d/=2)
+  {
+    if (lane<d) { sums[lane]+=sums[lane+d]; magnitudes[lane]+=magnitudes[lane+d]; }
+    __syncthreads();
+  }
+  if (!lane)
+  {
+    rows[i]=sums[0]; rows[n+i]=magnitudes[0];
+    rows[2*n+i]=count[0]; rows[3*n+i]=count[1];
+  }
+}
+
+__global__ void finishChangedRows(int n,const double* rows,double* out)
+{
+  const int field=threadIdx.x;
+  double value=0.0;
+  for (int i=0;i<n;++i) value+=rows[size_t(field)*n+i];
+  out[field]=value;
+}
 }  // namespace pp
 extern "C" void* raspa_pair_pip_create() { return new (std::nothrow) pp::Workspace; }
 extern "C" void raspa_pair_pip_destroy(void* p) { delete static_cast<pp::Workspace*>(p); }
@@ -334,6 +402,24 @@ extern "C" int raspa_pair_pip_evaluate_v2(void* opaque, int water, int slot, int
     w.geometry = true;
   }
   const bool local = base >= 0;
+  if (deviceList == 3 && local && !incremental)
+  {
+    target.energy.reserve(size_t(n)*n);
+    w.row.reserve(size_t(4)*n);
+    w.result.reserve(4);
+    if (added >= 0) w.moved.upload(xyz,9);
+    if (members) w.members.reserve(n);
+    pp::changedRows<<<n,128>>>(n,prev,removed,added,water,cutoff*cutoff,w.slot[base].xyz.p,w.moved.p,
+      w.slot[base].energy.p,w.box.p,w.inv.p,target.xyz.p,target.energy.p,w.row.p,members ? w.members.p : nullptr);
+    pp::finishChangedRows<<<1,4>>>(n,w.row.p,w.result.p);
+    pp::checkCuda(cudaGetLastError(),"launch changed dimer rows");
+    double summary[4]{};
+    pp::checkCuda(cudaMemcpy(summary,w.result.p,sizeof(summary),cudaMemcpyDeviceToHost),"read dimer rows");
+    values[0]=summary[0]; values[1]=summary[1]; *newPairs=static_cast<int>(summary[2]);
+    if (summary[3]!=0.0) return 2;
+    if (members) pp::checkCuda(cudaMemcpy(members,w.members.p,n*sizeof(int),cudaMemcpyDeviceToHost),"check dimer row membership");
+    return 0;
+  }
   if (!local)
     target.xyz.upload(xyz, size_t(9) * n);
   else

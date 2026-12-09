@@ -34,9 +34,12 @@ module;
 #if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
 extern "C" __attribute__((weak)) int mbx_gpu_pme_set_pcg_graph(int) noexcept;
 extern "C" __attribute__((weak)) int mbx_gpu_pme_set_pcg_poll_interval(int) noexcept;
+extern "C" __attribute__((weak)) int mbx_gpu_pme_set_pcg_graph_reuse(int) noexcept;
+static constexpr auto setGraphReuse = &mbx_gpu_pme_set_pcg_graph_reuse;
 static constexpr auto setIterationGraph = &mbx_gpu_pme_set_pcg_graph;
 static constexpr auto setPollInterval = &mbx_gpu_pme_set_pcg_poll_interval;
 #else
+static constexpr auto setGraphReuse = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setIterationGraph = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setPollInterval = static_cast<int (*)(int) noexcept>(nullptr);
 #endif
@@ -75,6 +78,10 @@ struct MBXEngine::Slot
   std::array<raspa_water_clusters::Cache, 2> waterClusters{};
   raspa_water_clusters::TrimerCache waterTrimers{};
   bool useWaterTrimers{}, gpuWaterTrimers{}, useCO2Clusters{};
+  bool waterTrimerIncidentList{};
+  bool gpuWaterTrimerParallelPIP{};
+  bool gpuFusedDimerRows{};
+  bool localMonomerEnergy{};
   bool usePairCache{}, waterPairModel{}, gpuPairCache{}, profileDispersion{};
   int dispersionMode{};
   bool useGPUCO2Trimers{}, gpuReciprocalDispersion{};
@@ -152,7 +159,8 @@ struct GuestPMEScope
     if (!options.gpuPME) return;
     const auto full = std::getenv("MBX_GPU_ELECTROSTATICS");
     const bool fullCUDA = full && std::string_view(full) == "1";
-    if (((options.gpuInductionGraph || options.gpuInductionPollInterval) &&
+    if ((options.gpuInductionGraphReuse && (!setGraphReuse || !options.gpuInductionGraph)) ||
+        ((options.gpuInductionGraph || options.gpuInductionPollInterval) &&
          (!setIterationGraph || !setPollInterval || !fullCUDA || !options.gpuInductionMolecularPCG)) ||
         (options.gpuInductionStreamOverlap && (!setOverlap || !overlapCalls || !fullCUDA)) ||
         (options.gpuInductionGeometryGuess && (!setGuess || !guessCalls || !fullCUDA)))
@@ -201,6 +209,7 @@ struct GuestPMEScope
     }
     if (setMolecularPCG) savedPCG = setMolecularPCG(options.gpuInductionMolecularPCG);
     if (setOverlap) savedOverlap = setOverlap(options.gpuInductionStreamOverlap);
+    if (setGraphReuse) savedGraphReuse = setGraphReuse(options.gpuInductionGraphReuse);
     if (setIterationGraph) savedGraph = setIterationGraph(options.gpuInductionGraph);
     if (setPollInterval) savedPoll = setPollInterval(options.gpuInductionPollInterval);
     if (setGuess) savedGuess = setGuess(options.gpuInductionGeometryGuess);
@@ -211,6 +220,7 @@ struct GuestPMEScope
   {
     if (savedPCG.has_value()) setMolecularPCG(*savedPCG);
     if (savedOverlap) setOverlap(*savedOverlap);
+    if (savedGraphReuse) setGraphReuse(*savedGraphReuse);
     if (savedGraph) setIterationGraph(*savedGraph);
     if (savedPoll) setPollInterval(*savedPoll);
     if (savedGuess) setGuess(*savedGuess);
@@ -219,7 +229,7 @@ struct GuestPMEScope
     if (savedSpline.has_value()) setSplineReuse(*savedSpline);
     mbx_gpu_pme_set_enabled(previous);
   }
-  std::optional<int> savedSpline, savedBatched, savedPairs, savedPCG, savedOverlap, savedGuess, savedGraph, savedPoll;
+  std::optional<int> savedSpline, savedBatched, savedPairs, savedPCG, savedOverlap, savedGuess, savedGraph, savedPoll, savedGraphReuse;
   GuestPMEScope(const GuestPMEScope&) = delete;
   GuestPMEScope& operator=(const GuestPMEScope&) = delete;
   int previous;
@@ -703,7 +713,7 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
       const auto prevfallbacks = cache.fallbacks;
       const double energy = cache.evaluate(mbx, slot.waterPairModel, slot.gpuPairCache, slot.dimerModelCutoff,
                                            slot.dimerLinearSearch, slot.gpuDimerList, slot.gpuIncrementalDimerSum,
-                                           slot.dimerSkipHostPairRecords, slot.gpuCompactDimerList);
+                                           slot.dimerSkipHostPairRecords, slot.gpuCompactDimerList, slot.gpuFusedDimerRows);
       engine.statistics.pairUpdates += cache.updates - prevupdates;
       engine.statistics.pairRebuilds += cache.rebuilds - prevrebuilds;
       engine.statistics.pairOldPairsReused += cache.oldPairsReused - prevoldPairsReused;
@@ -1204,6 +1214,10 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     Slot& slot = acquire(*this, configuration, hostMode, options.withoutInduction);
     slot.localWaterEligible = localWater && facts.builtInDatabase && raspa_water_clusters::supported(slot.system);
     slot.gpuWaterTrimers = options.gpuWaterTrimers;
+    slot.waterTrimerIncidentList = options.waterTrimerIncidentList;
+    slot.gpuWaterTrimerParallelPIP = options.gpuWaterTrimerParallelPIP;
+    slot.gpuFusedDimerRows = options.gpuFusedDimerRows;
+    slot.localMonomerEnergy = options.localMonomerEnergy;
     slot.useWaterTrimers = options.waterTrimerCache && facts.builtInDatabase && host.charges.empty() &&
                            configuration.runs.size() == 1 && configuration.runs.front().monomer == "h2o" &&
                            configuration.runs.front().siteNames.size() == 3 &&

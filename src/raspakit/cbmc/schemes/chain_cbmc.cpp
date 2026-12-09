@@ -69,24 +69,26 @@ EvaluatedTrials evaluateTrials(const CBMC::GrowContext &context, const Component
   // by pairs) is gathered once and shared.
   thread_local Interactions::Neighbourhood neighbourhood{};
   thread_local Interactions::Neighbourhood frameworkNeighbourhood{};
-  std::vector<std::span<const Atom>> trialSets;
+  thread_local std::vector<std::span<const Atom>> trialSets;
+  trialSets.clear();
   trialSets.reserve(stepTrials.size());
   for (const CBMC::StepTrial& trial : stepTrials) trialSets.push_back(trial.positions);
-  CBMC::gatherNeighbourhood(context, neighbourhood, trialSets);
-  CBMC::GrowContext batchContext = context.withNeighbourhood(&neighbourhood);
-  if (CBMC::gatherFrameworkNeighbourhood(context, frameworkNeighbourhood, trialSets))
-  {
-    batchContext.frameworkNeighbourhood = &frameworkNeighbourhood;
-  }
-
-  // A rigid CO2 seed has no trial-dependent intramolecular energy. The external energies
-  // can be evaluated together without placing and restoring the trial in the mutable chain.
-  if (stepTrials.size() >= 2 && CBMC::rigidCO2TrialEnergyBatchEnabled(context.forceField, component) &&
+  const bool rigidBatch = stepTrials.size() >= 2 && CBMC::rigidCO2TrialEnergyBatchEnabled(context.forceField, component) &&
       step.kind == CBMC::GrowStep::Kind::PlaceSeedFragment && step.rigidBody && step.nextBeads.size() == 2 &&
       step.rigidTilt.chiralCenters.empty() && context.crossLinkTethers.empty() &&
-      !step.nonBonded.external.hasNonBondedPairs())
+      !step.nonBonded.external.hasNonBondedPairs();
+  const bool deferred = rigidBatch && context.forceField.gpuCBMCReusePacking && context.forceField.mbxGPUCBMCTrialEnergies;
+  CBMC::GrowContext batchContext = context;
+  if (!deferred)
   {
-    const auto batch = CBMC::rigidCO2TrialEnergies(batchContext, component, trialSets, false, oldGuestOverlap);
+    CBMC::gatherNeighbourhood(context, neighbourhood, trialSets);
+    batchContext.neighbourhood = &neighbourhood;
+    if (CBMC::gatherFrameworkNeighbourhood(context, frameworkNeighbourhood, trialSets))
+      batchContext.frameworkNeighbourhood = &frameworkNeighbourhood;
+  }
+  if (rigidBatch)
+  {
+    const auto batch = CBMC::rigidCO2TrialEnergies(batchContext, component, trialSets, false, oldGuestOverlap, deferred);
     for (std::size_t i = 0; i < batch.size(); ++i)
     {
       if (stepTrials[i].dead || !batch[i]) continue;
