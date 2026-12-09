@@ -68,3 +68,20 @@ The CMake defaults for `BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` 
 Electrostatic and dispersion PME meshes, Ewald parameters and mesh densities are defined in the MBX settings file. Changing any mesh changes the discretization. See the [smooth-grid input generator](../src/raspakit/mbx/gpu-pme/README-grid.md).
 
 A binary continuation inherits an active buffered CBMC path when its options are omitted. Explicitly disabling GPU trial scoring also disables inherited buffering. An explicit request for buffering requires GPU trial scoring on the resumed run.
+
+### Rigid water and CO₂ trial energies
+
+Set these keys in `simulation.json` under `Systems[]`. The defaults apply to fresh runs. A binary continuation inherits saved settings unless overridden.
+
+| Key | Default | Calculation |
+| --- | --- | --- |
+| `MBXGPUInductionGraphReuse` | `false` | Reuse a molecular-PCG CUDA Graph across supported CO₂ population changes within its allocated capacity. Requires the induction graph. |
+| `MBXWaterTrimerIncidentList` | `false` | Construct the ordered trimers containing the changed MB-pol water molecule and update the accepted trimer ledger. Requires the water trimer cache. |
+| `MBXGPUWaterTrimerParallelPIP` | `false` | Distribute each changed water three-body polynomial across a CUDA block. Used with `MBXGPUWaterTrimers`. |
+| `MBXGPUCO2Trimers` | `false` | Evaluate changed CO₂ trimers from resident site coordinates and trimer indices when the CUDA companion supports this path. |
+| `MBXGPUFrameworkPairDifference` | `false` | Evaluate explicit framework–CO₂ van der Waals and real-space Coulomb energy changes for supported rigid translations and rotations. |
+| `MBXGPUCBMCReusePacking` | `false` | Reuse checked framework data and gather CPU neighbors on demand when scoring rigid CO₂ CBMC trials. |
+| `MBXGPUCBMCTrialGeometry` | `false` | Place rigid CO₂ trial sites on GPU using the rotations drawn by the host. Used with GPU trial scoring. |
+| `MBXGPUFusedDimerRows` | `false` | Build the changed dimer row and reduce the accepted pair ledger in two CUDA kernels on the supported full-sum path. |
+| `MBXLocalMonomerEnergy` | `false` | Reuse unchanged one-body terms, skip a disabled four-body evaluation and reuse the accepted energy within eligible fixed-population trial moves. |
+
