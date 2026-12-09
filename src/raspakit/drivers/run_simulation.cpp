@@ -158,8 +158,11 @@ void runSimulation(InputReader& inputReader)
           system.mbxMCAcceleration.gpuFrameworkPairDifference = savedPairOptions.gpuFrameworkPairDifference;
         if (!options.mc.requested.contains("MBXGPUCBMCReusePacking"))
           system.mbxMCAcceleration.gpuCBMCReusePacking = savedPairOptions.gpuCBMCReusePacking;
+        if (!options.mc.requested.contains("MBXGPUCBMCTrialGeometry"))
+          system.mbxMCAcceleration.mbxGPUCBMCTrialGeometry = savedPairOptions.mbxGPUCBMCTrialGeometry;
         system.forceField.gpuFrameworkPairDifference = system.mbxMCAcceleration.gpuFrameworkPairDifference;
         system.forceField.gpuCBMCReusePacking = system.mbxMCAcceleration.gpuCBMCReusePacking;
+        system.forceField.mbxGPUCBMCTrialGeometry = system.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
         if (!options.mc.requested.contains("MBXGPUWaterTrimers"))
           system.mbxMCAcceleration.gpuWaterTrimers = savedPairOptions.gpuWaterTrimers;
         if ((system.mbxMCAcceleration.gpuInductionGraph || system.mbxMCAcceleration.gpuInductionPollInterval) &&

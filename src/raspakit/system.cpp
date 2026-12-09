@@ -4146,6 +4146,7 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.mbxMCAcceleration.localMonomerEnergy;
   archive << s.mbxMCAcceleration.gpuFrameworkPairDifference;
   archive << s.mbxMCAcceleration.gpuCBMCReusePacking;
+  archive << s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -4502,6 +4503,9 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
     archive >> s.mbxMCAcceleration.gpuFrameworkPairDifference;
     archive >> s.mbxMCAcceleration.gpuCBMCReusePacking;
   }
+  s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry = false;
+  if (versionNumber >= 13) archive >> s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
+  s.forceField.mbxGPUCBMCTrialGeometry = s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
   s.forceField.gpuFrameworkPairDifference = s.mbxMCAcceleration.gpuFrameworkPairDifference;
   s.forceField.gpuCBMCReusePacking = s.mbxMCAcceleration.gpuCBMCReusePacking;
   s.forceField.mbxProfileCBMC = s.mbxMCAcceleration.profileCBMC;

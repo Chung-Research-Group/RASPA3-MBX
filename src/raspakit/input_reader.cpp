@@ -5067,8 +5067,10 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
         execution.localMonomerEnergy = executionOption("MBXLocalMonomerEnergy", nullptr, false, false);
         execution.gpuFrameworkPairDifference = executionOption("MBXGPUFrameworkPairDifference", nullptr, false, requireExplicitDevice);
         execution.gpuCBMCReusePacking = executionOption("MBXGPUCBMCReusePacking", nullptr, false, requireExplicitDevice);
+        execution.mbxGPUCBMCTrialGeometry = executionOption("MBXGPUCBMCTrialGeometry", nullptr, false, requireExplicitDevice);
         current.forceField.gpuFrameworkPairDifference = execution.gpuFrameworkPairDifference;
         current.forceField.gpuCBMCReusePacking = execution.gpuCBMCReusePacking;
+        current.forceField.mbxGPUCBMCTrialGeometry = execution.mbxGPUCBMCTrialGeometry;
       if (execution.gpuWaterTrimers &&
           (!bulkWater || (!execution.waterTrimerCache && (!restartFromBinary || value.contains("MBXWaterTrimerCache")))))
         throw std::invalid_argument("MBXGPUWaterTrimers requires MBXWaterTrimerCache in rigid bulk water");
@@ -8235,6 +8237,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
       "MBXLocalMonomerEnergy",
       "MBXGPUFrameworkPairDifference",
       "MBXGPUCBMCReusePacking",
+      "MBXGPUCBMCTrialGeometry",
     "MBXGPUWaterPairTensorReuse",
     "MBXGPUCO2SplineReuse",
     "MBXGPUInductionBatchedChecks",

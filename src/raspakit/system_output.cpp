@@ -1339,6 +1339,7 @@ nlohmann::json System::jsonMBXMCExecution() const
           {"MBXLocalMonomerEnergy", mbxMCAcceleration.localMonomerEnergy},
           {"MBXGPUFrameworkPairDifference", mbxMCAcceleration.gpuFrameworkPairDifference},
           {"MBXGPUCBMCReusePacking", mbxMCAcceleration.gpuCBMCReusePacking},
+          {"MBXGPUCBMCTrialGeometry", mbxMCAcceleration.mbxGPUCBMCTrialGeometry},
           {"MBXGPUInductionGeometryGuess", mbxMCAcceleration.gpuInductionGeometryGuess},
           {"MBXLocalWaterClusters", mbxMCAcceleration.localWaterClusters},
           {"MBXGPUInductionBatchedChecks", mbxMCAcceleration.gpuInductionBatchedChecks},
