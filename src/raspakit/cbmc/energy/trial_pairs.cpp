@@ -126,7 +126,6 @@ struct Workspace
   Retained<Site> framework;
   Retained<Potential> potentials;
   Retained<double> table;
-  unsigned long long tableVersion{};
   std::vector<Result> host;
   ~Workspace()
   {
@@ -187,17 +186,6 @@ extern "C" int raspa_device_cbmc_pairs_buffered(const Settings* s, const Site* f
                                                Result* result, bool residentGuests, const void* acceptedOwner,
                                                double* phaseSeconds, bool buffered) noexcept
 {
-  return raspa_device_cbmc_pairs_cached(s, framework, nFramework, guests, nGuests, trials, candidates, perTrial,
-                                        pot, coeff, nCoeff, result, residentGuests, acceptedOwner, phaseSeconds,
-                                        buffered, 0);
-}
-
-extern "C" int raspa_device_cbmc_pairs_cached(const Settings* s, const Site* framework, int nFramework,
-                                               const Site* guests, int nGuests, const Site* trials, int candidates,
-                                               int perTrial, const Potential* pot, const double* coeff, int nCoeff,
-                                               Result* result, bool residentGuests, const void* acceptedOwner,
-                                               double* phaseSeconds, bool buffered, unsigned long long tableVersion) noexcept
-{
   if (!s || !result || candidates < 1 || candidates > 65535 || perTrial < 1 || perTrial > 3 || nFramework < 0 ||
       nGuests < 0 || nCoeff < 0 || s->types < 1 || s->types > 256 ||
       static_cast<long long>(nFramework) + nGuests > std::numeric_limits<int>::max() - 128)
@@ -237,21 +225,12 @@ extern "C" int raspa_device_cbmc_pairs_cached(const Settings* s, const Site* fra
     // The result read below completes these copies before this batch returns.
     const auto batchSettings = buffered ? w.retainedSettings.upload(ctx, s, 1, false) : w.settings.upload(ctx, s, 1);
     const int useTable = nCoeff > 0;
-    DeviceBuffer tableBuffer;
-    if (tableVersion && w.tableVersion == tableVersion && w.table.saved.size() == std::size_t(nCoeff))
-      tableBuffer = w.table.buffer.owner.get();
-    else
-    {
-      w.tableVersion = 0;
-      tableBuffer = w.table.upload(ctx, coeff, nCoeff, !buffered);
-      w.tableVersion = tableVersion;
-    }
     const DeviceArg args[] = {DeviceArg::of(batchSettings),
                               DeviceArg::of(w.framework.upload(ctx, framework, nFramework, !buffered)),
                               DeviceArg::of(background),
                               DeviceArg::of(w.trials.upload(ctx, trials, candidates * perTrial, !buffered)),
                               DeviceArg::of(w.potentials.upload(ctx, pot, s->types * s->types, !buffered)),
-                              DeviceArg::of(tableBuffer),
+                              DeviceArg::of(w.table.upload(ctx, coeff, nCoeff, !buffered)),
                               DeviceArg::of(w.partial.ensure(ctx, pieces * sizeof(Result))),
                               DeviceArg::value(nFramework),
                               DeviceArg::value(nGuests),

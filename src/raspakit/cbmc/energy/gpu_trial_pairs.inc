@@ -118,8 +118,8 @@ bool gpuTrialPairs(const CBMC::GrowContext& context, const Component& component,
   const auto& a=box.cell;
   const auto& b=box.inverseCell;
   const auto& t=ff.ewaldRealSpaceTable;
-  const bool table=ff.useCharge && t.alpha==ff.EwaldAlpha && !t.coefficientValues().empty();
-  if (table && t.coefficientValues().size()>static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
+  const bool table=ff.useCharge && t.alpha==ff.EwaldAlpha && !t.coefficients.empty();
+  if (table && t.coefficients.size()>static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
   const Settings settings{
       {a.m11,a.m12,a.m13,a.m21,a.m22,a.m23,a.m31,a.m32,a.m33},
       {b.m11,b.m12,b.m13,b.m21,b.m22,b.m23,b.m31,b.m32,b.m33},
@@ -132,12 +132,11 @@ bool gpuTrialPairs(const CBMC::GrowContext& context, const Component& component,
   results.resize(sets.size());
   const auto packed = timed ? CBMCProfile::Clock::now() : CBMCProfile::Clock::time_point{};
   double phaseSeconds[3]{};
-  if (!raspa_device_cbmc_pairs_cached(&settings,framework.data(),static_cast<int>(framework.size()),
+  if (!raspa_device_cbmc_pairs_buffered(&settings,framework.data(),static_cast<int>(framework.size()),
                             guests.data(),static_cast<int>(guests.size()),candidates.data(),static_cast<int>(sets.size()),
-                            static_cast<int>(sets.front().size()),potentials.data(),t.coefficientValues().data(),
-                            table ? static_cast<int>(t.coefficientValues().size()) : 0,results.data(),ff.mbxGPUCBMCResidentGuests,
-                            context.acceptedGuestOwner, timed ? phaseSeconds : nullptr, ff.mbxGPUCBMCBufferedTransfers,
-                            ff.gpuCBMCReusePacking && table ? t.coefficientVersion() : 0)) return false;
+                            static_cast<int>(sets.front().size()),potentials.data(),t.coefficients.data(),
+                            table ? static_cast<int>(t.coefficients.size()) : 0,results.data(),ff.mbxGPUCBMCResidentGuests,
+                            context.acceptedGuestOwner, timed ? phaseSeconds : nullptr, ff.mbxGPUCBMCBufferedTransfers)) return false;
   if (timed)
   {
     if (reuseFramework) ++profile.frameworkHits; else ++profile.frameworkMisses;
