@@ -23,7 +23,10 @@ For local MB-pol two- and three-body updates, parallel CO₂ CBMC trials and CO�
 | `MBXReuseStateEnergy` | `true` | Reuse a previously evaluated energy for a matching configuration, including species, coordinates, cell, framework and MBX settings. Full and reference energies have separate entries. |
 | `MBXCacheFrameworkField` | `false` | Store the reciprocal potential grid of a rigid, fixed-charge framework. Evaluate its potential and field at guest sites, including the real-space contribution. |
 | `MBXReuseFrameworkSiteFields` | `false` | With the framework cache, reuse the host potential and field at unchanged guest-site coordinates on supported paths. Guest-induced dipoles still respond to the full configuration. |
-| `MBXUseGPUPME` | `false` | Enable supported guest electrostatics on the GPU. The CUDA companion can offload reciprocal-space PME alone. See the process options below for full guest electrostatics and framework fields. Set this key again on restart. |
+| `MBXUseGPUPME` | `false` | Enable supported guest electrostatics on the GPU. The CUDA companion can offload reciprocal-space PME alone. See the process options below for full guest electrostatics and framework fields. A binary restart with molecular PCG retains its CUDA setting. For ordinary CG, set this key again on restart. |
+| `MBXGPUInductionMolecularPCG` | `false` | Use a molecular block-Jacobi preconditioner in the full CUDA mutual-induction solve. Requires `MBXUseGPUPME`, `MBX_GPU_ELECTROSTATICS=1` and a compatible CUDA companion. |
+
+Molecular PCG supports single-component rigid bulk water (up to 512 molecules) and rigid CO₂ in a rigid framework with a cached host field. The full CUDA electrostatics requirements, including order-6 splines, still apply. Each full solve checks the squared norm of the independently reconstructed residual against the MBX dipole tolerance. Ordinary CG and PCG can give different energies at finite tolerance. Binary restarts keep the original solver. To switch solvers, start a new simulation from saved coordinates.
 
 | PME override | Electrostatics | Dispersion | Accepted values |
 | --- | --- | --- | --- |
