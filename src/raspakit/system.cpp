@@ -1815,6 +1815,8 @@ void System::validateMBXMonteCarloConfiguration(bool transitionMatrixDriver) con
 
 namespace
 {
+bool reuseMBXEnergies(const System& system);
+
 struct PinnedMBXTrial
 {
   const System* owner{};
@@ -1839,7 +1841,7 @@ bool System::beginMBXTrialWindow() const
   if (!mbxMCAcceleration.localMonomerEnergy || !usesMBX() || !mbxDelayedAcceptance || mbxBlockSurrogate ||
       mbxBlockGuestEwaldActive || tmmc.doTMMC || tmmc.joint || components.size() != 1 ||
       !components[0].rigid || components[0].hasFractionalMolecule || components[0].atoms.size() != 3 ||
-      !mbxReuseStateEnergy.value_or(true) || (framework && framework->hasMobileAtoms()) ||
+      !reuseMBXEnergies(*this) || (framework && framework->hasMobileAtoms()) ||
       (components[0].name != "co2" && components[0].name != "h2o") || pinnedMBXTrial.owner)
     return false;
   // The owner and model cannot change between these ordinary molecular moves.
