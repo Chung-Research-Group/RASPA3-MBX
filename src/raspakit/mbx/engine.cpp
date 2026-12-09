@@ -25,6 +25,7 @@ module;
 #include "guest_ewald.h"
 #include "local_co2_clusters.hpp"
 #include "local_water_clusters.hpp"
+#include "local_monomer_energy.hpp"
 #include "potential/electrostatics/helpme.h"
 #ifdef BUILD_MBX_GPU_PME
 #include "gpu-pme/batched_induction_checks.h"
@@ -77,6 +78,7 @@ struct MBXEngine::Slot
   bblock::System system{};
   std::array<raspa_water_clusters::Cache, 2> waterClusters{};
   raspa_water_clusters::TrimerCache waterTrimers{};
+  raspa_mbx::MonomerLedger monomerLedger;
   bool useWaterTrimers{}, gpuWaterTrimers{}, useCO2Clusters{};
   bool waterTrimerIncidentList{};
   bool gpuWaterTrimerParallelPIP{};
@@ -649,6 +651,7 @@ Slot& acquire(MBXEngine& engine, const MBXEngine::Configuration& configuration, 
   {
     slot->waterClusters = {};
     slot->waterTrimers = {};
+    slot->monomerLedger = {};
     slot->localWaterEligible = false;
   }
   slot->environment = engine.environment;
@@ -697,7 +700,12 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
 
   MBXEngine::Terms terms{};
   // the one-body energy is reported and not sampled; of a rigid molecule it has no force to give
-  terms[MBXEngine::OneBody] = mbx.OneBodyEnergy(false);
+  const bool useLocalMonomer = !withGradients && slot.localMonomerEnergy && engine.facts.builtInDatabase &&
+                               slot.runs.size() == 1 && slot.runs.front().siteNames.size() == 3 &&
+                               (slot.runs.front().monomer == "h2o" || slot.runs.front().monomer == "co2") &&
+                               mbx.Get1bIgnorePoly().empty();
+  terms[MBXEngine::OneBody] = useLocalMonomer ? slot.monomerLedger.evaluate(mbx, slot.runs.front().monomer)
+                                              : mbx.OneBodyEnergy(false);
   const bool localWater = !withGradients && slot.localWaterEligible;
   const auto clusterTerm = [&](std::size_t order)
   {
@@ -751,7 +759,10 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
   };
   terms[MBXEngine::TwoBody] = term(0, [&] { return clusterTerm(2); });
   terms[MBXEngine::ThreeBody] = term(1, [&] { return clusterTerm(3); });
-  terms[MBXEngine::FourBody] = term(2, [&] { return mbx.FourBodyEnergy(withGradients); });
+  terms[MBXEngine::FourBody] = term(2, [&] {
+    if (useLocalMonomer && mbx.Get4bCutoff() <= std::numeric_limits<double>::epsilon()) return 0.0;
+    return mbx.FourBodyEnergy(withGradients);
+  });
   // An MBX that mbx/gpu-pme prepared has entry points for the energy alone: the reciprocal dispersion that
   // keeps its transforms (the default; MBX_DISPERSION_ENERGY_ONLY=0 for the one of MBX) and the electrostatics of the CUDA extension
   // (MBX_GPU_ELECTROSTATICS=1). Both fall back to the calculation of MBX itself, which the gradients always use.
