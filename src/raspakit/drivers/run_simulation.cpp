@@ -98,7 +98,8 @@ void runSimulation(InputReader& inputReader)
         // Continue on the archived device when the solver or cluster options were active and the input omits it.
         if (options.mc.requested.contains("MBXUseGPUPME") ||
             !(storedPCG || storedWaterCache || storedCO2Cache || storedBufferedCBMC || savedPairOptions.gpuAcceptedDimerCache ||
-              savedPairOptions.gpuInductionStreamOverlap))
+              savedPairOptions.gpuInductionStreamOverlap || savedPairOptions.gpuFrameworkPairDifference ||
+              savedPairOptions.gpuCBMCReusePacking || savedPairOptions.mbxGPUCBMCTrialGeometry))
           system.mbxUseGPUPME = options.useGPUPME;
         if (storedPCG && !system.mbxUseGPUPME)
           throw std::runtime_error("The binary restart uses molecular PCG and requires MBXUseGPUPME.");
@@ -160,6 +161,18 @@ void runSimulation(InputReader& inputReader)
           system.mbxMCAcceleration.gpuCBMCReusePacking = savedPairOptions.gpuCBMCReusePacking;
         if (!options.mc.requested.contains("MBXGPUCBMCTrialGeometry"))
           system.mbxMCAcceleration.mbxGPUCBMCTrialGeometry = savedPairOptions.mbxGPUCBMCTrialGeometry;
+        if (!system.mbxUseGPUPME)
+        {
+          // An explicit CPU continuation disables inherited GPU trial work. A newly
+          // requested option on a CPU checkpoint must satisfy the fresh-input rule.
+          for (const auto key : {"MBXGPUFrameworkPairDifference", "MBXGPUCBMCReusePacking", "MBXGPUCBMCTrialGeometry"})
+            if (const auto selected = options.mc.requested.find(key);
+                selected != options.mc.requested.end() && selected->second)
+              throw std::runtime_error(std::string(key) + " requires MBXUseGPUPME");
+          system.mbxMCAcceleration.gpuFrameworkPairDifference = false;
+          system.mbxMCAcceleration.gpuCBMCReusePacking = false;
+          system.mbxMCAcceleration.mbxGPUCBMCTrialGeometry = false;
+        }
         system.forceField.gpuFrameworkPairDifference = system.mbxMCAcceleration.gpuFrameworkPairDifference;
         system.forceField.gpuCBMCReusePacking = system.mbxMCAcceleration.gpuCBMCReusePacking;
         system.forceField.mbxGPUCBMCTrialGeometry = system.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;

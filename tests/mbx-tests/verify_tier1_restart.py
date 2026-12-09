@@ -61,6 +61,18 @@ def check(binary, root):
             exercise(binary, directory, species, {ledger: False}, {}, checkpoint, "require MBXUseGPUPME and MBXWaterTrimerCache")
 
 
+    trial_options = {key: True for key in ("MBXGPUFrameworkPairDifference", "MBXGPUCBMCReusePacking",
+                                            "MBXGPUCBMCTrialGeometry")}
+    directory = root / "framework-trial-device"
+    directory.mkdir()
+    _, checkpoint = exercise(binary, directory, "co2", {"MBXUseGPUPME": True, **trial_options}, trial_options)
+    exercise(binary, directory, "co2", {}, trial_options, checkpoint)
+    _, cpu_checkpoint = exercise(binary, directory, "co2", {"MBXUseGPUPME": False},
+                                 dict.fromkeys(trial_options, False), checkpoint)
+    exercise(binary, directory, "co2", {"MBXGPUFrameworkPairDifference": True}, {}, cpu_checkpoint,
+             "requires MBXUseGPUPME")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
