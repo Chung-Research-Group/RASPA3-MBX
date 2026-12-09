@@ -3,6 +3,7 @@
 #pragma once
 
 #include "bblock/system.h"
+#include "water_incident_trimers.hpp"
 #include "potential/3b/x3b-v2x.h"
 #include <memory>
 #include <algorithm>
@@ -36,6 +37,11 @@ inline constexpr auto raspa_water_trimer_create = static_cast<void*(*)()>(nullpt
 inline constexpr auto raspa_water_trimer_destroy = static_cast<void(*)(void*)>(nullptr);
 inline constexpr auto raspa_gpu_water_trimer_state = static_cast<int(*)(void*, int, const double*, const double*,
     const double*, int, int, int, int, int, int, const int*, double*)>(nullptr);
+#endif
+#if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+extern "C" int raspa_gpu_water_trimer_set_parallel(void*, int) __attribute__((weak));
+#else
+inline constexpr auto raspa_gpu_water_trimer_set_parallel=static_cast<int(*)(void*,int)>(nullptr);
 #endif
 inline bool gpuWaterTrimerAvailable() {
     return raspa_water_trimer_create && raspa_water_trimer_destroy && raspa_gpu_water_trimer_state;
@@ -342,7 +348,8 @@ public:
     // unchangedTermsRetained includes all untouched entries, including shared complete rows.
     std::size_t oldTermsReused{}, newTermsEvaluated{}, fullRebuildTerms{}, unchangedTermsRetained{};
 
-    double evaluate(bblock::System& system, std::size_t& updates, std::size_t& rebuilds, bool gpuWaterTrimers=false) {
+    double evaluate(bblock::System& system, std::size_t& updates, std::size_t& rebuilds, bool gpuWaterTrimers=false,
+                    bool incidentList=false, bool parallelPIP=false) {
         if (gpuWaterTrimers && !gpuWaterTrimerAvailable())
             throw std::runtime_error("MBXGPUWaterTrimers requires the CUDA water trimer companion");
         const auto box = system.GetBox(), inverse = InvertUnitCell(box);
@@ -364,6 +371,10 @@ public:
                 gpu_=std::shared_ptr<void>(raspa_water_trimer_create(),raspa_water_trimer_destroy);
                 if (!gpu_) throw std::bad_alloc();
             }
+            if (parallelPIP && !raspa_gpu_water_trimer_set_parallel)
+                throw std::runtime_error("MBXGPUWaterTrimerParallelPIP requires an updated CUDA companion");
+            if (raspa_gpu_water_trimer_set_parallel && raspa_gpu_water_trimer_set_parallel(gpu_.get(),parallelPIP))
+                throw std::runtime_error("CUDA water trimer kernel configuration failed");
             if (arenaLimit_ && nextTerm_>=arenaLimit_) {
                 states_.clear(); nextTerm_=0;
             }
@@ -436,10 +447,12 @@ public:
                     centers.push_back(i);
                 }
             }
-            std::vector<int> tags(3*n);
-            std::iota(tags.begin(), tags.end(), 1);
-            systools::AddClusters(3, cutoff, centers, n, true, box, inverse, xyz, first,
-                                  std::vector<std::size_t>(n,1), tags, clusters, false);
+            if (!incidentList || !incidentTrimerList(xyz,box,cutoff,centers,changed,clusters)) {
+                std::vector<int> tags(3*n);
+                std::iota(tags.begin(), tags.end(), 1);
+                systools::AddClusters(3, cutoff, centers, n, true, box, inverse, xyz, first,
+                                      std::vector<std::size_t>(n,1), tags, clusters, false);
+            }
             ++updates;
         } else {
             clusters = system.GetPairList(3, cutoff, 0, n, false);
