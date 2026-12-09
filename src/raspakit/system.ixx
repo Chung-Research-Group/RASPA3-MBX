@@ -267,6 +267,13 @@ export struct System
   double mbxEnergy(std::size_t component = 0, std::optional<std::size_t> replacedMolecule = {},
                    std::span<const Atom> trial = {}, std::array<double, 7>* terms = nullptr,
                    bool directPolarizationOnly = false) const;
+  // This exact reference is confined to a single synchronous MC move loop.
+  bool beginMBXTrialWindow() const;
+  void endMBXTrialWindow() const;
+  double mbxEnergyPrepared(std::size_t component, std::optional<std::size_t> replacedMolecule,
+                           std::span<const Atom> trial, std::array<double, 7>* terms, bool directPolarizationOnly,
+                           const MBXEngine::Host* host, const MBXEngine::Configuration* next) const;
+
   /// The direct polarization of the configuration in kcal/mol: the induced energy of dipoles that follow the field
   /// of the permanent charges alone. The induced energy of MBX minus this is the mutual induction.
   [[nodiscard]] double mbxDirectPolarization() const;
