@@ -4,6 +4,8 @@
 
 Set these keys in the relevant entry of `Systems`. Defaults below assume a fresh run with no environment overrides. The minimum MBX input is `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same entry.
 
+For local MB-pol two- and three-body updates, parallel CO₂ CBMC trials and CO₂ PME spline buffers, see the [per-system MC execution options](mbx-cbmc-block.md#mbx-monte-carlo-execution-options).
+
 | Potential and Monte Carlo | Default | Effect |
 | --- | --- | --- |
 | `UseMBX` | `false` | Use MBX for the guest molecules. Requires an MBX-enabled build. |
