@@ -124,10 +124,11 @@ __device__ inline double component(const double* A,const double* v,int i){
   return A[i]*v[0]+A[3+i]*v[1]+A[6+i]*v[2];
 }
 __device__ void trimerCoordinates(int row,const double* xyz,const int* ids,const Triclinic& cell,double* trimer){
-  const double* first=xyz+9*ids[3*row];
+  const int* members=ids+3*static_cast<std::size_t>(row);
+  const double* first=xyz+9*static_cast<std::size_t>(members[0]);
   for(int a=0;a<9;++a)trimer[a]=first[a];
   for(int m=1;m<3;++m){
-    const double* x=xyz+9*ids[3*row+m];
+    const double* x=xyz+9*static_cast<std::size_t>(members[m]);
     double shifts[3];
     for(int k=0;k<3;++k)shifts[k]=floor(component(cell.inv,x,k)-component(cell.inv,first,k)+.5);
     for(int a=0;a<3;++a){
@@ -137,8 +138,8 @@ __device__ void trimerCoordinates(int row,const double* xyz,const int* ids,const
   }
 }
 __global__ void evaluateSites(int count,const double* xyz,const int* ids,Triclinic cell,double* E){
-  const int i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i<count){double tri[27];trimerCoordinates(i,xyz,ids,cell,tri);E[i]=co2_trimer_poly::energy(tri);}
+  const auto i=static_cast<std::size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+  if(i<static_cast<std::size_t>(count)){double tri[27];trimerCoordinates(static_cast<int>(i),xyz,ids,cell,tri);E[i]=co2_trimer_poly::energy(tri);}
 }
 __global__ void evaluateCooperative(const double* xyz,const int* ids,Triclinic cell,double* E){
   namespace program=co2_trimer_program;
@@ -166,8 +167,9 @@ extern "C" int raspa_gpu_co2_trimer_sites(int n,const double* coords,int count,c
   if(configured<0){
     int maximum=0;if(cudaDeviceGetAttribute(&maximum,cudaDevAttrMaxSharedMemoryPerBlockOptin,w.device)!=cudaSuccess)return 2;
     const auto bytes=co2_trimer_program::slots*sizeof(double);
-    configured=maximum>=int(bytes+16);
-    if(configured&&cudaFuncSetAttribute(evaluateCooperative,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes)!=cudaSuccess)return 2;
+    const bool fits=maximum>=int(bytes+16);
+    if(fits&&cudaFuncSetAttribute(evaluateCooperative,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes)!=cudaSuccess)return 2;
+    configured=fits;
   }
   if(configured)evaluateCooperative<<<count,128,co2_trimer_program::slots*sizeof(double)>>>(w.xyz,w.ids,cell,w.energy);
   else evaluateSites<<<(std::size_t(count)+31)/32,32>>>(count,w.xyz,w.ids,cell,w.energy);
