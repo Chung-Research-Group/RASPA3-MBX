@@ -1,3 +1,4 @@
+#include "term_result_batch.cuh"
 // GPU evaluation of keyed MB-pol water trimers. The polynomial and its 36 variables are generated from MBX.
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -152,7 +153,7 @@ extern "C" int raspa_gpu_water_trimer_state(void* context,int n,const double* xy
     const int* centers=keys+3*size_t(nnew);const int* offsets=centers+nrows;
     if(nrows)sumRows<<<(nrows+63)/64,64>>>(nrows,centers,offsets,offsets+nrows+1,w.ledger.p,w.centers[target].p);
     total<<<1,1>>>(n,w.centers[target].p,w.scalar.p);
-    if(cudaGetLastError()!=cudaSuccess || cudaMemcpy(out,w.scalar.p,sizeof(double),cudaMemcpyDeviceToHost)!=cudaSuccess)return 2;
+    if(cudaGetLastError()!=cudaSuccess || raspa_term_returns::read(raspa_term_returns::Trimer,out,w.scalar.p,1)!=cudaSuccess)return 2;
     ++w.calls;w.terms+=nnew;w.scalarBytes+=sizeof(double);w.indexBytes+=count*sizeof(int);
     return 0;
 }

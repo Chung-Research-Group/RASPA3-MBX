@@ -2120,6 +2120,7 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
                              .gpuInductionGraphReuse = mbxMCAcceleration.gpuInductionGraphReuse,
                              .waterTrimerIncidentList = mbxMCAcceleration.waterTrimerIncidentList,
                              .gpuWaterTrimerParallelPIP = mbxMCAcceleration.gpuWaterTrimerParallelPIP,
+                             .gpuPackedTermResults = mbxMCAcceleration.gpuPackedTermResults,
                              .gpuFusedDimerRows = mbxMCAcceleration.gpuFusedDimerRows,
                              .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                                    .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
@@ -2181,6 +2182,7 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
                              .gpuInductionGraphReuse = mbxMCAcceleration.gpuInductionGraphReuse,
                              .waterTrimerIncidentList = mbxMCAcceleration.waterTrimerIncidentList,
                              .gpuWaterTrimerParallelPIP = mbxMCAcceleration.gpuWaterTrimerParallelPIP,
+                             .gpuPackedTermResults = mbxMCAcceleration.gpuPackedTermResults,
                              .gpuFusedDimerRows = mbxMCAcceleration.gpuFusedDimerRows,
                              .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                              .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
@@ -4149,6 +4151,9 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.mbxMCAcceleration.gpuFrameworkPairDifference;
   archive << s.mbxMCAcceleration.gpuCBMCReusePacking;
   archive << s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
+  // v14 experimental binaries assigned incompatible meanings to this legacy bit.
+  archive << false;
+  archive << s.mbxMCAcceleration.gpuPackedTermResults;
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -4507,6 +4512,13 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
   }
   s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry = false;
   if (versionNumber >= 13) archive >> s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
+  s.mbxMCAcceleration.gpuPackedTermResults = false;
+  if (versionNumber >= 14)
+  {
+    bool reservedLegacyExperimentalFlag{};
+    archive >> reservedLegacyExperimentalFlag;
+  }
+  if (versionNumber >= 15) archive >> s.mbxMCAcceleration.gpuPackedTermResults;
   s.forceField.mbxGPUCBMCTrialGeometry = s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
   s.forceField.gpuFrameworkPairDifference = s.mbxMCAcceleration.gpuFrameworkPairDifference;
   s.forceField.gpuCBMCReusePacking = s.mbxMCAcceleration.gpuCBMCReusePacking;
