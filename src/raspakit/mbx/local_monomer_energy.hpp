@@ -4,11 +4,15 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 
 #include "bblock/system.h"
+#if __has_include("potential/1b/energy1b.h")
 #include "potential/1b/energy1b.h"
+#define RASPA_LOCAL_1B_NATIVE_DISPATCH 1
+#endif
 
 namespace raspa_mbx
 {
@@ -25,8 +29,24 @@ class MonomerLedger
   std::vector<Row> rows_;
 
  public:
+  template<class System> static bool supported(System& system)
+  {
+#if defined(RASPA_LOCAL_1B_NATIVE_DISPATCH)
+    if constexpr (requires { system.Get1bIgnorePoly(); }) return system.Get1bIgnorePoly().empty();
+#endif
+    return false;
+  }
+
+  template<class System> static bool fourBodyDisabled(System& system)
+  {
+    if constexpr (requires { system.Get4bCutoff(); })
+      return system.Get4bCutoff() <= std::numeric_limits<double>::epsilon();
+    return false;
+  }
+
   double evaluate(bblock::System& system, const std::string& monomer)
   {
+#if defined(RASPA_LOCAL_1B_NATIVE_DISPATCH)
     // GetRealXyz applies native SetPBC, just as OneBodyEnergy(false) does.
     const auto xyz = system.GetRealXyz();
     const std::size_t count = xyz.size() / 9;
@@ -56,6 +76,9 @@ class MonomerLedger
       total += batch;
     }
     return total;
+#else
+    return system.OneBodyEnergy(false);
+#endif
   }
 };
 }  // namespace raspa_mbx

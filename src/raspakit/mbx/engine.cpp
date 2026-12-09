@@ -703,7 +703,7 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
   const bool useLocalMonomer = !withGradients && slot.localMonomerEnergy && engine.facts.builtInDatabase &&
                                slot.runs.size() == 1 && slot.runs.front().siteNames.size() == 3 &&
                                (slot.runs.front().monomer == "h2o" || slot.runs.front().monomer == "co2") &&
-                               mbx.Get1bIgnorePoly().empty();
+                               raspa_mbx::MonomerLedger::supported(mbx);
   terms[MBXEngine::OneBody] = useLocalMonomer ? slot.monomerLedger.evaluate(mbx, slot.runs.front().monomer)
                                               : mbx.OneBodyEnergy(false);
   const bool localWater = !withGradients && slot.localWaterEligible;
@@ -760,7 +760,7 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
   terms[MBXEngine::TwoBody] = term(0, [&] { return clusterTerm(2); });
   terms[MBXEngine::ThreeBody] = term(1, [&] { return clusterTerm(3); });
   terms[MBXEngine::FourBody] = term(2, [&] {
-    if (useLocalMonomer && mbx.Get4bCutoff() <= std::numeric_limits<double>::epsilon()) return 0.0;
+    if (useLocalMonomer && raspa_mbx::MonomerLedger::fourBodyDisabled(mbx)) return 0.0;
     return mbx.FourBodyEnergy(withGradients);
   });
   // An MBX that mbx/gpu-pme prepared has entry points for the energy alone: the reciprocal dispersion that
