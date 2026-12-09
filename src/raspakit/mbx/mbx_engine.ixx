@@ -128,6 +128,7 @@ export struct MBXEngine
     bool gpuInductionGraphReuse{};
     bool waterTrimerIncidentList{};
     bool gpuWaterTrimerParallelPIP{};
+    bool gpuPackedTermResults{};
     bool gpuFusedDimerRows{};
     bool localMonomerEnergy{};
     bool gpuWaterPairTensorReuse{};
@@ -166,6 +167,7 @@ export struct MBXEngine
                         gpuInductionGraphReuse,
                         waterTrimerIncidentList,
                         gpuWaterTrimerParallelPIP,
+                        gpuPackedTermResults,
                         gpuFusedDimerRows,
                         localMonomerEnergy,
                         gpuWaterPairTensorReuse,

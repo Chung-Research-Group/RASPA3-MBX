@@ -20,6 +20,11 @@ module;
 #pragma GCC push_options
 #pragma GCC optimize("no-fast-math")
 #endif
+#if defined(__ELF__)
+extern "C" void raspa_run_packed_terms(void(*)(void*),void*) __attribute__((weak));
+#else
+static constexpr auto raspa_run_packed_terms=static_cast<void(*)(void(*)(void*),void*)>(nullptr);
+#endif
 #include "accepted_pair_pip.hpp"
 #include "bblock/system.h"
 #include "guest_ewald.h"
@@ -82,6 +87,7 @@ struct MBXEngine::Slot
   bool useWaterTrimers{}, gpuWaterTrimers{}, useCO2Clusters{};
   bool waterTrimerIncidentList{};
   bool gpuWaterTrimerParallelPIP{};
+  bool gpuPackedTermResults{};
   bool gpuFusedDimerRows{};
   bool localMonomerEnergy{};
   bool usePairCache{}, waterPairModel{}, gpuPairCache{}, profileDispersion{};
@@ -757,16 +763,28 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
     }
     return order == 2 ? mbx.TwoBodyEnergy(withGradients) : mbx.ThreeBodyEnergy(withGradients);
   };
-  terms[MBXEngine::TwoBody] = term(0, [&] { return clusterTerm(2); });
-  terms[MBXEngine::ThreeBody] = term(1, [&] { return clusterTerm(3); });
-  terms[MBXEngine::FourBody] = term(2, [&] {
+  const auto runComponent = [&](unsigned component) {
+    switch (component) {
+      case 0: {
+terms[MBXEngine::TwoBody] = term(0, [&] { return clusterTerm(2); });
+        break;
+      }
+      case 1: {
+terms[MBXEngine::ThreeBody] = term(1, [&] { return clusterTerm(3); });
+        break;
+      }
+      case 2: {
+terms[MBXEngine::FourBody] = term(2, [&] {
     if (useLocalMonomer && raspa_mbx::MonomerLedger::fourBodyDisabled(mbx)) return 0.0;
     return mbx.FourBodyEnergy(withGradients);
   });
   // An MBX that mbx/gpu-pme prepared has entry points for the energy alone: the reciprocal dispersion that
   // keeps its transforms (the default; MBX_DISPERSION_ENERGY_ONLY=0 for the one of MBX) and the electrostatics of the CUDA extension
   // (MBX_GPU_ELECTROSTATICS=1). Both fall back to the calculation of MBX itself, which the gradients always use.
-  terms[MBXEngine::Dispersion] =
+        break;
+      }
+      case 3: {
+terms[MBXEngine::Dispersion] =
       term(3,
            [&]
            {
@@ -792,6 +810,34 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
 #endif
              return mbx.Dispersion(withGradients);
            });
+        break;
+      }
+    }
+  };
+  if (slot.gpuPackedTermResults && !withGradients && slot.gpuPairCache && slot.gpuWaterTrimers &&
+      slot.dispersionMode==3 && slot.gpuReciprocalDispersion && slot.waterPairModel) {
+    if (!raspa_run_packed_terms) throw std::runtime_error("Packed MBX results require the matching CUDA companion");
+    struct Steps {
+      decltype(runComponent)& compute;
+      MBXEngine& engine;
+      unsigned next=0;
+      double elapsed=0;
+    } steps{runComponent,engine};
+    raspa_run_packed_terms([](void* raw) {
+        auto& steps=*static_cast<Steps*>(raw);
+        while(steps.next<4) {
+          const auto component=steps.next++;
+          const auto before=steps.elapsed;
+          const auto start=std::chrono::steady_clock::now();
+          steps.compute(component);
+          const double nested=steps.elapsed-before;
+          steps.engine.statistics.seconds[component]-=nested;
+          steps.elapsed=before+std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        }
+    },&steps);
+  } else {
+    for(unsigned i=0;i<4;++i)runComponent(i);
+  }
   if (referencePermanent)
   {
     if (withGradients) throw std::logic_error("The guest Ewald block reference is energy only");
@@ -1227,6 +1273,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     slot.gpuWaterTrimers = options.gpuWaterTrimers;
     slot.waterTrimerIncidentList = options.waterTrimerIncidentList;
     slot.gpuWaterTrimerParallelPIP = options.gpuWaterTrimerParallelPIP;
+    slot.gpuPackedTermResults = options.gpuPackedTermResults;
     slot.gpuFusedDimerRows = options.gpuFusedDimerRows;
     slot.localMonomerEnergy = options.localMonomerEnergy;
     slot.useWaterTrimers = options.waterTrimerCache && facts.builtInDatabase && host.charges.empty() &&

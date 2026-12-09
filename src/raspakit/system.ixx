@@ -143,7 +143,7 @@ export struct System
          std::optional<bool> mbxReuseFrameworkSiteFields = {}, std::optional<bool> mbxBlockDuringEquilibration = {},
          bool useGPUPME = false, MBXSettingOverrides mbxSettingOverrides = {});
 
-  std::uint64_t versionNumber{13};
+  std::uint64_t versionNumber{14};
 
   // Settings are captured when the input is read and carried in binary checkpoints.
   std::string mbxSettings{};
@@ -186,6 +186,7 @@ export struct System
     bool gpuInductionGraphReuse{};
     bool waterTrimerIncidentList{};
     bool gpuWaterTrimerParallelPIP{};
+    bool gpuPackedTermResults{};
     bool gpuFusedDimerRows{};
     bool localMonomerEnergy{};
     bool gpuFrameworkPairDifference{};

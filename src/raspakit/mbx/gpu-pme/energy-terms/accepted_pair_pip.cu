@@ -1,3 +1,4 @@
+#include "term_result_batch.cuh"
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -395,7 +396,7 @@ extern "C" int raspa_pair_pip_evaluate(void* opaque, int water, int slot, int ba
   pp::rowSums<<<n, 128>>>(n, target.energy.p, w.row.p);
   pp::result<<<1, 1>>>(n, w.row.p, w.result.p);
   pp::checkCuda(cudaGetLastError(), "launch PIP pair ledger");
-  pp::checkCuda(cudaMemcpy(values, w.result.p, 2 * sizeof(double), cudaMemcpyDeviceToHost),
+  pp::checkCuda(raspa_term_returns::read(raspa_term_returns::Pair,values,w.result.p,2),
                 "read PIP energy and rounding bound");
   return 0;
 }
@@ -436,7 +437,7 @@ extern "C" int raspa_pair_pip_evaluate_v2(void* opaque, int water, int slot, int
       target.energy.p,w.row.p,w.result.p,finished);
     pp::checkCuda(cudaGetLastError(),"launch changed dimer rows");
     double summary[4]{};
-    pp::checkCuda(cudaMemcpy(summary,w.result.p,sizeof(summary),cudaMemcpyDeviceToHost),"read dimer rows");
+    pp::checkCuda(raspa_term_returns::read(raspa_term_returns::Pair,summary,w.result.p,4),"read dimer rows");
     values[0]=summary[0]; values[1]=summary[1]; *newPairs=static_cast<int>(summary[2]);
     if (summary[3]!=0.0) return 2;
     if (members) pp::checkCuda(cudaMemcpy(members,w.members.p,n*sizeof(int),cudaMemcpyDeviceToHost),"check dimer row membership");
@@ -519,12 +520,12 @@ extern "C" int raspa_pair_pip_evaluate_v2(void* opaque, int water, int slot, int
     pp::result<<<1, 1>>>(n, w.row.p, w.result.p);
   }
   pp::checkCuda(cudaGetLastError(), "evaluate local dimer route");
-  pp::checkCuda(cudaMemcpy(values, w.result.p, (incremental && local ? 4 : 2) * sizeof(double), cudaMemcpyDeviceToHost),
-                "read dimer reduction");
-  if (deviceList && local && added >= 0)
+  int counts[2]{};
+  const bool needCounts=deviceList && local && added>=0;
+  pp::checkCuda(raspa_term_returns::read(raspa_term_returns::Pair,values,w.result.p,incremental&&local ? 4 : 2,
+                                        needCounts ? counts : nullptr,needCounts ? w.count.p : nullptr),"read dimer summary");
+  if (needCounts)
   {
-    int counts[2]{};
-    pp::checkCuda(cudaMemcpy(counts, w.count.p, sizeof(counts), cudaMemcpyDeviceToHost), "read local dimer count");
     *newPairs = counts[0];
     if (counts[1]) return 2;
     if (members)

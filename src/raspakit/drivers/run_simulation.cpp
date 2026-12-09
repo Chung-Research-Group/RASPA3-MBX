@@ -99,7 +99,7 @@ void runSimulation(InputReader& inputReader)
         if (options.mc.requested.contains("MBXUseGPUPME") ||
             !(storedPCG || storedWaterCache || storedCO2Cache || storedBufferedCBMC || savedPairOptions.gpuAcceptedDimerCache ||
               savedPairOptions.gpuInductionStreamOverlap || savedPairOptions.gpuFrameworkPairDifference ||
-              savedPairOptions.gpuCBMCReusePacking || savedPairOptions.mbxGPUCBMCTrialGeometry))
+              savedPairOptions.gpuCBMCReusePacking || savedPairOptions.mbxGPUCBMCTrialGeometry || savedPairOptions.gpuPackedTermResults))
           system.mbxUseGPUPME = options.useGPUPME;
         if (storedPCG && !system.mbxUseGPUPME)
           throw std::runtime_error("The binary restart uses molecular PCG and requires MBXUseGPUPME.");
@@ -151,6 +151,8 @@ void runSimulation(InputReader& inputReader)
           system.mbxMCAcceleration.waterTrimerIncidentList = savedPairOptions.waterTrimerIncidentList;
         if (!options.mc.requested.contains("MBXGPUWaterTrimerParallelPIP"))
           system.mbxMCAcceleration.gpuWaterTrimerParallelPIP = savedPairOptions.gpuWaterTrimerParallelPIP;
+        if (!options.mc.requested.contains("MBXGPUPackedTermResults"))
+          system.mbxMCAcceleration.gpuPackedTermResults = savedPairOptions.gpuPackedTermResults;
         if (!options.mc.requested.contains("MBXGPUFusedDimerRows"))
           system.mbxMCAcceleration.gpuFusedDimerRows = savedPairOptions.gpuFusedDimerRows;
         if (!options.mc.requested.contains("MBXLocalMonomerEnergy"))

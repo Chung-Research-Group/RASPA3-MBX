@@ -5063,6 +5063,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
         execution.gpuInductionGraphReuse = executionOption("MBXGPUInductionGraphReuse", nullptr, false, requireExplicitDevice);
         execution.waterTrimerIncidentList = executionOption("MBXWaterTrimerIncidentList", nullptr, false, requireExplicitDevice);
         execution.gpuWaterTrimerParallelPIP = executionOption("MBXGPUWaterTrimerParallelPIP", nullptr, false, requireExplicitDevice);
+        execution.gpuPackedTermResults = executionOption("MBXGPUPackedTermResults", nullptr, false, requireExplicitDevice);
         execution.gpuFusedDimerRows = executionOption("MBXGPUFusedDimerRows", nullptr, false, requireExplicitDevice);
         execution.localMonomerEnergy = executionOption("MBXLocalMonomerEnergy", nullptr, false, false);
         execution.gpuFrameworkPairDifference = executionOption("MBXGPUFrameworkPairDifference", nullptr, false, requireExplicitDevice);
@@ -8233,6 +8234,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
       "MBXGPUInductionGraphReuse",
       "MBXWaterTrimerIncidentList",
       "MBXGPUWaterTrimerParallelPIP",
+      "MBXGPUPackedTermResults",
       "MBXGPUFusedDimerRows",
       "MBXLocalMonomerEnergy",
       "MBXGPUFrameworkPairDifference",
