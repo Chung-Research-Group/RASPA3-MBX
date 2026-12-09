@@ -55,3 +55,15 @@ Set `RASPA_MBX_CACHE_STATS=1` for cache and GPU counters, `RASPA_MBX_TRACE_BLOCK
 ## Build options
 
 The CMake defaults for `BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` and `BUILD_TESTING_MBX` are all `OFF`. Enable `BUILD_MBX` to build with MBX and `BUILD_MBX_GPU_PME` for GPU electrostatics support. An MBX build fetches the pinned library unless `MBX_ROOT` specifies an installation prefix or `RASPA_USE_SYSTEM_MBX` selects an installed library. The Linux `raspa-mbx` preset selects an installed MBX. `BUILD_TESTING_MBX` enables the MBX tests when the general test suite is disabled. [Installation](../INSTALLATION.md#optional-mbx-support)
+
+## Experimental CUDA options
+
+| Systems[] key | Fresh-run default | Evaluation path |
+| --- | --- | --- |
+| `MBXGPUWaterTrimers` | `false` | Evaluate changed MB-pol trimers in FP64 on the CUDA device. Requires rigid bulk water and `MBXWaterTrimerCache`. |
+| `MBXGPUInductionGraph` | `false` | Capture and replay molecular-PCG iterations for supported bulk water and CO₂/framework calculations. Requires GPU PME, molecular PCG and mutual induction. |
+| `MBXGPUInductionPollInterval` | `0` | Select native convergence polling (0), every iteration (1), or every two iterations (2). Device convergence and final residual checks still apply. |
+| `MBXGPUCBMCBufferedTransfers` | `false` | Reuse a content-checked guest background and stage sparse uploads for rigid CO₂ trial evaluation. Requires `MBXGPUCBMCTrialEnergies`. |
+
+Electrostatic and dispersion PME meshes, Ewald parameters and mesh densities are defined in the MBX settings file. Changing any mesh changes the discretization. See the [smooth-grid input generator](../src/raspakit/mbx/gpu-pme/README-grid.md).
+
