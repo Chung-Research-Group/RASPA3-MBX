@@ -706,7 +706,14 @@ std::optional<RunningEnergy> CBMC::gpuFrameworkDifference(const GrowContext& con
 #endif
 }
 
-std::vector<std::optional<RunningEnergy>> CBMC::rigidCO2TrialEnergies(const GrowContext &inputContext,
+std::vector<std::optional<RunningEnergy>> CBMC::rigidCO2TrialEnergies(
+    const GrowContext &context, const Component &component, std::span<const std::span<const Atom>> sets,
+    bool firstBeads, bool *oldGuestOverlap) noexcept
+{
+  return scoreRigidCO2TrialBatch(context, component, sets, firstBeads, oldGuestOverlap, false);
+}
+
+std::vector<std::optional<RunningEnergy>> CBMC::scoreRigidCO2TrialBatch(const GrowContext &inputContext,
                                                                       const Component &component,
                                                                       std::span<const std::span<const Atom>> sets,
                                                                       bool firstBeads, bool *oldGuestOverlap, bool deferredGather) noexcept

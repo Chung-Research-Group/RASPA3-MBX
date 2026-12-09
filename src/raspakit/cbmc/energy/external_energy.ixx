@@ -114,7 +114,12 @@ void gatherNeighbourhood(const GrowContext& context, Interactions::Neighbourhood
 
 [[nodiscard]] std::vector<std::optional<RunningEnergy>> rigidCO2TrialEnergies(
     const GrowContext &context, const Component &component, std::span<const std::span<const Atom>> sets,
-    bool firstBeads, bool *oldGuestOverlap = nullptr, bool deferredGather = false) noexcept;
+    bool firstBeads, bool *oldGuestOverlap = nullptr) noexcept;
+
+/// Score a growth step whose neighbourhood may be gathered lazily after a device fallback.
+[[nodiscard]] std::vector<std::optional<RunningEnergy>> scoreRigidCO2TrialBatch(
+    const GrowContext &context, const Component &component, std::span<const std::span<const Atom>> sets,
+    bool firstBeads, bool *oldGuestOverlap, bool deferredGather) noexcept;
 
 /// External energies of single first-bead trial positions; positions in a blocked pocket or with an
 /// overlap are dropped from the result.

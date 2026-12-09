@@ -88,7 +88,7 @@ EvaluatedTrials evaluateTrials(const CBMC::GrowContext &context, const Component
   }
   if (rigidBatch)
   {
-    const auto batch = CBMC::rigidCO2TrialEnergies(batchContext, component, trialSets, false, oldGuestOverlap, deferred);
+    const auto batch = CBMC::scoreRigidCO2TrialBatch(batchContext, component, trialSets, false, oldGuestOverlap, deferred);
     for (std::size_t i = 0; i < batch.size(); ++i)
     {
       if (stepTrials[i].dead || !batch[i]) continue;
