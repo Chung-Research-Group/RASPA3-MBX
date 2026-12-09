@@ -82,6 +82,5 @@ Set these keys in `simulation.json` under `Systems[]`. The defaults apply to fre
 | `MBXGPUFrameworkPairDifference` | `false` | Evaluate explicit framework–CO₂ van der Waals and real-space Coulomb energy changes for supported rigid translations and rotations. |
 | `MBXGPUCBMCReusePacking` | `false` | Reuse checked framework data and gather CPU neighbors on demand when scoring rigid CO₂ CBMC trials. |
 | `MBXGPUCBMCTrialGeometry` | `false` | Place rigid CO₂ trial sites on GPU using the rotations drawn by the host. Used with GPU trial scoring. |
-| `MBXGPUFusedDimerRows` | `false` | Build the changed dimer row and reduce the accepted pair ledger in two CUDA kernels on the supported full-sum path. |
+| `MBXGPUFusedDimerRows` | `false` | Build the changed dimer row and reduce the accepted pair ledger in two CUDA kernels on the supported full-sum path (MBXGPUIncrementalDimerSum disabled). |
 | `MBXLocalMonomerEnergy` | `false` | Reuse unchanged one-body terms, skip a disabled four-body evaluation and reuse the accepted energy within eligible fixed-population trial moves. |
-
