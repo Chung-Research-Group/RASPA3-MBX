@@ -67,3 +67,4 @@ The CMake defaults for `BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` 
 
 Electrostatic and dispersion PME meshes, Ewald parameters and mesh densities are defined in the MBX settings file. Changing any mesh changes the discretization. See the [smooth-grid input generator](../src/raspakit/mbx/gpu-pme/README-grid.md).
 
+A binary continuation inherits an active buffered CBMC path when its options are omitted. Explicitly disabling GPU trial scoring also disables inherited buffering. An explicit request for buffering requires GPU trial scoring on the resumed run.
