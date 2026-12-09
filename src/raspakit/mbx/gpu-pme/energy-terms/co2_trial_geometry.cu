@@ -40,7 +40,9 @@ __global__ void transform(std::size_t count,const double* rotations,Shape body,d
   const int axis=static_cast<int>(i%3);
   const double* offset=body.offset+3*((i%6)/3);
   const double* row=rotations+9*(i/6)+3*axis;
-  const double rotated=row[0]*offset[0]+row[1]*offset[1]+row[2]*offset[2];
+  // Match the two rounded multiplications and additions contracted by the host FP64 matrix-vector kernel.
+  const double xy=__fma_rn(row[0],offset[0],__dmul_rn(row[1],offset[1]));
+  const double rotated=__fma_rn(row[2],offset[2],xy);
   sites[i]=body.anchor[axis]+rotated;
 }
 }
