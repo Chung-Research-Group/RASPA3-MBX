@@ -4151,6 +4151,8 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.mbxMCAcceleration.gpuFrameworkPairDifference;
   archive << s.mbxMCAcceleration.gpuCBMCReusePacking;
   archive << s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
+  // v14 experimental binaries assigned incompatible meanings to this legacy bit.
+  archive << false;
   archive << s.mbxMCAcceleration.gpuPackedTermResults;
 
 #if DEBUG_ARCHIVE
@@ -4511,7 +4513,12 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
   s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry = false;
   if (versionNumber >= 13) archive >> s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
   s.mbxMCAcceleration.gpuPackedTermResults = false;
-  if (versionNumber >= 14) archive >> s.mbxMCAcceleration.gpuPackedTermResults;
+  if (versionNumber >= 14)
+  {
+    bool reservedLegacyExperimentalFlag{};
+    archive >> reservedLegacyExperimentalFlag;
+  }
+  if (versionNumber >= 15) archive >> s.mbxMCAcceleration.gpuPackedTermResults;
   s.forceField.mbxGPUCBMCTrialGeometry = s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
   s.forceField.gpuFrameworkPairDifference = s.mbxMCAcceleration.gpuFrameworkPairDifference;
   s.forceField.gpuCBMCReusePacking = s.mbxMCAcceleration.gpuCBMCReusePacking;
