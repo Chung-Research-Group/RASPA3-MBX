@@ -1335,6 +1335,7 @@ nlohmann::json System::jsonMBXMCExecution() const
           {"MBXGPUInductionGraphReuse", mbxMCAcceleration.gpuInductionGraphReuse},
           {"MBXWaterTrimerIncidentList", mbxMCAcceleration.waterTrimerIncidentList},
           {"MBXGPUWaterTrimerParallelPIP", mbxMCAcceleration.gpuWaterTrimerParallelPIP},
+          {"MBXGPUPackedTermResults", mbxMCAcceleration.gpuPackedTermResults},
           {"MBXGPUFusedDimerRows", mbxMCAcceleration.gpuFusedDimerRows},
           {"MBXLocalMonomerEnergy", mbxMCAcceleration.localMonomerEnergy},
           {"MBXGPUFrameworkPairDifference", mbxMCAcceleration.gpuFrameworkPairDifference},
