@@ -1573,6 +1573,10 @@ void MonteCarlo::output()
         system.framework.transform([](const Framework& f) { return f.numberOfUnitCells; }));
     outputJsons[system_id]["properties"]["averageEnthalpy"] =
         system.averageEnthalpiesOfAdsorption.jsonAveragesStatistics(system.swappableComponents, system.components);
+    if (system.mbxMCAcceleration.keepCacheOnCheckpointWrite || system.mbxMCAcceleration.bufferedEnergyLog)
+      outputJsons[system_id]["output"]["mbxCheckpointIO"] = {
+          {"retainedCacheCheckpointWrites", system.retainedCacheCheckpointWrites},
+          {"acceptedLogSnapshotFlushes", system.acceptedLogSnapshotFlushes}};
     outputJsons[system_id]["properties"]["averagePartialMolarProperties"] =
         system.averagePartialMolarProperties.jsonAveragesStatistics(system.swappableComponents, system.components);
 

@@ -3841,7 +3841,12 @@ void System::configureEnergyTermsLog(std::string filePath, bool append)
 
 void System::flushEnergyTermsLog() const
 {
-  if (energyTermsLogSink.stream) std::flush(*energyTermsLogSink.stream);
+  if (energyTermsLogSink.stream)
+  {
+    std::flush(*energyTermsLogSink.stream);
+    if (mbxMCAcceleration.bufferedEnergyLog && !*energyTermsLogSink.stream)
+      throw std::runtime_error(std::format("Unable to flush accepted energies to '{}'", energyTermsLogSink.filePath));
+  }
   if (energyTermsLogSink.widomStream) std::flush(*energyTermsLogSink.widomStream);
 }
 
@@ -3894,9 +3899,11 @@ void System::writeAcceptedEnergyLog(std::string_view moveType, std::size_t compo
            << totalEnergy.ewald_fourier + totalEnergy.ewald_self + totalEnergy.ewald_exclusion << ',';
   }
   output << energyDifference << ',' << acceptanceProbability << '\n';
-  // std::flush_emit, which libc++ does not have
   output.emit();
-  target.flush();
+  if (!mbxMCAcceleration.bufferedEnergyLog || !energyTermsLogSink.stream)
+    target.flush();
+  else if (!output)
+    throw std::runtime_error(std::format("Unable to write accepted energies to '{}'", energyTermsLogSink.filePath));
 }
 
 void System::writeWidomEnergyLog(std::size_t componentId, const RunningEnergy& trialTotalEnergy,
@@ -3959,8 +3966,15 @@ void System::writeWidomEnergyLog(std::size_t componentId, const RunningEnergy& t
 
 Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System& s)
 {
-  // (a run that continues from this file has no energies of the evaluations before it)
-  if (s.usesMBX()) s.mbx.forgetEnergies();
+  if (s.mbxMCAcceleration.bufferedEnergyLog) s.flushEnergyTermsLog();
+  if (s.usesMBX())
+  {
+    // Execution caches are never serialized. A reader always starts cold.
+    if (s.mbxMCAcceleration.keepCacheOnCheckpointWrite)
+      ++s.retainedCacheCheckpointWrites;
+    else
+      s.mbx.forgetEnergies();
+  }
   archive << s.versionNumber;
 
   archive << s.temperature;
@@ -4408,6 +4422,10 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
   s.mbxUseGPUPME = false;
   s.mbxSettingOverrides = {};
   s.writeEnergyLog = false;
+  s.mbxMCAcceleration.keepCacheOnCheckpointWrite = false;
+  s.mbxMCAcceleration.bufferedEnergyLog = false;
+  s.retainedCacheCheckpointWrites = 0;
+  s.acceptedLogSnapshotFlushes = 0;
   s.computeZeroLoadingHeatOfAdsorption = false;
   s.mbxSettings.clear();
   s.mbxFrameworkPermanentEnergy = 0.0;
@@ -4611,6 +4629,12 @@ void System::writeRestartFile(std::size_t systemId)
   }
 
   std::string fileNameString = std::format("output/restart_{}_{}.s{}.json", temperature, input_pressure, systemId);
+  // Snapshot consumers record the accepted-energy CSV byte offset when this file opens.
+  if (mbxMCAcceleration.bufferedEnergyLog && energyTermsLogSink.stream)
+  {
+    flushEnergyTermsLog();
+    ++acceptedLogSnapshotFlushes;
+  }
   std::ofstream file(fileNameString);
   file << json.dump(2);
 }

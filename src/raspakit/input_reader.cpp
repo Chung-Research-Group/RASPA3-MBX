@@ -4990,6 +4990,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
           if (const char* setting = std::getenv(environment)) return std::string_view(setting) == "1";
         return defaultValue;
       };
+      execution.keepCacheOnCheckpointWrite = executionOption("MBXKeepCacheOnCheckpointWrite", nullptr, false, false);
+      execution.bufferedEnergyLog = executionOption("MBXBufferedEnergyLog", nullptr, false, false);
       const bool requireExplicitDevice = !restartFromBinary || value.contains("MBXUseGPUPME");
       current.forceField.mbxGPUCBMCTrialEnergies =
           executionOption("MBXGPUCBMCTrialEnergies", nullptr, false, requireExplicitDevice);
@@ -8236,6 +8238,8 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
       "MBXGPUWaterTrimerParallelPIP",
       "MBXGPUPackedTermResults",
       "MBXGPUFusedDimerRows",
+      "MBXKeepCacheOnCheckpointWrite",
+      "MBXBufferedEnergyLog",
       "MBXLocalMonomerEnergy",
       "MBXGPUFrameworkPairDifference",
       "MBXGPUCBMCReusePacking",

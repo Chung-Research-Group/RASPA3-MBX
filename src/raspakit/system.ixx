@@ -156,6 +156,9 @@ export struct System
   std::optional<bool> mbxBlockDuringEquilibration;
   struct MBXMCAcceleration
   {
+    // Runtime I/O policy comes from the current input, including after a binary restart.
+    bool keepCacheOnCheckpointWrite{};
+    bool bufferedEnergyLog{};
     bool localWaterClusters{};
     bool gpuWaterTwoBody{};
     bool gpuWaterTwoBodyRebuilds{};
@@ -426,6 +429,8 @@ export struct System
     EnergyTermsLogSink& operator=(EnergyTermsLogSink&&) noexcept = default;
   };
   mutable EnergyTermsLogSink energyTermsLogSink{};
+  mutable std::size_t retainedCacheCheckpointWrites{};
+  std::size_t acceptedLogSnapshotFlushes{};
 
   std::vector<std::vector<std::size_t>> numberOfPseudoAtoms;
   std::vector<std::size_t> totalNumberOfPseudoAtoms;
