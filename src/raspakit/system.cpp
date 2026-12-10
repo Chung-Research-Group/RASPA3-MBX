@@ -4609,7 +4609,7 @@ bool System::applyInitialVelocities()
   return applied;
 }
 
-void System::writeRestartFile(std::size_t systemId)
+nlohmann::json System::moleculeCoordinatesJSON() const
 {
   nlohmann::json json;
 
@@ -4630,6 +4630,36 @@ void System::writeRestartFile(std::size_t systemId)
     json[components[component_id].name] = positions;
   }
 
+  return json;
+}
+
+void System::writeProductionFrame(std::size_t systemId, std::size_t completedCycle) const
+{
+  const auto option = mbxMCAcceleration.requested.find("MBXWriteProductionFrames");
+  if (option == mbxMCAcceleration.requested.end() || !option->second) return;
+
+  auto frame = moleculeCoordinatesJSON();
+  frame["SimulationBox"] = simulationBox;
+  frame["production_cycle"] = completedCycle;
+  if (energyTermsLogSink.stream)
+  {
+    // The logical position includes buffered rows without flushing the accepted-move log.
+    const auto end = energyTermsLogSink.stream->tellp();
+    if (end >= 0) frame["accepted_energy_log_bytes"] = static_cast<std::streamoff>(end);
+  }
+  std::filesystem::create_directories("production_frames");
+  const std::string path = std::format("production_frames/s{}-c{:06}.json", systemId, completedCycle);
+  std::ofstream file;
+  file.exceptions(std::ios::badbit | std::ios::failbit);
+  file.open(path + ".tmp");
+  file << frame.dump() << '\n';
+  file.close();
+  std::filesystem::rename(path + ".tmp", path);
+}
+
+void System::writeRestartFile(std::size_t systemId)
+{
+  const auto json = moleculeCoordinatesJSON();
   std::string fileNameString = std::format("output/restart_{}_{}.s{}.json", temperature, input_pressure, systemId);
   // Snapshot consumers record the accepted-energy CSV byte offset when this file opens.
   if (mbxMCAcceleration.bufferedEnergyLog && energyTermsLogSink.stream)

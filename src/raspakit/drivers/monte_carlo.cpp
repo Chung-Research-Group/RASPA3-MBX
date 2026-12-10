@@ -161,6 +161,10 @@ void MonteCarlo::run()
   {
     if (system.mbxBlockDuringEquilibration.value_or(false) && !configuredGrandBlockLength(system))
       throw std::invalid_argument("MBXBlockDuringEquilibration requires a positive MBXCBMCBlockLength");
+    const auto framePolicy = system.mbxMCAcceleration.requested.find("MBXWriteProductionFrames");
+    if (framePolicy != system.mbxMCAcceleration.requested.end() && framePolicy->second &&
+        (configuredGrandBlockLength(system) || mbxBlockClock.candidate))
+      throw std::invalid_argument("MBXWriteProductionFrames requires a resolved, unblocked Monte Carlo state");
     system.validateMBXMonteCarloConfiguration();
   }
   if (!systems.empty() && (mbxBlockClock.candidate || configuredGrandBlockLength(systems.front())))
@@ -1354,7 +1358,12 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
 
     for (std::size_t system_id{0}; System& system : systems)
     {
-      if (outputToFiles) system.writeSampledPropertiesMC(system_id, currentCycle);
+      if (outputToFiles)
+      {
+        system.writeSampledPropertiesMC(system_id, currentCycle);
+        if (printEvery && (currentCycle + 1uz) % printEvery == 0uz)
+          system.writeProductionFrame(system_id, currentCycle + 1uz);
+      }
 
       ++system_id;
     }

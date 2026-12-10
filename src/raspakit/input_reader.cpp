@@ -4993,6 +4993,9 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       execution.keepCacheOnCheckpointWrite = executionOption("MBXKeepCacheOnCheckpointWrite", nullptr, false, false);
       execution.bufferedEnergyLog = executionOption("MBXBufferedEnergyLog", nullptr, false, false);
       (void) executionOption("MBXPerformanceSummary", nullptr, useMBXCalculator, false);
+      if (executionOption("MBXWriteProductionFrames", nullptr, false, false) &&
+          (!ordinaryMC || effectiveBlockLength != 0))
+        throw std::invalid_argument("MBXWriteProductionFrames requires ordinary MBX Monte Carlo without a pending block.");
       const bool requireExplicitDevice = !restartFromBinary || value.contains("MBXUseGPUPME");
       current.forceField.mbxGPUCBMCTrialEnergies =
           executionOption("MBXGPUCBMCTrialEnergies", nullptr, false, requireExplicitDevice);
@@ -8240,6 +8243,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
       "MBXGPUPackedTermResults",
       "MBXGPUFusedDimerRows",
       "MBXPerformanceSummary",
+    "MBXWriteProductionFrames",
       "MBXKeepCacheOnCheckpointWrite",
       "MBXBufferedEnergyLog",
       "MBXLocalMonomerEnergy",

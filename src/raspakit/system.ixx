@@ -2371,6 +2371,8 @@ export struct System
   friend Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System& s);
   friend Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s);
 
+  nlohmann::json moleculeCoordinatesJSON() const;
+  void writeProductionFrame(std::size_t systemId, std::size_t completedCycle) const;
   void writeRestartFile(std::size_t systemId);
 
   std::string repr() const;
