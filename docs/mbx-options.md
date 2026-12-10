@@ -38,6 +38,17 @@ Omitted PME overrides inherit the MBX settings. A binary continuation keeps the 
 
 Two related system flags default to `false`. `PrintEnergyTerms` (alias `WriteEnergyLog`) writes accepted-move and conventional Widom energies. `ComputeZeroLoadingHeatOfAdsorption` enables the Widom estimator for a rigid test molecule in an empty, rigid framework at fixed volume with positive `WidomProbability`. [Input manual](manual/commands.md)
 
+### Checkpoints, output and timing
+
+These flags are read from `Systems[]` in the current `simulation.json`, including on binary restart.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `MBXKeepCacheOnCheckpointWrite` | `false` | Keep the live MBX energy caches when writing a binary checkpoint. Loading a checkpoint starts with empty caches. |
+| `MBXBufferedEnergyLog` | `false` | With `PrintEnergyTerms` enabled, buffer accepted-move CSV rows and flush at coordinate restart, binary checkpoint and normal shutdown. |
+| `MBXPerformanceSummary` | `true` for MBX Monte Carlo | Report production and full-run wall time, uncached scalar evaluations, cache hits and gradient calls in the native text and JSON outputs. A resumed process reports its own interval. |
+| `MBXWriteProductionFrames` | `false` | In ordinary MBX Monte Carlo with no polarization block, save coordinates and the simulation cell in `production_frames/` every `PrintEvery` completed production cycles. Each frame includes the accepted-energy CSV byte offset when that log is open. |
+
 ## Process environment
 
 | Variable | Default | Effect |
