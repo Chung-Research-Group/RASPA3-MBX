@@ -8,6 +8,7 @@ import mbx_engine;
 import mc_moves_move_types;
 import mc_moves_statistics;
 import mbx_proposal_performance;
+import mbx_scope_diagnostics;
 
 namespace MBXPerfDetail
 {
@@ -77,6 +78,7 @@ export class MBXProductionMeter
   std::vector<MBXProposalMeter> da;
   std::span<MBXProposalMeter> previous;
   Sample before{};
+  MBXDiagnostics::Window engineWindow;
   std::size_t first{}, initialSteps{}, cycles{};
   TimePoint start{}, stop{};
   bool checked{}, resumed{}, bound{};
@@ -85,7 +87,6 @@ export class MBXProductionMeter
   {
     if (!bound) return;
     mbxActiveProposalMeters = previous;
-    for (auto* s : selected) s->setMBXPerformanceTracking(false);
     bound = false;
   }
 public:
@@ -115,7 +116,7 @@ public:
     previous = mbxActiveProposalMeters;
     mbxActiveProposalMeters = da;
     bound = true;
-    for (auto* s : selected) s->setMBXPerformanceTracking(true);
+    engineWindow.open(systems);
   }
   void enterCycle(TimePoint t) { if (bound && !cycles) start = t; }
   void leaveCycle(TimePoint t) { if (bound) { stop=t; ++cycles; } }
@@ -247,6 +248,7 @@ public:
        {"pinned_trial_active",(b.perfPinWindows>a.perfPinWindows || b.perfPinnedQueries>a.perfPinnedQueries)},
        {"scf_counter_available",b.perfSCFCounterAvailable},{"monitored_scf_iterations_per_uncached_exact",solves?quotient(iterations,exact):JSON(nullptr)},{"monitored_scf_solves",b.perfSCFCounterAvailable?JSON(solves):JSON(nullptr)},
        {"monitored_scf_iterations",b.perfSCFCounterAvailable?JSON(iterations):JSON(nullptr)},{"iterations_per_monitored_solve",quotient(iterations,solves)}};
+    report["scope_diagnostics"]=engineWindow.finish(resumed ? "Production-only (resumed segment)" : "Production-only",wall,cycles,steps);
     return report;
   }
 };
@@ -256,7 +258,8 @@ export std::string formatMBXProductionSummary(const nlohmann::json& j)
   auto number=[](const nlohmann::json& value)
   { return value.is_null() ? std::string{"n/a"} : std::format("{:.4f}",value.get<double>()); };
   std::ostringstream out;
-  std::println(out, "\nMBX Performance Summary");
+  out << MBXDiagnostics::format(j.at("scope_diagnostics"),"[% of prod wall]");
+  std::println(out, "Production MC cost breakdown");
   std::println(out, "{} cycles {}-{} | {} selected MC steps | {:.6f} s wall",
                j.at("scope").get<std::string>(),j.at("first_cycle_one_based").get<std::size_t>(),
                j.at("last_cycle_one_based").get<std::size_t>(),j.at("selected_mc_steps_all_systems").get<std::size_t>(),

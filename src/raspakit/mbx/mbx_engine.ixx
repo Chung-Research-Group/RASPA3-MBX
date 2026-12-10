@@ -204,6 +204,7 @@ export struct MBXEngine
     std::array<double, 5> perfExactTermSeconds{}, perfSurrogateTermSeconds{}, perfGradientTermSeconds{};
     double perfExactWallSeconds{}, perfHitWallSeconds{}, perfSurrogateWallSeconds{}, perfGradientWallSeconds{};
     std::size_t perfSCFSolves{}, perfSCFIterations{}, perfPinWindows{}, perfPinnedQueries{};
+    std::size_t perfEmptyExact{}, perfEmptySurrogate{}, perfEmptyGradient{};
     bool perfSCFCounterAvailable{};
 
     Statistics& operator+=(const Statistics& other) noexcept;

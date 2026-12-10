@@ -1268,7 +1268,11 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
   if (options.guestEwaldPermanent) ++statistics.guestEwaldCalls;
   // (before the answer for no molecules: runs without coordinates are not that)
   requireCoordinates(configuration);
-  if (configuration.xyz.empty()) return {};
+  if (configuration.xyz.empty())
+  {
+    if (performanceTracking) ++(options.withoutInduction ? statistics.perfEmptySurrogate : statistics.perfEmptyExact);
+    return {};
+  }
   if (options.gpuInductionMolecularPCG)
   {
 #ifdef BUILD_MBX_GPU_PME
@@ -1448,7 +1452,11 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
   {
     throw std::invalid_argument("[MBX]: three gradients per atom are required");
   }
-  if (configuration.xyz.empty()) return {};
+  if (configuration.xyz.empty())
+  {
+    if (performanceTracking) ++statistics.perfEmptyGradient;
+    return {};
+  }
   // the memo holds energies only, and this evaluation is on the CPU: what is remembered stays as it is
   synchronize(*this, settings, host, gpuPME);
   if (!host.charges.empty() && !bareHost) bareHost = evaluateBareHost(this->settings, this->host, true);
@@ -1561,6 +1569,9 @@ MBXEngine::Statistics& MBXEngine::Statistics::operator+=(const Statistics& other
   perfHitWallSeconds += other.perfHitWallSeconds;
   perfSurrogateWallSeconds += other.perfSurrogateWallSeconds;
   perfGradientWallSeconds += other.perfGradientWallSeconds;
+  perfEmptyExact += other.perfEmptyExact;
+  perfEmptySurrogate += other.perfEmptySurrogate;
+  perfEmptyGradient += other.perfEmptyGradient;
   perfSCFSolves += other.perfSCFSolves;
   perfSCFIterations += other.perfSCFIterations;
   perfPinWindows += other.perfPinWindows;
