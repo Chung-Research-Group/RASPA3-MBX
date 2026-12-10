@@ -243,6 +243,7 @@ export struct System
   /// The MBX systems, energies and host field of the last configurations. A cache, hence mutable and not archived:
   /// every evaluation passes the settings, the host and the molecules, and gets the same energy from an empty one.
   mutable MBXEngine mbx{};
+  void setMBXPerformanceTracking(bool enabled) const { mbx.performanceTracking = enabled; }
   bool writeEnergyLog{false};
   bool computeZeroLoadingHeatOfAdsorption{false};
   void refreshMBXFrameworkEnergy();

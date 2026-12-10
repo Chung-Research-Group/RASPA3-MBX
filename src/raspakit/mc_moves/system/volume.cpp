@@ -3,6 +3,7 @@ module;
 module mc_moves_volume;
 
 import std;
+import mbx_proposal_performance;
 import finite_double;
 
 import mc_moves_acceptance;
@@ -166,6 +167,7 @@ bool MC_Moves::volumeTrialBoxFitsCutOffs(const System& system, const SimulationB
 std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& system)
 {
   Move::Types move = Move::Types::VolumeChange;
+  MBXStageOneScope stageOne(&system, move, [&] { return system.usesMBX() && system.mbxDelayedAcceptance; });
   if (system.usesMBX() && (system.framework || system.hasExternalField))
     throw std::runtime_error("MBX volume moves require a framework-free box without an external field");
 
@@ -252,7 +254,7 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
   const double energyDifference = newTotalEnergy.potentialEnergy() - oldEnergy;
   double probability = MC_Moves::boundedExp((numberOfMolecules + 1.0) * std::log(newVolume / oldVolume) -
                                             (pressureWork + energyDifference) * system.beta);
-  bool accepted = random.uniform() < probability;
+  bool accepted = stageOne.decision(random.uniform() < probability);
   if (accepted && mbxDelayedAcceptance)
   {
     // the classical test accepted on exp(-beta dU_classical); this one makes the product exact for dU_sampled

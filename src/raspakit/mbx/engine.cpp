@@ -38,6 +38,9 @@ static constexpr auto raspa_run_packed_terms=static_cast<void(*)(void(*)(void*),
 #include "gpu-pme/batched_induction_checks.h"
 #include "gpu-pme/co2_spline_reuse.h"
 #include "gpu-pme/molecular_pcg.h"
+#if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
+extern "C" __attribute__((weak)) void mbx_gpu_full_scf_counters(unsigned long long*, unsigned long long*) noexcept;
+#endif
 #include "gpu-pme/solver_switches.h"
 #if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
 extern "C" __attribute__((weak)) int mbx_gpu_pme_set_pcg_graph(int) noexcept;
@@ -1193,11 +1196,59 @@ std::array<double, 2> MBXEngine::guestEwaldEndpoint(const Configuration& configu
   return {guestReference->sum->evaluate(xyz), guestHostEnergy(*this, xyz)};
 }
 
+namespace
+{
+struct EvaluationMeasurement
+{
+  using Clock = std::chrono::steady_clock;
+  explicit EvaluationMeasurement(MBXEngine& owner) : engine(owner), enabled(owner.performanceTracking)
+  {
+    if (!enabled) return;
+    started = Clock::now();
+    before = engine.statistics.seconds;
+#if defined(BUILD_MBX_GPU_PME) && defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
+    if (mbx_gpu_full_scf_counters)
+    {
+      mbx_gpu_full_scf_counters(&solves, &iterations);
+      engine.statistics.perfSCFCounterAvailable = true;
+    }
+#endif
+  }
+
+  void finish(double& wall, std::array<double, 5>* terms = nullptr, bool exact = false) const
+  {
+    if (!enabled) return;
+    wall += std::chrono::duration<double>(Clock::now() - started).count();
+    if (terms)
+      for (std::size_t i = 0; i < terms->size(); ++i)
+        (*terms)[i] += engine.statistics.seconds[i] - before[i];
+#if defined(BUILD_MBX_GPU_PME) && defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
+    if (exact && mbx_gpu_full_scf_counters)
+    {
+      unsigned long long nowSolves{}, nowIterations{};
+      mbx_gpu_full_scf_counters(&nowSolves, &nowIterations);
+      engine.statistics.perfSCFSolves += nowSolves - solves;
+      engine.statistics.perfSCFIterations += nowIterations - iterations;
+    }
+#else
+    (void)exact;
+#endif
+  }
+
+  MBXEngine& engine;
+  bool enabled;
+  Clock::time_point started{};
+  std::array<double, 5> before{};
+  [[maybe_unused]] unsigned long long solves{}, iterations{};
+};
+}
+
 MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host, double bareHostEnergy,
                                    const Configuration& configuration, const Options& options,
                                    double* hostGuestPermanent)
 {
   Raspa27Scope p27_mbx_engine("mbx_engine");
+  const EvaluationMeasurement measure(*this);
   validateDimerSearch(options, options.gpuPME);
   if (options.gpuInductionStreamOverlap || options.gpuInductionGeometryGuess)
   {
@@ -1268,6 +1319,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
       Terms known_terms = remembered.front().terms;
       // the reference of the caller, which is not part of what the configuration is remembered by
       if (options.guestEwaldPermanent) known_terms[PermanentElectrostatics] = *options.guestEwaldPermanent;
+      measure.finish(statistics.perfHitWallSeconds);
       return known_terms;
     }
   }
@@ -1379,6 +1431,10 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
                                                bareHostEnergy, gpuFramework, molecularPCG, localModes});
   }
   if (hostGuestPermanent) *hostGuestPermanent = hostContribution;
+  if (options.withoutInduction)
+    measure.finish(statistics.perfSurrogateWallSeconds, &statistics.perfSurrogateTermSeconds);
+  else
+    measure.finish(statistics.perfExactWallSeconds, &statistics.perfExactTermSeconds, true);
   return terms;
 }
 
@@ -1387,6 +1443,7 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
                                                std::array<double, 9>& virial, bool withoutMutualInduction,
                                                bool withVirial)
 {
+  const EvaluationMeasurement measure(*this);
   if (gradients.size() != configuration.xyz.size())
   {
     throw std::invalid_argument("[MBX]: three gradients per atom are required");
@@ -1414,6 +1471,7 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
   {
     for (std::size_t k = 0; k < 9; ++k) virial[k] -= (*bareHost)[k + 1];
   }
+  measure.finish(statistics.perfGradientWallSeconds, &statistics.perfGradientTermSeconds);
   return terms;
 }
 
@@ -1455,7 +1513,9 @@ void MBXEngine::forgetEnergies()
 void MBXEngine::clear()
 {
   const Statistics kept = statistics;
+  const bool tracking = performanceTracking;
   *this = MBXEngine();
+  performanceTracking = tracking;
   statistics = kept;
 }
 
@@ -1497,7 +1557,22 @@ MBXEngine::Statistics& MBXEngine::Statistics::operator+=(const Statistics& other
   gpuPMECalls += other.gpuPMECalls;
   gpuFrameworkCalls += other.gpuFrameworkCalls;
   gpuFrameworkFallbacks += other.gpuFrameworkFallbacks;
-  for (std::size_t i = 0; i < seconds.size(); ++i) seconds[i] += other.seconds[i];
+  perfExactWallSeconds += other.perfExactWallSeconds;
+  perfHitWallSeconds += other.perfHitWallSeconds;
+  perfSurrogateWallSeconds += other.perfSurrogateWallSeconds;
+  perfGradientWallSeconds += other.perfGradientWallSeconds;
+  perfSCFSolves += other.perfSCFSolves;
+  perfSCFIterations += other.perfSCFIterations;
+  perfPinWindows += other.perfPinWindows;
+  perfPinnedQueries += other.perfPinnedQueries;
+  perfSCFCounterAvailable |= other.perfSCFCounterAvailable;
+  for (std::size_t i = 0; i < seconds.size(); ++i)
+  {
+    seconds[i] += other.seconds[i];
+    perfExactTermSeconds[i] += other.perfExactTermSeconds[i];
+    perfSurrogateTermSeconds[i] += other.perfSurrogateTermSeconds[i];
+    perfGradientTermSeconds[i] += other.perfGradientTermSeconds[i];
+  }
   return *this;
 }
 
@@ -1507,7 +1582,8 @@ MBXEngine::MBXEngine(MBXEngine&& other) noexcept = default;
 MBXEngine& MBXEngine::operator=(MBXEngine&& other) noexcept = default;
 
 MBXEngine::MBXEngine(const MBXEngine& other)
-    : settings(other.settings),
+    : performanceTracking(other.performanceTracking),
+      settings(other.settings),
       host(other.host),
       environment(other.environment),
       gpuPME(other.gpuPME),
@@ -1527,6 +1603,7 @@ MBXEngine& MBXEngine::operator=(const MBXEngine& other)
   deviceField.reset();
   co2Clusters.reset();
   acceptedPairs.reset();
+  performanceTracking = other.performanceTracking;
   settings = other.settings;
   host = other.host;
   environment = other.environment;

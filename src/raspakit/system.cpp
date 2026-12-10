@@ -1861,6 +1861,7 @@ bool System::beginMBXTrialWindow() const
   pinnedMBXTrial.host = mbxHost();
   pinnedMBXTrial.clearState();
   pinnedMBXTrial.owner = this;
+  if (mbx.performanceTracking) ++mbx.statistics.perfPinWindows;
   return true;
 }
 
@@ -1893,6 +1894,7 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   auto& window = pinnedMBXTrial;
   if (window.owner == this && component == 0 && replacedMolecule && trial.size() == 3)
   {
+    if (mbx.performanceTracking) ++mbx.statistics.perfPinnedQueries;
     if (!window.retained)
     {
       window.kept = mbxConfiguration(spanOfMoleculeAtoms());

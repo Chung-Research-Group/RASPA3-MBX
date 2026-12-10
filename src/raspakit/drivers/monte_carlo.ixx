@@ -170,6 +170,7 @@ export struct MonteCarlo
 
   std::vector<std::ofstream> streams;            ///< Output streams for writing data.
   std::vector<std::string> outputJsonFileNames;  ///< Filenames for output JSON files.
+  nlohmann::json mbxPerformanceSummary = nullptr;  ///< Completed cycles in this production process segment.
   std::vector<nlohmann::json> outputJsons;       ///< Output data in JSON format.
 
   MBXGrandBlockClock mbxBlockClock{};

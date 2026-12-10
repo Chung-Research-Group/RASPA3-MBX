@@ -53,6 +53,8 @@ import interpolation_energy_grid;
 import simulation_schedule;
 import atom_dynamics;
 import finite_double;
+import mbx_proposal_performance;
+import mbx_production_performance;
 import ewald_structure_factor;
 
 #include "../mbx/mbx_grand_block.hpp"
@@ -1161,6 +1163,9 @@ double MonteCarlo::sampleInductionFraction(const System& system)
 
 void MonteCarlo::production(std::function<void()> call_back_function, std::size_t callBackEvery)
 {
+  MBXProductionMeter meter;
+  const bool resumedSegment = simulationStage == SimulationStage::Production;
+  mbxPerformanceSummary = nullptr;
   std::chrono::steady_clock::time_point t1, t2;
 
   requireOpenedOutput(outputToFiles, streams.size(), systems.size());
@@ -1242,7 +1247,9 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
   numberOfSteps = 0uz;
   for (currentCycle = 0uz; currentCycle < numberOfProductionCycles; ++currentCycle, ++absoluteCurrentCycle)
   {
+    meter.prepare(systems, currentCycle, numberOfSteps, resumedSegment);
     t1 = std::chrono::steady_clock::now();
+    meter.enterCycle(t1);
     if (raspa27_begin_cycle) raspa27_begin_cycle(currentCycle);
 
     estimation.setCurrentSample(currentCycle);
@@ -1330,6 +1337,7 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
     }
 
     t2 = std::chrono::steady_clock::now();
+    meter.leaveCycle(t2);
     if (raspa27_end_cycle) raspa27_end_cycle(std::chrono::duration_cast<std::chrono::nanoseconds>(t2-t1).count());
     switch (simulationStage)
     {
@@ -1349,6 +1357,8 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
 
   continueProductionStage:;
   }
+
+  mbxPerformanceSummary = meter.finish(numberOfSteps);
 
   // Carry out last write of properties after simulation has finished
   if (outputToFiles)
@@ -1482,6 +1492,13 @@ void MonteCarlo::output()
                    system.framework.transform([](const Framework& f) { return f.numberOfUnitCells; })));
 
     std::flush(stream);
+
+    if (outputJsons[system_id].contains("output")) outputJsons[system_id]["output"].erase("MBXPerformanceSummary");
+    if (!mbxPerformanceSummary.is_null() && system_id == mbxPerformanceSummary.at("system_indices").at(0).get<std::size_t>())
+    {
+      outputJsons[system_id]["output"]["MBXPerformanceSummary"] = mbxPerformanceSummary;
+      std::print(stream, "{}", formatMBXProductionSummary(mbxPerformanceSummary));
+    }
 
     // json statistics
     if (mbxBlockClock.completed || mbxBlockClock.candidate || configuredGrandBlockLength(system))
