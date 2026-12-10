@@ -86,7 +86,7 @@ SavedVolumeState saveVolumeState(const System& system);
  * delayed acceptance proposes with ('System::computeClassicalEnergies').
  */
 std::optional<RunningEnergy> applyTrialVolume(System& system, const SimulationBox& newBox,
-                                              bool classicalEnergy = false);
+                                              bool classicalEnergy = false, std::span<double> mbxTerms = {});
 
 void restoreVolumeState(System& system, const SavedVolumeState& saved);
 

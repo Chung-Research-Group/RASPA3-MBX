@@ -567,7 +567,7 @@ void MonteCarlo::performCycle()
     const System* owner{};
     ~MBXWindowGuard() { if (owner) owner->endMBXTrialWindow(); }
   } trialWindow;
-  if (production && systems.size() == 1 && systems.front().mbxMCAcceleration.localMonomerEnergy &&
+  if ((production || equilibration) && systems.size() == 1 && systems.front().mbxMCAcceleration.localMonomerEnergy &&
       selectedInBlocks == 0 && !mbxBlockClock.candidate &&
       configuredGrandBlockLength(systems.front()) == 0 && systems.front().beginMBXTrialWindow())
     trialWindow.owner = &systems.front();

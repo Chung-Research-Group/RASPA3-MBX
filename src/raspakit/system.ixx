@@ -271,7 +271,7 @@ export struct System
                    bool directPolarizationOnly = false) const;
   // This exact reference is confined to a single synchronous MC move loop.
   bool beginMBXTrialWindow() const;
-  void endMBXTrialWindow() const;
+  bool endMBXTrialWindow() const;
   double mbxEnergyPrepared(std::size_t component, std::optional<std::size_t> replacedMolecule,
                            std::span<const Atom> trial, std::array<double, 7>* terms, bool directPolarizationOnly,
                            const MBXEngine::Host* host, const MBXEngine::Configuration* next) const;

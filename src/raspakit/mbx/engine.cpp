@@ -289,7 +289,13 @@ void synchronize(MBXEngine& engine, const std::string& settings, const MBXEngine
   }
   // an MBX system holds its settings and the number of its external charges; a new cell or new charge positions
   // it receives when it is next used
-  if (!sameSettings || engine.host.charges.size() != host.charges.size()) engine.slots.clear();
+  if (!sameSettings || engine.host.charges.size() != host.charges.size())
+  {
+    engine.slots.clear();
+    engine.acceptedPairs.reset();
+  }
+  // The guest dimer cache checks its cell before each lookup. On a volume trial
+  // it rebuilds its pair ledger while retaining the CUDA allocation.
   if (!sameSettings) engine.facts = {};
   engine.settings = settings;
   engine.host = host;
@@ -298,7 +304,6 @@ void synchronize(MBXEngine& engine, const std::string& settings, const MBXEngine
   engine.guestReference.reset();
   engine.deviceField.reset();
   engine.co2Clusters.reset();
-  engine.acceptedPairs.reset();
   engine.hostField = {};
   engine.siteFields.clear();
   engine.memo = {};

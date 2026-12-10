@@ -1848,14 +1848,13 @@ bool System::beginMBXTrialWindow() const
       !reuseMBXEnergies(*this) || (framework && framework->hasMobileAtoms()) ||
       (components[0].name != "co2" && components[0].name != "h2o") || pinnedMBXTrial.owner)
     return false;
-  // The owner and model cannot change between these ordinary molecular moves.
-  // A driver with a volume, Gibbs, identity, fraction, reactive or flexible move
-  // uses the canonical comparison. A boundary, exception or restart drops the pin.
+  // Molecular moves can share the current cell. Isotropic volume moves close
+  // the window before changing the cell and reopen it after the decision.
   for (std::size_t i = 0; i < std::to_underlying(Move::Types::Count); ++i)
   {
     const auto move = static_cast<Move::Types>(i);
     if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::ReinsertionCBMC ||
-        move == Move::Types::Swap || move == Move::Types::SwapCBMC) continue;
+        move == Move::Types::Swap || move == Move::Types::SwapCBMC || move == Move::Types::VolumeChange) continue;
     if (components.front().mc_moves_probabilities.getProbability(move) > 0.0 ||
         mc_moves_probabilities.getProbability(move) > 0.0) return false;
   }
@@ -1865,9 +1864,11 @@ bool System::beginMBXTrialWindow() const
   return true;
 }
 
-void System::endMBXTrialWindow() const
+bool System::endMBXTrialWindow() const
 {
-  if (pinnedMBXTrial.owner == this) pinnedMBXTrial = {};
+  if (pinnedMBXTrial.owner != this) return false;
+  pinnedMBXTrial = {};
+  return true;
 }
 
 RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<std::size_t> replacedMolecule,

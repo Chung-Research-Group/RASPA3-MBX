@@ -71,7 +71,7 @@ bool mbxVolumeEndpointPassesOverlapScreen(const System& system)
 }  // namespace
 
 std::optional<RunningEnergy> MC_Moves::applyTrialVolume(System& system, const SimulationBox& newBox,
-                                                        bool classicalEnergy)
+                                                        bool classicalEnergy, std::span<double> mbxTerms)
 {
   // The conventional overlap energy is a proposal filter, not part of the MBX target.
   // Screen both endpoints using each endpoint's own cell and cutoffs so that this
@@ -99,7 +99,7 @@ std::optional<RunningEnergy> MC_Moves::applyTrialVolume(System& system, const Si
   if (classicalEnergy && !mbxVolumeEndpointPassesOverlapScreen(system)) return std::nullopt;
   bool overlap = false;
   const RunningEnergy trialEnergy =
-      classicalEnergy ? system.computeClassicalEnergies(&overlap) : system.computeTotalEnergies(&overlap);
+      classicalEnergy ? system.computeClassicalEnergies(&overlap) : system.computeTotalEnergies(&overlap, mbxTerms);
   if (overlap) return std::nullopt;
   return trialEnergy;
 }
@@ -214,13 +214,26 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
       if (std::uncaught_exceptions() > pending) restoreVolumeState(system, saved);
     }
   } const restoreOnException{system, saved};
-  const std::optional<RunningEnergy> trialEnergy = timed(
-      system, move, Move::Timing::NonEwald, [&] { return applyTrialVolume(system, newBox, mbxDelayedAcceptance); });
+  // While the trial cell is live, a molecular move must never use the retained
+  // energy, guest coordinates or host cell from the old volume. On exceptions
+  // restoreOnException rolls back the box and the cycle guard drops the window.
+  const bool hadWindow = system.endMBXTrialWindow();
+  const auto finishTrial = [&](std::optional<RunningEnergy> difference)
+  {
+    if (hadWindow) system.beginMBXTrialWindow();
+    return difference;
+  };
+  std::array<double, 7> terms{};
+  const auto logTerms = system.writeEnergyLog && system.usesMBX() ? std::span<double>(terms) : std::span<double>{};
+  const std::optional<RunningEnergy> trialEnergy = timed(system, move, Move::Timing::NonEwald, [&]
+  {
+    return applyTrialVolume(system, newBox, mbxDelayedAcceptance, logTerms);
+  });
 
   if (!trialEnergy.has_value())
   {
     restoreVolumeState(system, saved);
-    return std::nullopt;
+    return finishTrial(std::nullopt);
   }
   RunningEnergy newTotalEnergy = trialEnergy.value();
 
@@ -243,7 +256,7 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
   if (accepted && mbxDelayedAcceptance)
   {
     // the classical test accepted on exp(-beta dU_classical); this one makes the product exact for dU_sampled
-    newTotalEnergy = timed(system, move, Move::Timing::MBX, [&] { return system.computeMBXEnergies(); });
+    newTotalEnergy = timed(system, move, Move::Timing::MBX, [&] { return system.computeMBXEnergies(nullptr, logTerms); });
     const double correction = MC_Moves::boundedExp(
         -system.beta * ((newTotalEnergy.potentialEnergy() - oldTotalEnergy.potentialEnergy()) - energyDifference));
     std::array<std::size_t, 2>& counts = system.mbxAcceptance[std::to_underlying(move)];
@@ -258,17 +271,14 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
     system.mc_moves_statistics.addAccepted(move);
     if (system.writeEnergyLog)
     {
-      std::array<double, 7> terms{};
-      if (system.usesMBX()) (void)system.mbxEnergy(0, {}, {}, &terms);
-      system.writeAcceptedEnergyLog("volume", std::numeric_limits<std::size_t>::max(), newTotalEnergy,
-                                    system.usesMBX() ? std::span<const double>(terms) : std::span<const double>{},
+      system.writeAcceptedEnergyLog("volume", std::numeric_limits<std::size_t>::max(), newTotalEnergy, logTerms,
                                     newTotalEnergy.potentialEnergy() - oldTotalEnergy.potentialEnergy(), probability);
     }
-    return volumeEnergyDifference(newTotalEnergy, oldTotalEnergy);
+    return finishTrial(volumeEnergyDifference(newTotalEnergy, oldTotalEnergy));
   }
 
   restoreVolumeState(system, saved);
-  return std::nullopt;
+  return finishTrial(std::nullopt);
 }
 
 RunningEnergy MC_Moves::volumeEnergyDifference(RunningEnergy newTotalEnergy, const RunningEnergy& oldTotalEnergy)
