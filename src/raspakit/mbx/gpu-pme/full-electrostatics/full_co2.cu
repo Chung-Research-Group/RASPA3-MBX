@@ -19,6 +19,9 @@
 #include "molecular_pcg.cuh"
 
 namespace co2_full {
+// These options are scoped by the host to the current MBX call.
+static thread_local bool useESP = false;
+static thread_local unsigned long long espEvaluations = 0;
 constexpr int threads = 128;
 constexpr double invsqrtpi = 0.56418958354775628695;
 
@@ -115,7 +118,7 @@ __device__ double block_sum(double val, double* shared) {
 __global__ void real_permanent(int n, const double3* xyz, const double* q,
                   const double* factor, Cell cell, const double* host_phi, const double3* host_field,
                   double cutoff2, double alpha,
-                  double acc, double gamma34, bool exact, double* phi, double3* field,
+                  double acc, double gamma34, bool exact, bool esp, double* phi, double3* field,
                   TensorPair* tensors, int* nrows) {
     int i=blockIdx.x, tid=threadIdx.x;
     const double3 ri=xyz[i];
@@ -139,7 +142,8 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
         if(hit) {
             const double ri1=rsqrt(r2), ri2=ri1*ri1;
             const double arg=alpha*sqrt(r2);
-            const double h=2*invsqrtpi*alpha*exp(-arg*arg);
+            const auto split=esp ? co2_esp::radial(sqrt(r2),sqrt(cutoff2)) : co2_esp::Radial{};
+            const double h=esp ? split.h : 2*invsqrtpi*alpha*exp(-arg*arg);
             const double fac=factor[i]*factor[j];
             // A pair without damping width takes the undamped limit by its own branch. (A stand-in width of
             // 1e50 gave r^4 1e50 where its fourth power is 1e200: below 1e-11 A the damping came back.)
@@ -148,21 +152,26 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
             const double inv_a2=inv_a*inv_a;
             const double arg4=r2*r2*inv_a2*inv_a2;
             const bool intra=(i/3==j/3);
-            const double v=(intra?-erf(arg):erfc(arg))*ri1;
+            const double dipoleDamping=intra ? 0.3 : 0.055;
+            const bool espContact=esp && damped && r2 < 1e-6*cutoff2;
+            const auto contactTerms=espContact ?
+                co2_esp::dampedContact(sqrt(r2),sqrt(cutoff2),inv_a2,intra?0.0:acc,dipoleDamping) :
+                co2_esp::DampedContact{};
+            const double v=esp ? split.potential-(intra?ri1:0.0) : (intra?-erf(arg):erfc(arg))*ri1;
             const double damp=(intra||!damped)?0.0:exp(-acc*arg4);
-            const double base=v-damp*ri1;
+            const double base=espContact ? contactTerms.potential : v-damp*ri1;
             const double s0=base+((intra||!damped)?0.0:pow(acc,0.25)*inv_a*gamma34*gamma_q34(acc*arg4,gamma34));
-            const double e=q[j]*(base+h)*ri2;
+            const double e=espContact ? q[j]*contactTerms.field : q[j]*(base+h)*ri2;
             sumphi+=q[j]*s0;
             x+=r.x*e; y+=r.y*e; z+=r.z*e;
             if(exact) {
-                const double add=intra ? 0.3 : 0.055;
+                const double add=dipoleDamping;
                 const double u=add*arg4;
                 const double ex=damped?exp(-u):0.0;
-                const double b1=(erfc(arg)*ri1+h)*ri2;
-                const double b2=(3*b1+2*alpha*alpha*h)*ri2;
-                iso=b1-ex*ri1*ri2;
-                radial=b2-(3+4*u)*ex*ri1*ri2*ri2;
+                const double b1=((esp?split.potential:erfc(arg)*ri1)+h)*ri2;
+                const double b2=(3*b1+(esp?split.b2extra:2*alpha*alpha*h))*ri2;
+                iso=espContact ? contactTerms.isotropic : b1-ex*ri1*ri2;
+                radial=espContact ? contactTerms.radial : b2-(3+4*u)*ex*ri1*ri2*ri2;
             }
         }
         if(exact) {
@@ -182,7 +191,7 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
     }
     sumphi=block_sum(sumphi,scratch); x=block_sum(x,scratch); y=block_sum(y,scratch); z=block_sum(z,scratch);
     if(!tid) {
-        phi[i]+=sumphi-2*invsqrtpi*alpha*q[i]+host_phi[i];
+        phi[i]+=sumphi-(esp?co2_esp::chargeSelf/sqrt(cutoff2):2*invsqrtpi*alpha)*q[i]+host_phi[i];
         const double3 ext=host_field[i];
         field[i].x+=x+ext.x; field[i].y+=y+ext.y; field[i].z+=z+ext.z;
         if(exact) nrows[i]=used;
@@ -362,24 +371,30 @@ extern "C" void mbx_full_co2(int nmol,const double* xyz,const double* q,const do
     w.reserve(capacity,exact!=0);
     w.xyz.upload(xyz,dims);
     w.parameters.update(w.charge,w.pol,w.factor,q,pol,polfac,n);
+    const bool esp=useESP;
+    if(esp && !framework) throw std::runtime_error("CO2 ESP requires explicit rigid-framework charge sources");
+    if(esp) w.reciprocal.prepare(n,w.xyz.p,box,mesh,order,alpha,influence,mbx_gpu::co2SplineReuseEnabled(),
+                                 w.pcg.graphCount ? capacity : 0,cutoff);
     const double *device_phi = nullptr, *device_field = nullptr;
-    if (framework) {
+    if (esp) {
+        framework->evaluateESP(n,reinterpret_cast<const double3*>(w.xyz.p),box,mesh,cutoff,influence,device_phi,device_field);
+    } else if (framework) {
         framework->evaluate(n, reinterpret_cast<const double3*>(w.xyz.p), box, mesh, order, alpha, cutoff,
                             device_phi, device_field);
     } else {
         w.host_phi.upload(host_phi,n); w.host_field.upload(host_field,dims);
         device_phi=w.host_phi.p; device_field=w.host_field.p;
     }
-    w.reciprocal.prepare(n,w.xyz.p,box,mesh,order,alpha,influence,mbx_gpu::co2SplineReuseEnabled(),w.pcg.graphCount ? capacity : 0);
+    if(!esp) w.reciprocal.prepare(n,w.xyz.p,box,mesh,order,alpha,influence,mbx_gpu::co2SplineReuseEnabled(),w.pcg.graphCount ? capacity : 0);
     w.reciprocal.apply(w.charge.p,nullptr,w.phi.p,w.field.p);
     real_permanent<<<n,threads>>>(n,(double3*)w.xyz.p,w.charge.p,w.factor.p,
         cell,device_phi,reinterpret_cast<const double3*>(device_field),cutoff*cutoff,alpha,acc,gamma34,
-        exact!=0,w.phi.p,(double3*)w.field.p,w.pairs.p,w.neighbor_count.p);
+        exact!=0,esp,w.phi.p,(double3*)w.field.p,w.pairs.p,w.neighbor_count.p);
     initial_mu<<<blocks,threads>>>(dims,w.pol.p,w.field.p,exact!=0,w.mu.p);
     Steps* s=w.steps.p;
     *iterations=0; *residual=0;
     if(exact) {
-        const double self=(4.0/3.0)*alpha*alpha*alpha*invsqrtpi;
+        const double self=esp ? co2_esp::dipoleSelf/(cutoff*cutoff*cutoff) : (4.0/3.0)*alpha*alpha*alpha*invsqrtpi;
         matvec(w,n,self,w.mu.p);
         init_residual<<<blocks,threads>>>(dims,w.pol.p,w.field.p,w.ap.p,w.residual.p,w.p.p);
         if (mbx_gpu::molecularPCG) {
@@ -432,4 +447,15 @@ extern "C" void mbx_full_co2(int nmol,const double* xyz,const double* q,const do
         if (mbx_gpu::molecularPCG) ++mbx_gpu::completedMolecularPCGCalls;
     }
     mbx_gpu::add_completed_call();
+    if (esp) ++espEvaluations;
+}
+
+extern "C" int mbx_gpu_set_co2_esp(int enabled) noexcept {
+    const bool previous = co2_full::useESP;
+    co2_full::useESP = enabled != 0;
+    return previous;
+}
+
+extern "C" unsigned long long mbx_gpu_co2_esp_evaluations() noexcept {
+    return co2_full::espEvaluations;
 }

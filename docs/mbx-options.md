@@ -71,10 +71,13 @@ The CMake defaults for `BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` 
 
 | Systems[] key | Fresh-run default | Evaluation path |
 | --- | --- | --- |
+| `MBXGPUCO2ESP` | `false` | Use Ewald summation with prolates (ESP) for scalar CO₂ electrostatics in a rigid, charged framework. The default uses the configured PME operator. |
 | `MBXGPUWaterTrimers` | `false` | Evaluate changed MB-pol trimers in FP64 on the CUDA device. Requires rigid bulk water and `MBXWaterTrimerCache`. |
 | `MBXGPUInductionGraph` | `false` | Capture and replay molecular-PCG iterations for supported bulk water and CO₂/framework calculations. Requires GPU PME, molecular PCG and mutual induction. |
 | `MBXGPUInductionPollInterval` | `0` | Select native convergence polling (0), every iteration (1), or every two iterations (2). Device convergence and final residual checks still apply. |
 | `MBXGPUCBMCBufferedTransfers` | `false` | Reuse a content-checked guest background and stage sparse uploads for rigid CO₂ trial evaluation. Requires `MBXGPUCBMCTrialEnergies`. |
+
+Build the standalone [CUDA companion](../src/raspakit/mbx/gpu-pme/README.md) with ESP support. The option is available in Monte Carlo for a single rigid MBX `co2` component. It uses the same Coulomb split for guest electrostatics, the framework field and mutual induction. Enable `UseMBX`, `MBXUseGPUPME`, `MBXCacheFrameworkField`, `MBXGPUInductionMolecularPCG` and `MBXMutualInduction`, and set `MBX_GPU_ELECTROSTATICS=1` and `MBX_GPU_FRAMEWORK_FIELD=1`. Change the operator when starting from coordinates. Read v16 binary checkpoints with the branch that wrote them because the laboratory and upstream v16 layouts differ. ESP forces and virials are unavailable. [ESP method](https://doi.org/10.1038/s41467-026-73232-8)
 
 Electrostatic and dispersion PME meshes, Ewald parameters and mesh densities are defined in the MBX settings file. Changing any mesh changes the discretization. See the [smooth-grid input generator](../src/raspakit/mbx/gpu-pme/README-grid.md).
 
