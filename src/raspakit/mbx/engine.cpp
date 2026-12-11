@@ -1704,7 +1704,7 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
 }
 
 MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string& settings, const Host& center,
-                                                     const std::array<Host, 2>& endpoints)
+                                                      const std::array<Host, 2>& endpoints)
 {
   bblock::System model;
   model.SetUpFromJson(settings);

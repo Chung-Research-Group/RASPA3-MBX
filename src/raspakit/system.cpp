@@ -2927,8 +2927,7 @@ void System::updateMolecularPressureForMC(double logVolumeStep)
   if (timeSample)
   {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::fprintf(stderr, "FLEX_PRESSURE_TIME backend=%s seconds=%.12g\n",
-                 lastFlexiblePressureBackend.data(), seconds);
+    std::fprintf(stderr, "FLEX_PRESSURE_TIME backend=%s seconds=%.12g\n", lastFlexiblePressureBackend.data(), seconds);
   }
   currentEnergyStatus = std::move(energy);
   if (mbxGPUFlexibleWaterPressureVirial)

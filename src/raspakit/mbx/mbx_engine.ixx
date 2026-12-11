@@ -276,15 +276,15 @@ export struct MBXEngine
   /// The permanent electrostatic energy of the host charges without any molecule.
   [[nodiscard]] double bareHostEnergy(const std::string& settings, const Host& host);
 
-  /// The largest of the real-space, two-, three- and four-body cut-offs of 'settings', in Angstrom: the periodic
-  /// cell has to hold a sphere of twice this radius.
   struct PressureStencil
   {
     std::array<std::array<double, 2>, 2> densities{};  ///< [positive/negative strain][electrostatics/dispersion]
     std::string_view fallback{};
   };
   [[nodiscard]] static PressureStencil pressureStencil(const std::string& settings, const Host& center,
-                                                        const std::array<Host, 2>& endpoints);
+                                                       const std::array<Host, 2>& endpoints);
+  /// The largest of the real-space, two-, three- and four-body cut-offs of 'settings', in Angstrom: the periodic
+  /// cell has to hold a sphere of twice this radius.
   [[nodiscard]] double largestCutOff(const std::string& settings);
 
   /// Forget everything but the statistics.

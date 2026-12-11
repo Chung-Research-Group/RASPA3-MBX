@@ -2319,7 +2319,8 @@ export struct System
   void updateMolecularPressureForMC(double logVolumeStep = 1.e-5);
 
  private:
-  [[nodiscard]] std::optional<double> flexibleWaterIsotropicMBXVirial(double logVolumeStep, std::string_view& backend) const;
+  [[nodiscard]] std::optional<double> flexibleWaterIsotropicMBXVirial(double logVolumeStep,
+                                                                      std::string_view& backend) const;
   std::pair<EnergyStatus, double3x3> computeMolecularPressureImpl(bool symmetrize, bool separateMBXVirial);
 
  public:
