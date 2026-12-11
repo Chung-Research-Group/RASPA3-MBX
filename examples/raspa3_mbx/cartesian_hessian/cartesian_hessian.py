@@ -90,7 +90,8 @@ def cartesian_hessian(model, xyz, active_atoms, step_angstrom=0.0002):
     if (active.ndim != 1 or not len(active) or active.dtype.kind not in "iu" or
             np.any(active < 0) or np.any(active >= len(x)) or len(np.unique(active)) != len(active)):
         raise ValueError("Specify distinct zero-based real atom indices in range")
-    dofs = (3*active[:, None] + np.arange(3)).reshape(-1)
+    active = active.astype(np.intp, copy=False)
+    dofs = (3 * active[:, None] + np.arange(3)).reshape(-1)
     h = np.empty((len(dofs), len(dofs)), dtype=float)
     try:
         for column, d in enumerate(dofs):

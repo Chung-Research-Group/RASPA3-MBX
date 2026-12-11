@@ -28,7 +28,7 @@ def prepare(source, destination, equilibration=1, production=5, disabled=(), dip
     ff = json.loads((source / "force_field.json").read_text(encoding="utf-8"))
     deck.update(NumberOfEquilibrationCycles=equilibration, NumberOfProductionCycles=production,
                 WriteRestartEvery=500, WriteBinaryRestartEvery=1000, PrintEvery=10,
-                NumberOfBlocks=min(production, 5), OptimizeMCMovesEvery=50)
+                NumberOfBlocks=max(3, min(production, 5)), OptimizeMCMovesEvery=50)
     system = deck["Systems"][0]
     system.update(UseMBX=True, MBXFlexibleWater=True, MBXGPUFlexibleWaterElectrostatics=True,
                   MBXUseGPUPME=True, MBXGPUInductionMolecularPCG=True,

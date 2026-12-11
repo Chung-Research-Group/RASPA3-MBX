@@ -96,6 +96,7 @@ endif()
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME MBX.ExampleInputs COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_mbx_examples.py")
   if(RASPA_MBX_SOURCE_DIR)
     # MBX is prepared here: an installation of this tree (MBX_ROOT) has every header that RASPA includes.
     add_test(NAME MBX.InstalledHeadersAreComplete COMMAND "${Python3_EXECUTABLE}" -B
