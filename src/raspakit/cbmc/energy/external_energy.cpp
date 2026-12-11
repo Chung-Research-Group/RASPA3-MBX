@@ -696,8 +696,10 @@ std::optional<RunningEnergy> CBMC::gpuFrameworkDifference(const GrowContext& con
 {
 #ifdef RASPA_MBX_GPU_CBMC
   Raspa27Scope p27_fw_pair("framework_pair_difference");
-  if (context.frameworkAtoms.empty() || component.name != "co2" || !component.rigid ||
-      !context.moleculeAtoms.empty() || oldSites.size() != 3 || newSites.size() != 3) return {};
+  if (context.frameworkAtoms.empty() || (component.name != "co2" && component.name != "co2cm590") ||
+      !isRigidCO2(context.forceField, component) || !context.moleculeAtoms.empty() || oldSites.size() != 3 ||
+      newSites.size() != 3)
+    return {};
   const std::array<std::span<const Atom>, 2> sites{oldSites,newSites};
   GPUTrialEnergies result(2);
   if (!gpuTrialPairs(context, component, sites, result, nullptr) || !result[0] || !result[1]) return {};

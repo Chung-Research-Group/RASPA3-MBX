@@ -72,12 +72,18 @@ The CMake defaults for `BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` 
 | Systems[] key | Fresh-run default | Evaluation path |
 | --- | --- | --- |
 | `MBXGPUCO2ESP` | `false` | Use Ewald summation with prolates (ESP) for scalar CO₂ electrostatics in a rigid, charged framework. The default uses the configured PME operator. |
+| `MBXGPUPrelayoutInfluence` | `false` | Store Hermitian-symmetrized reciprocal influence multipliers in cuFFT order during cell/mesh setup. Applies to full GPU water and CO₂ electrostatics, including rigid-CO₂ ESP when selected. |
+| `MBXGPUWaterDampingTable` | `false` | Precompute the repeated water-site damping factors for the real-space GPU permanent field. Nonuniform factors use the native kernel. |
+| `MBXGPUCO2PairTensorReuse` | `false` | Reuse real-space dipole interaction tensors for unchanged site pairs between native-CG evaluations of rigid framework `co2cm590`. Requires the GPU electrostatics and framework-field paths. |
+| `MBXGPUCO2PermanentPairReuse` | `false` | Also reuse unchanged real-space permanent-field pair coefficients. Requires `MBXGPUCO2PairTensorReuse`. |
 | `MBXGPUWaterTrimers` | `false` | Evaluate changed MB-pol trimers in FP64 on the CUDA device. Requires rigid bulk water and `MBXWaterTrimerCache`. |
-| `MBXGPUInductionGraph` | `false` | Capture and replay molecular-PCG iterations for supported bulk water and CO₂/framework calculations. Requires GPU PME, molecular PCG and mutual induction. |
+| `MBXGPUInductionGraph` | `false` | Capture and replay GPU iterations for mutual induction. Rigid water and standard framework CO₂ use molecular PCG. Framework `co2cm590` also supports native CG. |
 | `MBXGPUInductionPollInterval` | `0` | Select native convergence polling (0), every iteration (1), or every two iterations (2). Device convergence and final residual checks still apply. |
 | `MBXGPUCBMCBufferedTransfers` | `false` | Reuse a content-checked guest background and stage sparse uploads for rigid CO₂ trial evaluation. Requires `MBXGPUCBMCTrialEnergies`. |
 
-Build the standalone [CUDA companion](../src/raspakit/mbx/gpu-pme/README.md) with ESP support. The option is available in Monte Carlo for a single rigid MBX `co2` component. It uses the same Coulomb split for guest electrostatics, the framework field and mutual induction. Enable `UseMBX`, `MBXUseGPUPME`, `MBXCacheFrameworkField`, `MBXGPUInductionMolecularPCG` and `MBXMutualInduction`, and set `MBX_GPU_ELECTROSTATICS=1` and `MBX_GPU_FRAMEWORK_FIELD=1`. Change the operator when starting from coordinates. Read v16 binary checkpoints with the branch that wrote them because the laboratory and upstream v16 layouts differ. ESP forces and virials are unavailable. [ESP method](https://doi.org/10.1038/s41467-026-73232-8)
+Build the [CUDA companion](../src/raspakit/mbx/gpu-pme/README.md) with ESP support. The same Coulomb split applies to guest electrostatics, the framework field and mutual induction. For scalar energies of a single rigid framework guest, select molecular PCG for `co2`, or set `MBXGPUInductionMolecularPCG: false` for native CG with `co2cm590`. Enable `UseMBX`, `MBXUseGPUPME`, `MBXCacheFrameworkField` and `MBXMutualInduction`, and set `MBX_GPU_ELECTROSTATICS=1` and `MBX_GPU_FRAMEWORK_FIELD=1`. Real- and reciprocal-space induction can run concurrently with `MBXGPUInductionStreamOverlap`. Change the electrostatic operator when starting from coordinates. ESP supports scalar energies only. [ESP method](https://doi.org/10.1038/s41467-026-73232-8)
+
+Read branch-specific v16 and experimental v18 checkpoints with the executable that wrote them. Use a coordinate restart to move those runs between branches. Version 19 records the two CO₂ pair-reuse settings, the water damping table and the reciprocal influence layout. Repeat the CBMC inline-rotation flag in the input for a binary continuation.
 
 Electrostatic and dispersion PME meshes, Ewald parameters and mesh densities are defined in the MBX settings file. Changing any mesh changes the discretization. See the [smooth-grid input generator](../src/raspakit/mbx/gpu-pme/README-grid.md).
 
@@ -89,13 +95,14 @@ Set these keys in `simulation.json` under `Systems[]`. The defaults apply to fre
 
 | Key | Default | Calculation |
 | --- | --- | --- |
-| `MBXGPUInductionGraphReuse` | `false` | Reuse a molecular-PCG CUDA Graph across supported CO₂ population changes within its allocated capacity. Requires the induction graph. |
+| `MBXGPUInductionGraphReuse` | `false` | Reuse an induction CUDA Graph across supported CO₂ population changes within its allocated capacity. Requires `MBXGPUInductionGraph`. |
 | `MBXWaterTrimerIncidentList` | `false` | Construct the ordered trimers containing the changed MB-pol water molecule and update the accepted trimer ledger. Requires the water trimer cache. |
 | `MBXGPUWaterTrimerParallelPIP` | `false` | Distribute each changed water three-body polynomial across a CUDA block. Used with `MBXGPUWaterTrimers`. |
 | `MBXGPUCO2Trimers` | `false` | Evaluate changed CO₂ trimers from resident site coordinates and trimer indices when the CUDA companion supports this path. |
 | `MBXGPUFrameworkPairDifference` | `false` | Evaluate explicit framework–CO₂ van der Waals and real-space Coulomb energy changes for supported rigid translations and rotations. |
 | `MBXGPUCBMCReusePacking` | `false` | Reuse checked framework data and gather CPU neighbors on demand when scoring rigid CO₂ CBMC trials. |
 | `MBXGPUCBMCTrialGeometry` | `false` | Place rigid CO₂ trial sites on GPU using the rotations drawn by the host. Used with GPU trial scoring. |
+| `MBXGPUCBMCInlineRotations` | `false` | Pass host-drawn rotations as kernel arguments for eligible rigid CO₂ trial batches. Enable `MBXGPUCBMCTrialGeometry`, GPU trial scoring and parallel CO₂ CBMC. |
 | `MBXGPUFusedDimerRows` | `false` | Build the changed dimer row and reduce the accepted pair ledger in two CUDA kernels on the supported full-sum path (MBXGPUIncrementalDimerSum disabled). |
-| `MBXGPUPackedTermResults` | `false` | Collect changed MB-pol water dimer and trimer energies, real and reciprocal dispersion, and validation fields in one GPU-to-host transfer on the supported energy-only path. Uses the matched MBX and CUDA libraries. |
+| `MBXGPUPackedTermResults` | `false` | Transfer changed dimer and dispersion energies together for eligible scalar evaluations. The water path also includes changed trimer energies. The rigid CO₂ path requires local monomer energies, an inactive three-body polynomial and disabled four-body terms. Electrostatics is evaluated separately. Use matching MBX and CUDA libraries. |
 | `MBXLocalMonomerEnergy` | `false` | Reuse unchanged one-body terms, skip a disabled four-body evaluation and reuse the accepted energy within eligible fixed-population trial moves. |

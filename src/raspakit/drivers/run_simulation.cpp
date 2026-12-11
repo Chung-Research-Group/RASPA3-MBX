@@ -81,6 +81,9 @@ void runSimulation(InputReader& inputReader)
       {
         const auto& options = acceleration[i];
         const bool storedPCG = system.mbxMCAcceleration.gpuInductionMolecularPCG;
+        const bool nativeCM590CG = !storedPCG && system.framework && system.framework->rigid &&
+                                   system.components.size() == 1 && system.components.front().rigid &&
+                                   system.components.front().name == "co2cm590";
         const bool storedWaterCache = system.mbxMCAcceleration.waterTrimerCache;
         // A v11 buffered checkpoint was written with GPU trial scoring enabled.
         const bool storedBufferedCBMC = system.forceField.mbxGPUCBMCBufferedTransfers;
@@ -99,15 +102,22 @@ void runSimulation(InputReader& inputReader)
         // Retained energies, pending block endpoints and accumulated statistics all use the archived solver.
         // Continue on the archived device when the solver or cluster options were active and the input omits it.
         if (options.mc.requested.contains("MBXUseGPUPME") ||
-            !(storedPCG || storedWaterCache || storedCO2Cache || storedBufferedCBMC || savedPairOptions.gpuAcceptedDimerCache ||
-              savedPairOptions.gpuInductionStreamOverlap || savedPairOptions.gpuFrameworkPairDifference ||
-              savedPairOptions.gpuCBMCReusePacking || savedPairOptions.mbxGPUCBMCTrialGeometry || savedPairOptions.gpuPackedTermResults))
+            !(storedPCG || storedWaterCache || storedCO2Cache || storedBufferedCBMC ||
+              savedPairOptions.gpuAcceptedDimerCache || savedPairOptions.gpuInductionStreamOverlap ||
+              savedPairOptions.gpuCO2ESP || savedPairOptions.gpuCO2PairTensorReuse ||
+              savedPairOptions.gpuWaterDampingTable || savedPairOptions.gpuPrelayoutInfluence ||
+              savedPairOptions.gpuFrameworkPairDifference || savedPairOptions.gpuCBMCReusePacking ||
+              savedPairOptions.mbxGPUCBMCTrialGeometry || savedPairOptions.gpuPackedTermResults))
           system.mbxUseGPUPME = options.useGPUPME;
         if (storedPCG && !system.mbxUseGPUPME)
           throw std::runtime_error("The binary restart uses molecular PCG and requires MBXUseGPUPME.");
         system.mbxBlockGuestEwald = options.blockGuestEwald;
         system.mbxMCAcceleration = options.mc;
         system.mbxMCAcceleration.gpuCO2ESP = savedPairOptions.gpuCO2ESP;
+        if (!options.mc.requested.contains("MBXGPUCO2PairTensorReuse"))
+          system.mbxMCAcceleration.gpuCO2PairTensorReuse = savedPairOptions.gpuCO2PairTensorReuse;
+        if (!options.mc.requested.contains("MBXGPUCO2PermanentPairReuse"))
+          system.mbxMCAcceleration.gpuCO2PermanentPairReuse = savedPairOptions.gpuCO2PermanentPairReuse;
         if (!options.mc.requested.contains("MBXAcceptedDimerCache"))
           system.mbxMCAcceleration.acceptedDimerCache = savedPairOptions.acceptedDimerCache;
         if (!options.mc.requested.contains("MBXGPUAcceptedDimerCache"))
@@ -148,6 +158,10 @@ void runSimulation(InputReader& inputReader)
           system.mbxMCAcceleration.gpuInductionGraph = savedPairOptions.gpuInductionGraph;
         if (!options.mc.requested.contains("MBXGPUInductionPollInterval"))
           system.mbxMCAcceleration.gpuInductionPollInterval = savedPairOptions.gpuInductionPollInterval;
+        if (!options.mc.requested.contains("MBXGPUWaterDampingTable"))
+          system.mbxMCAcceleration.gpuWaterDampingTable = savedPairOptions.gpuWaterDampingTable;
+        if (!options.mc.requested.contains("MBXGPUPrelayoutInfluence"))
+          system.mbxMCAcceleration.gpuPrelayoutInfluence = savedPairOptions.gpuPrelayoutInfluence;
         if (!options.mc.requested.contains("MBXGPUInductionGraphReuse"))
           system.mbxMCAcceleration.gpuInductionGraphReuse = savedPairOptions.gpuInductionGraphReuse;
         if (!options.mc.requested.contains("MBXWaterTrimerIncidentList"))
@@ -184,8 +198,10 @@ void runSimulation(InputReader& inputReader)
         if (!options.mc.requested.contains("MBXGPUWaterTrimers"))
           system.mbxMCAcceleration.gpuWaterTrimers = savedPairOptions.gpuWaterTrimers;
         if ((system.mbxMCAcceleration.gpuInductionGraph || system.mbxMCAcceleration.gpuInductionPollInterval) &&
-            !(system.mbxUseGPUPME && storedPCG && system.mbxMutualInduction))
-          throw std::runtime_error("Archived GPU iteration options require CUDA molecular PCG and mutual induction.");
+            !(system.mbxUseGPUPME && system.mbxMutualInduction &&
+              (storedPCG || (nativeCM590CG && system.mbxMCAcceleration.gpuInductionPollInterval == 0))))
+          throw std::runtime_error(
+              "Archived GPU iteration options require GPU mutual induction with a compatible solver.");
         if ((system.mbxMCAcceleration.gpuInductionStreamOverlap || savedPairOptions.gpuInductionGeometryGuess) &&
             (!system.mbxUseGPUPME || !system.mbxMutualInduction))
           throw std::runtime_error("Archived induction solver requires CUDA and mutual induction.");
@@ -205,6 +221,14 @@ void runSimulation(InputReader& inputReader)
                                                             : storedBufferedCBMC && system.forceField.mbxGPUCBMCTrialEnergies;
         if (system.forceField.mbxGPUCBMCTrialEnergies && !system.mbxUseGPUPME)
           throw std::runtime_error("GPU CBMC trial energies require MBXUseGPUPME on restart.");
+        // This execution-only option is read from the continuation input.
+        const auto inlineRotations = options.mc.requested.find("MBXGPUCBMCInlineRotations");
+        system.forceField.mbxGPUCBMCInlineRotations =
+            inlineRotations != options.mc.requested.end() && inlineRotations->second;
+        if (system.forceField.mbxGPUCBMCInlineRotations &&
+            !(system.forceField.mbxGPUCBMCTrialGeometry && system.forceField.mbxGPUCBMCTrialEnergies))
+          throw std::runtime_error(
+              "Inline CO2 rotations on restart require GPU CBMC trial geometry and trial energies.");
         if (system.forceField.mbxGPUCBMCBufferedTransfers && !system.forceField.mbxGPUCBMCTrialEnergies)
           throw std::runtime_error("Buffered GPU CBMC transfers require MBXGPUCBMCTrialEnergies on restart.");
         if (system.usesMBX())
@@ -222,10 +246,17 @@ void runSimulation(InputReader& inputReader)
           throw std::runtime_error("MBXMutualInduction in the input does not match the energy model in the binary "
                                    "restart");
         if (options.cacheHost) system.mbxCacheFrameworkField = options.cacheHost;
-        if (system.mbxMCAcceleration.gpuCO2ESP && (!system.mbxUseGPUPME || !storedPCG || !system.mbxMutualInduction ||
-                                                   system.mbxCacheFrameworkField == false))
+        if (system.mbxMCAcceleration.gpuCO2ESP &&
+            (!system.mbxUseGPUPME || !(storedPCG || nativeCM590CG) || !system.mbxMutualInduction ||
+             system.mbxCacheFrameworkField == false))
           throw std::runtime_error(
-              "Archived MBXGPUCO2ESP requires the framework field and CUDA molecular PCG with mutual induction.");
+              "Archived MBXGPUCO2ESP requires the framework field and a compatible CUDA induction solver.");
+        if (system.mbxMCAcceleration.gpuCO2PairTensorReuse &&
+            !(nativeCM590CG && system.mbxUseGPUPME && system.mbxMutualInduction &&
+              system.mbxCacheFrameworkField != false))
+          throw std::runtime_error("CO2 pair tensor reuse requires the framework field and GPU native co2cm590 CG.");
+        if (system.mbxMCAcceleration.gpuCO2PermanentPairReuse && !system.mbxMCAcceleration.gpuCO2PairTensorReuse)
+          throw std::runtime_error("Permanent CO2 pair reuse requires CO2 pair tensor reuse.");
         if (options.reuseEnergy) system.mbxReuseStateEnergy = options.reuseEnergy;
         if (options.blockLength) system.mbxCBMCBlockLength = options.blockLength;
         if (options.reuseSites) system.mbxReuseFrameworkSiteFields = options.reuseSites;
