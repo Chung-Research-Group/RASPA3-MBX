@@ -40,6 +40,8 @@ The following `Systems[]` options default to `false`.
 
 `MBXGPUInductionGraph` can capture native CG iterations for `co2cm590` with the default polling interval of zero. Checkpoint version 19 records the four electrostatic reuse options. Experimental v18 archives require a coordinate restart.
 
+The flexible NPT example defaults to direct volume acceptance. Its molecular PCG setting uses an MBX squared residual tolerance of `1e-22`.
+
 ## PME parameters
 
 The electrostatic and dispersion PME parameters inherit the values in `MBXSettingsFile`. To override them, set the corresponding key in `Systems[]`.

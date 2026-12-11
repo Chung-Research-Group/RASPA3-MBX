@@ -21,7 +21,7 @@ SWITCHES = {
 }
 
 
-def prepare(source, destination, equilibration=1, production=5, disabled=(), dipole_tolerance=None):
+def prepare(source, destination, equilibration=1, production=5, disabled=(), dipole_tolerance=None, volume_da=False):
     if dipole_tolerance is not None and (not math.isfinite(dipole_tolerance) or dipole_tolerance <= 0.0):
         raise ValueError("dipole tolerance must be positive and finite")
     deck = json.loads((source / "simulation.json").read_text(encoding="utf-8"))
@@ -39,13 +39,15 @@ def prepare(source, destination, equilibration=1, production=5, disabled=(), dip
                   MBXGPUWaterTrimerParallelPIP=True, MBXLocalRealSpaceDispersion=True,
                   MBXGPULocalRealSpaceDispersion=True, MBXGPUReciprocalDispersion=True,
                   MBXGPUPackedTermResults=True, MBXGPUFlexibleWaterPressureVirial=True,
-                  MBXDelayedAcceptance=True, MBXCBMCBlockLength=0, ChargeMethod="Ewald",
+                  MBXDelayedAcceptance=True, MBXVolumeDelayedAcceptance=volume_da, MBXCBMCBlockLength=0, ChargeMethod="Ewald",
                   PrintEnergyTerms=True, MBXBufferedEnergyLog=True, MBXKeepCacheOnCheckpointWrite=True,
                   VolumeMoveProbability=0.002, ExternalPressure=100000.0, ExternalTemperature=298.0,
                   MBXPerformanceSummary=True)
     for feature in disabled:
         for key in SWITCHES[feature]:
             system[key] = False
+    if not system["MBXDelayedAcceptance"]:
+        system["MBXVolumeDelayedAcceptance"] = False
     if "electrostatics" in disabled:
         system["MBXGPUInductionMolecularPCG"] = False
     if set(disabled).intersection(("dimer-cache", "trimers", "real-dispersion", "reciprocal-dispersion")):
@@ -81,7 +83,8 @@ if __name__ == "__main__":
     parser.add_argument("--production", type=int, default=5)
     parser.add_argument("--disable", choices=SWITCHES, nargs="+", default=[], help="turn off the named features")
     parser.add_argument("--dipole-tolerance", type=float, help="squared residual tolerance for the induced dipoles")
+    parser.add_argument("--volume-da", action="store_true", help="also apply delayed acceptance to volume changes")
     args = parser.parse_args()
     if args.equilibration < 0 or args.production < 1:
         parser.error("equilibration must be nonnegative and production must be positive")
-    prepare(Path(__file__).resolve().parent, args.destination, args.equilibration, args.production, args.disable, args.dipole_tolerance)
+    prepare(Path(__file__).resolve().parent, args.destination, args.equilibration, args.production, args.disable, args.dipole_tolerance, args.volume_da)
