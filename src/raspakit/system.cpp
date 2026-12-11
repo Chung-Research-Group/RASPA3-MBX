@@ -2333,14 +2333,19 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
   return MBXEngine::retainedEnergy(result, mbxFlexibleWater) / Units::EnergyToKCalPerMol;
 }
 
-double System::flexibleWaterIsotropicMBXVirial(double logVolumeStep) const
+std::optional<double> System::flexibleWaterIsotropicMBXVirial(double logVolumeStep, std::string_view& backend) const
 {
   if (!usesMBX() || !mbxFlexibleWater || !mbxMutualInduction || framework || hasExternalField)
     throw std::invalid_argument(
         "An isotropic GPU molecular virial requires fully polarizable bulk flexible MB-pol water.");
   if (!(logVolumeStep > 0.0) || !std::isfinite(logVolumeStep))
     throw std::invalid_argument("The logarithmic volume step must be positive and finite.");
-  if (moleculeData.empty()) return 0.0;
+  backend = "gpu_isotropic";
+  if (moleculeData.empty())
+  {
+    backend = "empty";
+    return 0.0;
+  }
   const auto original = mbxHost();
   for (const std::size_t j : {1uz, 2uz, 3uz, 5uz, 6uz, 7uz})
     if (!(std::abs(original.cell[j]) <= 1.e-10))
@@ -2353,6 +2358,7 @@ double System::flexibleWaterIsotropicMBXVirial(double logVolumeStep) const
   options.gpuPME = true;
   options.flexibleWater = true;
   options.gpuFlexibleWaterElectrostatics = true;
+  options.allowNativeWaterClusters = true;
   options.gpuInductionMolecularPCG = mbxMCAcceleration.gpuInductionMolecularPCG;
   options.localWaterClusters = true;
   options.gpuWaterTwoBody = options.gpuWaterTwoBodyRebuilds = true;
@@ -2361,48 +2367,36 @@ double System::flexibleWaterIsotropicMBXVirial(double logVolumeStep) const
   options.gpuReciprocalDispersion = true;
 
   const auto unstrainedSettings = parseMBXSettings(mbxSettings, mbxSettingsFilePath);
-  const auto& mesh = unstrainedSettings.at("MBX");
-  const auto densities =
-      mesh.contains("grid_density_elec") && mesh.contains("grid_density_disp")
-          ? std::array{mesh.at("grid_density_elec").get<double>(), mesh.at("grid_density_disp").get<double>()}
-          : MBXEngine::pmeGridDensities(mbxSettings);
-  const auto endpoint = [&](double logVolumeRatio)
+  const std::array scales{std::exp(logVolumeStep / 3.0), std::exp(-logVolumeStep / 3.0)};
+  std::array endpoints{original, original};
+  for (std::size_t side = 0; side < 2; ++side)
+    for (double& x : endpoints[side].cell) x *= scales[side];
+  const auto stencil = MBXEngine::pressureStencil(mbxSettings, original, endpoints);
+  if (!stencil.fallback.empty())
   {
-    const double scale = std::exp(logVolumeRatio / 3.0);
+    backend = stencil.fallback;
+    return std::nullopt;
+  }
+  const auto endpoint = [&](std::size_t side)
+  {
     auto settings = unstrainedSettings;
     auto& cfg = settings.at("MBX");
-    // Preserve the *original* integer grid request of each axis, including an original cell exactly
-    // on a mesh boundary. helPME then picks the same dimensions for both strains and the central cell.
-    for (std::size_t term = 0; term < 2; ++term)
-    {
-      const char* meshKey = term == 0 ? "grid_fftdim_elec" : "grid_fftdim_disp";
-      if (cfg.contains(meshKey) && !cfg.at(meshKey).empty()) continue;
-      double low = 0.0, high = std::numeric_limits<double>::infinity();
-      for (const std::size_t j : {0uz, 4uz, 8uz})
-      {
-        const double length = original.cell[j];
-        const double requested = std::floor(length * densities[term]);
-        low = std::max(low, requested / length);
-        high = std::min(high, (requested + 1.0) / length);
-      }
-      if (!(high > low)) throw std::runtime_error("No common mesh-density interval for the isotropic MBX virial.");
-      cfg[term == 0 ? "grid_density_elec" : "grid_density_disp"] = std::midpoint(low, high) / scale;
-    }
-    auto host = original;
-    for (auto& x : host.cell) x *= scale;
-    const auto [molecules, atoms] = scaledCenterOfMassPositions(scale);
-    const auto terms = probe.energy(settings.dump(), host, 0.0, mbxConfiguration(atoms), options);
+    cfg["grid_density_elec"] = stencil.densities[side][0];
+    cfg["grid_density_disp"] = stencil.densities[side][1];
+    const auto [molecules, atoms] = scaledCenterOfMassPositions(scales[side]);
+    const auto terms = probe.energy(settings.dump(), endpoints[side], 0.0, mbxConfiguration(atoms), options);
     return MBXEngine::retainedEnergy(terms, true);
   };
-  const double plus = endpoint(logVolumeStep);
-  const double minus = endpoint(-logVolumeStep);
+  const double plus = endpoint(0);
+  const double minus = endpoint(1);
   return -(plus - minus) * Units::KCalPerMolToEnergy / (2.0 * logVolumeStep);
 }
 
 std::string System::mbxPressureEstimator() const
 {
   if (mbxGPUFlexibleWaterPressureVirial)
-    return "isotropic molecular virial from GPU MB-pol energies at fixed PME dimensions (central dU/dlnV)";
+    return "isotropic molecular virial: central dU/dlnV on fixed GPU PME grids, with a native analytic "
+           "central-cell virial at mesh or cutoff boundaries and for explicit grids";
   if (framework.has_value() && framework->rigid)
     return "not computed: no pressure is reported with a rigid framework";
   return mbxMutualInduction || MBXEngine::gradientsWithoutMutualInduction()
@@ -2916,26 +2910,30 @@ void System::computeTotalElectricField() noexcept
 
 std::pair<EnergyStatus, double3x3> System::computeMolecularPressure(bool symmetrize)
 {
-  return computeMolecularPressureImpl(symmetrize, nullptr);
+  return computeMolecularPressureImpl(symmetrize, false);
 }
 
-void System::updateMolecularPressureForMC()
+void System::updateMolecularPressureForMC(double logVolumeStep)
 {
-  double mbxVirial{};
+  std::optional<double> mbxVirial;
+  lastFlexiblePressureBackend = "native_cpu";
   const char* trace = std::getenv("RASPA_MBX_TIME_FLEX_VIRIAL");
   const bool timeSample = mbxFlexibleWater && trace && std::string_view(trace) == "1";
   const auto start = timeSample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  auto [energy, virial] = computeMolecularPressureImpl(true, mbxGPUFlexibleWaterPressureVirial ? &mbxVirial : nullptr);
+  if (mbxGPUFlexibleWaterPressureVirial)
+    mbxVirial = flexibleWaterIsotropicMBXVirial(logVolumeStep, lastFlexiblePressureBackend);
+  // A declined stencil uses the central analytic gradients, molecular COM correction and force-field virial.
+  auto [energy, virial] = computeMolecularPressureImpl(true, mbxVirial.has_value());
   if (timeSample)
   {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::fprintf(stderr, "FLEX_PRESSURE_TIME backend=%s seconds=%.12g\n",
-                 mbxGPUFlexibleWaterPressureVirial ? "gpu_isotropic" : "native_cpu", seconds);
+                 lastFlexiblePressureBackend.data(), seconds);
   }
   currentEnergyStatus = std::move(energy);
   if (mbxGPUFlexibleWaterPressureVirial)
   {
-    currentMBXIsotropicExcessPressure = (virial.trace() / 3.0 + mbxVirial) / simulationBox.volume;
+    currentMBXIsotropicExcessPressure = (virial.trace() / 3.0 + mbxVirial.value_or(0.0)) / simulationBox.volume;
     currentExcessPressureTensor = PressureData::unavailableTensor();
   }
   else
@@ -2945,7 +2943,7 @@ void System::updateMolecularPressureForMC()
   }
 }
 
-std::pair<EnergyStatus, double3x3> System::computeMolecularPressureImpl(bool symmetrize, double* scalarMBXVirial)
+std::pair<EnergyStatus, double3x3> System::computeMolecularPressureImpl(bool symmetrize, bool separateMBXVirial)
 {
   // Scratch buffer so molecular-pressure sampling does not mutate live MD site gradients.
   // Strain-derivative routines write intermolecular/framework forces here for the atomic-to-molecular
@@ -3269,12 +3267,8 @@ std::pair<EnergyStatus, double3x3> System::computeMolecularPressureImpl(bool sym
     // terms with the framework as explicit charges, on the CPU) would be made for nothing at every sample. The
     // energy is then the one the moves sample, which the engine remembers.
     const bool pressureIsReported = !(framework.has_value() && framework->rigid);
-    if (scalarMBXVirial)
-    {
-      // Add this molecular contribution to the trace after the classical atomic-to-molecular correction.
-      *scalarMBXVirial = flexibleWaterIsotropicMBXVirial();
+    if (separateMBXVirial)
       status.mbxEnergy = EnergyDuDlambda(mbxEnergy(), 0.0);
-    }
     else
       status.mbxEnergy =
           pressureIsReported && (mbxMutualInduction || MBXEngine::gradientsWithoutMutualInduction())

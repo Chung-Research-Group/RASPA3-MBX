@@ -38,6 +38,7 @@ static constexpr auto raspa_run_packed_terms = static_cast<void (*)(void (*)(voi
 #include "local_monomer_energy.hpp"
 #include "local_water_clusters.hpp"
 #include "potential/electrostatics/helpme.h"
+#include "tools/math_tools.h"
 #ifdef BUILD_MBX_GPU_PME
 #include "gpu-pme/batched_induction_checks.h"
 #include "gpu-pme/co2_spline_reuse.h"
@@ -1702,12 +1703,55 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
   return terms;
 }
 
-std::array<double, 2> MBXEngine::pmeGridDensities(const std::string& settings)
+MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string& settings, const Host& center,
+                                                     const std::array<Host, 2>& endpoints)
 {
-  bblock::System mbx;
-  mbx.SetUpFromJson(settings);
-  const auto cfg = mbx.GetJsonConfig().at("MBX");
-  return {cfg.at("grid_density_elec").get<double>(), cfg.at("grid_density_disp").get<double>()};
+  bblock::System model;
+  model.SetUpFromJson(settings);
+  const auto cfg = model.GetJsonConfig().at("MBX");
+  if (!cfg.at("grid_fftdim_elec").empty() || !cfg.at("grid_fftdim_disp").empty())
+    return {.fallback = "native_explicit_mesh"};
+
+  const double cutoff = model.GetRealspaceCutoff();
+  const double margin = 64 * std::numeric_limits<double>::epsilon();
+  for (const Host& endpoint : endpoints)
+    if (!hostFieldSupports(endpoint.cell, cutoff * (1.0 + margin))) return {.fallback = "native_cutoff_boundary"};
+
+  // MBX uses BoxVecToBoxABCabc for both interactions and passes int(length*density) to serial helPME.
+  const auto lengths = BoxVecToBoxABCabc(boxOf(center));
+  const std::array endpointLengths{BoxVecToBoxABCabc(boxOf(endpoints[0])), BoxVecToBoxABCabc(boxOf(endpoints[1]))};
+  PressureStencil result;
+  for (std::size_t term = 0; term < 2; ++term)
+  {
+    const double density = cfg.at(term ? "grid_density_disp" : "grid_density_elec").get<double>();
+    std::array<int, 3> request;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+    {
+      const double n = lengths[axis] * density;
+      if (!(n >= 1 && n < std::numeric_limits<int>::max())) return {.fallback = "native_mesh_boundary"};
+      request[axis] = static_cast<int>(n);
+    }
+    for (std::size_t side = 0; side < 2; ++side)
+    {
+      double lo = 0.0, hi = std::numeric_limits<double>::infinity();
+      for (std::size_t axis = 0; axis < 3; ++axis)
+      {
+        const double length = endpointLengths[side][axis];
+        lo = std::max(lo, request[axis] / length);
+        hi = std::min(hi, (request[axis] + 1.0) / length);
+      }
+      if (!(hi - lo > margin * hi)) return {.fallback = "native_mesh_boundary"};
+      const double adjusted = std::midpoint(lo, hi);
+      for (std::size_t axis = 0; axis < 3; ++axis)
+      {
+        const double n = endpointLengths[side][axis] * adjusted;
+        // Identical input sizes to helPME guarantee identical FFT dimensions even when helPME rounds up.
+        if (!(n >= request[axis] && n < request[axis] + 1.0)) return {.fallback = "native_mesh_boundary"};
+      }
+      result.densities[side][term] = adjusted;
+    }
+  }
+  return result;
 }
 
 double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host& host,

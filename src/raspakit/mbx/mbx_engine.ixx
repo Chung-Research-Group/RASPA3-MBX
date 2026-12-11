@@ -278,7 +278,13 @@ export struct MBXEngine
 
   /// The largest of the real-space, two-, three- and four-body cut-offs of 'settings', in Angstrom: the periodic
   /// cell has to hold a sphere of twice this radius.
-  [[nodiscard]] static std::array<double, 2> pmeGridDensities(const std::string& settings);
+  struct PressureStencil
+  {
+    std::array<std::array<double, 2>, 2> densities{};  ///< [positive/negative strain][electrostatics/dispersion]
+    std::string_view fallback{};
+  };
+  [[nodiscard]] static PressureStencil pressureStencil(const std::string& settings, const Host& center,
+                                                        const std::array<Host, 2>& endpoints);
   [[nodiscard]] double largestCutOff(const std::string& settings);
 
   /// Forget everything but the statistics.

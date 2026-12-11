@@ -1623,6 +1623,8 @@ void MonteCarlo::output()
     {
       auto& output = outputJsons[system_id]["output"];
       output["pressureEstimator"] = system.mbxPressureEstimator();
+      if (system.mbxGPUFlexibleWaterPressureVirial && !system.lastFlexiblePressureBackend.empty())
+        output["lastPressureSampleBackend"] = system.lastFlexiblePressureBackend;
       std::array<double, 7> terms{};
       // Report the terms of a new MBX calculation, not the stored terms.
       withoutMBXStateReuse(system, [&] { return system.mbxEnergy(0, {}, {}, &terms); });

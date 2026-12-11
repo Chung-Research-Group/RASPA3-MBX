@@ -128,10 +128,14 @@ void EnergyEvaluation::run()
             system.currentMBXIsotropicExcessPressure.value_or(system.currentExcessPressureTensor.trace() / 3.0);
         systemOutput["flexibleWaterExcessPressure [bar]"] = excess * Units::PressureConversionFactor * 1.e-5;
         systemOutput["pressureEstimator"] = system.mbxPressureEstimator();
+        systemOutput["pressureSampleBackend"] = system.lastFlexiblePressureBackend;
         if (system.mbxGPUFlexibleWaterPressureVirial && std::getenv("RASPA_MBX_TRACE_FLEX_VIRIAL") != nullptr)
-          systemOutput["flexibleWaterExcessPressure halfStep [bar]"] = system.flexibleWaterIsotropicMBXVirial(5.e-6) /
-                                                                       system.simulationBox.volume *
-                                                                       Units::PressureConversionFactor * 1.e-5;
+        {
+          system.updateMolecularPressureForMC(5.e-6);
+          systemOutput["flexibleWaterExcessPressure halfStep [bar]"] =
+              *system.currentMBXIsotropicExcessPressure * Units::PressureConversionFactor * 1.e-5;
+          systemOutput["pressureSampleBackend halfStep"] = system.lastFlexiblePressureBackend;
+        }
       }
       systemOutput["MBXFlexibleWater"] = system.mbxFlexibleWater;
       if (system.mbxFlexibleWater)

@@ -211,6 +211,7 @@ export struct System
   bool mbxUseGPUPME{false};
   bool mbxGPUFlexibleWaterElectrostatics{false};  ///< Use the full water CUDA kernel for scalar energies only.
   bool mbxGPUFlexibleWaterPressureVirial{false};
+  std::string_view lastFlexiblePressureBackend{};  ///< Diagnostic for the last sample in the current process.
   std::optional<double>
       currentMBXIsotropicExcessPressure;  ///< Last sampled isotropic excess pressure when the scalar estimator is used.
   bool mbxFlexibleWater{false};        ///< Sample the MB-pol one-body deformation energy of unconstrained bulk water.
@@ -2315,11 +2316,11 @@ export struct System
   [[nodiscard]] std::pair<EnergyStatus, double3x3> computeMolecularPressure(bool symmetrize = true);
   /// Refresh the MC pressure sample, with a scalar virial when selected. Full tensor callers keep
   /// computeMolecularPressure().
-  void updateMolecularPressureForMC();
-  [[nodiscard]] double flexibleWaterIsotropicMBXVirial(double logVolumeStep = 1.e-5) const;
+  void updateMolecularPressureForMC(double logVolumeStep = 1.e-5);
 
  private:
-  std::pair<EnergyStatus, double3x3> computeMolecularPressureImpl(bool symmetrize, double* scalarMBXVirial);
+  [[nodiscard]] std::optional<double> flexibleWaterIsotropicMBXVirial(double logVolumeStep, std::string_view& backend) const;
+  std::pair<EnergyStatus, double3x3> computeMolecularPressureImpl(bool symmetrize, bool separateMBXVirial);
 
  public:
   /// True when the force-based RDF is enabled and should sample on this cycle.

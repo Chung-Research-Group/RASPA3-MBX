@@ -163,6 +163,10 @@ if(Python3_Interpreter_FOUND)
           if(RASPA_TEST_MBX_FULL_WATER_DISPERSION)
             add_test(NAME MBX.FlexibleWaterGPUPressure COMMAND "${Python3_EXECUTABLE}" -B
               "${CMAKE_CURRENT_SOURCE_DIR}/verify_flexible_water_pressure.py" $<TARGET_FILE:raspa3>)
+            add_test(NAME MBX.FlexibleWaterPressureStencil COMMAND "${Python3_EXECUTABLE}" -B
+              "${CMAKE_CURRENT_SOURCE_DIR}/verify_pressure_stencil.py" $<TARGET_FILE:raspa3>)
+            add_test(NAME MBX.FlexibleWaterExcludedTermsPressure COMMAND "${Python3_EXECUTABLE}" -B
+              "${CMAKE_CURRENT_SOURCE_DIR}/verify_pressure_water_exclusions.py" $<TARGET_FILE:raspa3>)
           endif()
         endif()
         if(framework_gpu_api AND RASPA_TEST_MBX_CO2_ESP AND RASPA_TEST_MBX_MOLECULAR_PCG)

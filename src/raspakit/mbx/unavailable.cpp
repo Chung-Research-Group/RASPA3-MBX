@@ -75,7 +75,7 @@ double MBXEngine::bareHostEnergy(const std::string&, const Host&)
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
 }
 
-std::array<double, 2> MBXEngine::pmeGridDensities(const std::string&)
+MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string&, const Host&, const std::array<Host, 2>&)
 {
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
 }
