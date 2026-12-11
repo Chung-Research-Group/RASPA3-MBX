@@ -5117,84 +5117,86 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
             throw std::invalid_argument("MBXGPUInductionPollInterval must be 0, 1 or 2");
           execution.gpuInductionPollInterval = interval.get<int>();
           execution.requested.emplace("MBXGPUInductionPollInterval", true);
-      }
-      if ((execution.gpuInductionGraph || execution.gpuInductionPollInterval) && !restartFromBinary &&
-          (!(bulkWater || frameworkCO2Model) || !useGPUPME || !mutualInduction.value_or(true) ||
-           !(execution.gpuInductionMolecularPCG || (nativeCM590CG && execution.gpuInductionPollInterval == 0))))
-        throw std::invalid_argument(
-            "GPU induction graphs require molecular PCG or native co2cm590 CG. "
-            "Native CG tests convergence every iteration (poll interval zero).");
-      if (execution.gpuInductionStreamOverlap && (!(bulkWater || frameworkCO2Model) || !mutualInduction.value_or(true)))
-        throw std::invalid_argument(
-            "MBXGPUInductionStreamOverlap requires mutual induction in rigid water or framework CO2");
-      if (execution.gpuInductionGeometryGuess && (!bulkWater || !mutualInduction.value_or(true) ||
-                                                  (!restartFromBinary && !execution.gpuInductionMolecularPCG)))
-        throw std::invalid_argument(
-            "MBXGPUInductionGeometryGuess requires bulk water with molecular PCG and mutual induction");
-      execution.dimerModelCutoff = executionOption("MBXDimerModelCutoff", nullptr, false, false);
-      execution.dimerLinearSearch = executionOption("MBXDimerLinearSearch", nullptr, false, false);
-      execution.gpuDimerList = executionOption("MBXGPUDimerList", nullptr, false, requireExplicitDevice);
-      execution.gpuIncrementalDimerSum =
-          executionOption("MBXGPUIncrementalDimerSum", nullptr, false, requireExplicitDevice);
-      execution.profileCBMC = executionOption("MBXProfileCBMC", nullptr, false, false);
-      execution.dimerSkipHostPairRecords =
-          executionOption("MBXDimerSkipHostPairRecords", nullptr, false, requireExplicitDevice);
-      execution.gpuCompactDimerList = executionOption("MBXGPUCompactDimerList", nullptr, false, requireExplicitDevice);
-      if (!restartFromBinary) execution.validateDimerSearch(useGPUPME);
-      current.forceField.mbxProfileCBMC = execution.profileCBMC;
-      if (execution.gpuCO2Trimers && !frameworkCO2)
-        throw std::invalid_argument("MBXGPUCO2Trimers requires CO2 in a rigid framework");
-      if (execution.gpuReciprocalDispersion && !(bulkWater || frameworkCO2Model))
-        throw std::invalid_argument("MBXGPUReciprocalDispersion requires bulk water or CO2 in a rigid framework");
-      if ((execution.acceptedDimerCache || execution.gpuAcceptedDimerCache || execution.localRealDispersion ||
-           execution.gpuLocalRealDispersion) &&
-          !bulkWater && !frameworkCO2Model)
-        throw std::invalid_argument("MBX pair updates require rigid bulk water or CO2 in a rigid framework");
-      if (execution.waterTrimerCache && !bulkWater)
-        throw std::invalid_argument("MBXWaterTrimerCache requires single-component rigid bulk water MC");
-      if (execution.localCO2Clusters && !frameworkCO2Model)
-        throw std::invalid_argument("MBXLocalCO2Clusters requires single-component rigid CO2 in a rigid framework");
-      if (execution.gpuInductionMolecularPCG && (!(frameworkCO2 || bulkWater) || !mutualInduction.value_or(true)))
-        throw std::invalid_argument(
-            "MBXGPUInductionMolecularPCG requires mutual induction in bulk water or framework CO2 MC");
-      execution.gpuCO2SplineReuse = executionOption("MBXGPUCO2SplineReuse", "MBX_GPU_CO2_SPLINE_REUSE", false, true);
-      systems[systemId].initialVelocities = std::move(restart_velocities);
-      systems[systemId].mbxBlockGuestEwald = blockGuestEwald;
-      systems[systemId].mbxDelayedAcceptance = delayedAcceptance.value_or(true);
-      systems[systemId].mbxDelayedAcceptanceInput = delayedAcceptance;
-      systems[systemId].mbxMutualInduction = mutualInduction.value_or(true);
-      systems[systemId].mbxMutualInductionInput = mutualInduction;
-      // (the combinations that need the mutual induction are refused with the option known)
-      systems[systemId].validateMBX();
-
-      if (useMBXCalculator &&
-          simulationType != SimulationType::MonteCarlo && simulationType != SimulationType::EnergyEvaluation &&
-          (simulationType != SimulationType::MonteCarloTransitionMatrix || jsonNumberOfSystems != 1))
-        throw std::runtime_error("UseMBX requires MonteCarlo, EnergyEvaluation or single-box MonteCarloTransitionMatrix");
-
-      // the system renormalizes the mole fractions over its swappable components (and copies a pair driver's to
-      // its partner), so the imposed fugacities survive only when every such component has a chemical potential
-      // (both ions of a pair-swap salt are at the mean of their chemical potentials: the moves take the product)
-      const std::vector<std::optional<double>> imposedLogFugacity =
-          hasChemicalPotentials
-              ? System::imposedLogFugacities(systems[systemId].components, systems[systemId].beta)
-              : std::vector<std::optional<double>>{};
-      for (std::size_t i = 0; hasChemicalPotentials && i != jsonNumberOfComponents; ++i)
-      {
-        if (!jsonChemicalPotentials[systemId][i].has_value()) continue;
-        const Component& component = systems[systemId].components[i];
-        const double betaFugacity = systems[systemId].beta * component.fugacityCoefficient.value_or(1.0) *
-                                    component.molFraction * systems[systemId].pressure;
-        const double betaMu = imposedLogFugacity[i].value_or(systems[systemId].beta *
-                                                             jsonChemicalPotentials[systemId][i].value());
-        if (!(std::abs(std::log(betaFugacity) - betaMu) <= 1e-8 * std::max(1.0, std::abs(betaMu))))
-        {
-          throw std::runtime_error(std::format(
-              "[Input reader]: system {}: once a component has a 'ChemicalPotential', every swappable component "
-              "needs one (component {} would not be at its imposed chemical potential)\n",
-              systemId, i));
         }
-      }
+        if ((execution.gpuInductionGraph || execution.gpuInductionPollInterval) && !restartFromBinary &&
+            (!(bulkWater || frameworkCO2Model) || !useGPUPME || !mutualInduction.value_or(true) ||
+             !(execution.gpuInductionMolecularPCG || (nativeCM590CG && execution.gpuInductionPollInterval == 0))))
+          throw std::invalid_argument(
+              "GPU induction graphs require molecular PCG or native co2cm590 CG. "
+              "Native CG tests convergence every iteration (poll interval zero).");
+        if (execution.gpuInductionStreamOverlap &&
+            (!(bulkWater || frameworkCO2Model) || !mutualInduction.value_or(true)))
+          throw std::invalid_argument(
+              "MBXGPUInductionStreamOverlap requires mutual induction in rigid water or framework CO2");
+        if (execution.gpuInductionGeometryGuess && (!bulkWater || !mutualInduction.value_or(true) ||
+                                                    (!restartFromBinary && !execution.gpuInductionMolecularPCG)))
+          throw std::invalid_argument(
+              "MBXGPUInductionGeometryGuess requires bulk water with molecular PCG and mutual induction");
+        execution.dimerModelCutoff = executionOption("MBXDimerModelCutoff", nullptr, false, false);
+        execution.dimerLinearSearch = executionOption("MBXDimerLinearSearch", nullptr, false, false);
+        execution.gpuDimerList = executionOption("MBXGPUDimerList", nullptr, false, requireExplicitDevice);
+        execution.gpuIncrementalDimerSum =
+            executionOption("MBXGPUIncrementalDimerSum", nullptr, false, requireExplicitDevice);
+        execution.profileCBMC = executionOption("MBXProfileCBMC", nullptr, false, false);
+        execution.dimerSkipHostPairRecords =
+            executionOption("MBXDimerSkipHostPairRecords", nullptr, false, requireExplicitDevice);
+        execution.gpuCompactDimerList =
+            executionOption("MBXGPUCompactDimerList", nullptr, false, requireExplicitDevice);
+        if (!restartFromBinary) execution.validateDimerSearch(useGPUPME);
+        current.forceField.mbxProfileCBMC = execution.profileCBMC;
+        if (execution.gpuCO2Trimers && !frameworkCO2)
+          throw std::invalid_argument("MBXGPUCO2Trimers requires CO2 in a rigid framework");
+        if (execution.gpuReciprocalDispersion && !(bulkWater || frameworkCO2Model))
+          throw std::invalid_argument("MBXGPUReciprocalDispersion requires bulk water or CO2 in a rigid framework");
+        if ((execution.acceptedDimerCache || execution.gpuAcceptedDimerCache || execution.localRealDispersion ||
+             execution.gpuLocalRealDispersion) &&
+            !bulkWater && !frameworkCO2Model)
+          throw std::invalid_argument("MBX pair updates require rigid bulk water or CO2 in a rigid framework");
+        if (execution.waterTrimerCache && !bulkWater)
+          throw std::invalid_argument("MBXWaterTrimerCache requires single-component rigid bulk water MC");
+        if (execution.localCO2Clusters && !frameworkCO2Model)
+          throw std::invalid_argument("MBXLocalCO2Clusters requires single-component rigid CO2 in a rigid framework");
+        if (execution.gpuInductionMolecularPCG && (!(frameworkCO2 || bulkWater) || !mutualInduction.value_or(true)))
+          throw std::invalid_argument(
+              "MBXGPUInductionMolecularPCG requires mutual induction in bulk water or framework CO2 MC");
+        execution.gpuCO2SplineReuse = executionOption("MBXGPUCO2SplineReuse", "MBX_GPU_CO2_SPLINE_REUSE", false, true);
+        systems[systemId].initialVelocities = std::move(restart_velocities);
+        systems[systemId].mbxBlockGuestEwald = blockGuestEwald;
+        systems[systemId].mbxDelayedAcceptance = delayedAcceptance.value_or(true);
+        systems[systemId].mbxDelayedAcceptanceInput = delayedAcceptance;
+        systems[systemId].mbxMutualInduction = mutualInduction.value_or(true);
+        systems[systemId].mbxMutualInductionInput = mutualInduction;
+        // (the combinations that need the mutual induction are refused with the option known)
+        systems[systemId].validateMBX();
+
+        if (useMBXCalculator && simulationType != SimulationType::MonteCarlo &&
+            simulationType != SimulationType::EnergyEvaluation &&
+            (simulationType != SimulationType::MonteCarloTransitionMatrix || jsonNumberOfSystems != 1))
+          throw std::runtime_error(
+              "UseMBX requires MonteCarlo, EnergyEvaluation or single-box MonteCarloTransitionMatrix");
+
+        // the system renormalizes the mole fractions over its swappable components (and copies a pair driver's to
+        // its partner), so the imposed fugacities survive only when every such component has a chemical potential
+        // (both ions of a pair-swap salt are at the mean of their chemical potentials: the moves take the product)
+        const std::vector<std::optional<double>> imposedLogFugacity =
+            hasChemicalPotentials ? System::imposedLogFugacities(systems[systemId].components, systems[systemId].beta)
+                                  : std::vector<std::optional<double>>{};
+        for (std::size_t i = 0; hasChemicalPotentials && i != jsonNumberOfComponents; ++i)
+        {
+          if (!jsonChemicalPotentials[systemId][i].has_value()) continue;
+          const Component& component = systems[systemId].components[i];
+          const double betaFugacity = systems[systemId].beta * component.fugacityCoefficient.value_or(1.0) *
+                                      component.molFraction * systems[systemId].pressure;
+          const double betaMu =
+              imposedLogFugacity[i].value_or(systems[systemId].beta * jsonChemicalPotentials[systemId][i].value());
+          if (!(std::abs(std::log(betaFugacity) - betaMu) <= 1e-8 * std::max(1.0, std::abs(betaMu))))
+          {
+            throw std::runtime_error(std::format(
+                "[Input reader]: system {}: once a component has a 'ChemicalPotential', every swappable component "
+                "needs one (component {} would not be at its imposed chemical potential)\n",
+                systemId, i));
+          }
+        }
 
       {
         if (value.contains("CellType"))
