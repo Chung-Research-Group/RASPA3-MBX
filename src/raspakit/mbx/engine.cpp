@@ -120,7 +120,8 @@ struct MBXEngine::Slot
   {
     None = 0,     ///< No host charges.
     Charges = 1,  ///< The host as external point charges.
-    Field = 2     ///< The host as a potential and field at the sites.
+    Field = 2,    ///< The host as a potential and field at the sites.
+    Cluster = 3   ///< Isolated molecules; never reuse the state of a periodic calculation.
   };
 
   bblock::System system{};
@@ -739,7 +740,7 @@ Slot& acquire(MBXEngine& engine, const MBXEngine::Configuration& configuration, 
   }
   slot->environment = engine.environment;
   // also places the virtual sites of the new positions
-  slot->system.SetPBC(boxOf(engine.host));
+  slot->system.SetPBC(hostMode == Slot::HostMode::Cluster ? std::vector<double>{} : boxOf(engine.host));
   return *slot;
 }
 
@@ -1009,6 +1010,7 @@ terms[MBXEngine::Dispersion] =
     case Slot::HostMode::Charges:
       terms[MBXEngine::PermanentElectrostatics] -= bareHostEnergy;
       break;
+    case Slot::HostMode::Cluster:
     case Slot::HostMode::None:
       break;
   }
@@ -1599,6 +1601,45 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
   }
   measure.finish(statistics.perfGradientWallSeconds, &statistics.perfGradientTermSeconds);
   return terms;
+}
+
+double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host& host,
+                                         const Configuration& configuration, std::span<double> gradients,
+                                         bool isolatedCluster)
+{
+  const EvaluationMeasurement measure(*this);
+  if (!host.charges.empty() || !host.xyz.empty())
+    throw std::invalid_argument("Full MBX minimization requires a molecular box without framework charges");
+  requireCoordinates(configuration);
+  if (gradients.size() != configuration.xyz.size())
+    throw std::invalid_argument("Full MBX minimization requires three Cartesian gradients per real atom");
+  if (configuration.xyz.empty())
+  {
+    if (performanceTracking) ++statistics.perfEmptyGradient;
+    return 0.0;
+  }
+
+  synchronize(*this, settings, host, false);
+  try
+  {
+    const Slot::HostMode boundary = isolatedCluster ? Slot::HostMode::Cluster : Slot::HostMode::None;
+    Slot& slot = acquire(*this, configuration, boundary, false);
+    slot.system.ResetDipoleHistory();
+    const double total = slot.system.Energy(true);
+    const auto nativeGradient = slot.system.GetRealGrads();
+    if (nativeGradient.size() != gradients.size() || !isFiniteDouble(total) ||
+        !std::ranges::all_of(nativeGradient, isFiniteDouble))
+      throw std::runtime_error("Invalid native MBX energy or Cartesian gradients during minimization");
+    std::ranges::copy(nativeGradient, gradients.begin());
+    ++statistics.gradientCalls;
+    measure.finish(statistics.perfGradientWallSeconds);
+    return total;
+  }
+  catch (...)
+  {
+    if (!slots.empty()) slots.pop_front();
+    throw;
+  }
 }
 
 double MBXEngine::largestCutOff(const std::string& settings)

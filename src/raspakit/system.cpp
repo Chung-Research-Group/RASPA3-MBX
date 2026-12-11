@@ -114,7 +114,8 @@ System::System(ForceField forcefield, std::optional<SimulationBox> box, bool has
                std::optional<std::string> mbxFilePath, bool enableEnergyLog, bool zeroLoadingHeat,
                std::optional<bool> cacheFrameworkField, std::optional<bool> reuseStateEnergy,
                std::optional<std::size_t> cbmcBlockLength, std::optional<bool> reuseFrameworkSiteFields,
-               std::optional<bool> blockDuringEquilibration, bool useGPUPME, MBXSettingOverrides settingOverrides)
+               std::optional<bool> blockDuringEquilibration, bool useGPUPME, MBXSettingOverrides settingOverrides,
+               bool forMBXMinimization)
     : mbxCacheFrameworkField(cacheFrameworkField),
       mbxReuseStateEnergy(reuseStateEnergy),
       mbxCBMCBlockLength(cbmcBlockLength),
@@ -292,8 +293,13 @@ System::System(ForceField forcefield, std::optional<SimulationBox> box, bool has
   if (useMBXCalculator)
   {
     if (!mbxFilePath || mbxFilePath->empty()) throw std::invalid_argument("UseMBX requires MBXSettingsFile");
+    if (forMBXMinimization && mbxUseGPUPME)
+      throw std::invalid_argument("MBX minimization uses native CPU energy and gradients; MBXUseGPUPME is unsupported");
     configureMBX(*mbxFilePath);
-    validateMBX();
+    if (forMBXMinimization)
+      validateMBXMinimization();
+    else
+      validateMBX();
   }
 
   // Before anything is placed: a molecule refused inside a pocket has to know where the pockets are, and the
@@ -1321,7 +1327,8 @@ void System::checkPairAndGroupDistances() const
 
 void System::checkMinimumImageCutOffs() const
 {
-  if (components.empty()) return;
+  // The coordinate container of an isolated cluster supplies no periodic images to MBX.
+  if (components.empty() || mbxMinimizationCluster) return;
 
   const double cutOff =
       std::max({forceField.cutOffMoleculeVDWAutomatic ? 0.0 : forceField.cutOffMoleculeVDW,
@@ -1710,7 +1717,7 @@ void System::requireWithoutMBX(std::span<const System> systems, std::string_view
   if (std::ranges::any_of(systems, [](const System& system) { return system.usesMBX(); }))
   {
     throw std::runtime_error(std::format(
-        "[{}]: MBX systems are unsupported; UseMBX requires MonteCarlo, EnergyEvaluation or single-box "
+        "[{}]: MBX systems are unsupported; UseMBX requires MonteCarlo, EnergyEvaluation, fixed-cell Minimization or single-box "
         "MonteCarloTransitionMatrix\n", driver));
   }
 }
@@ -1718,6 +1725,8 @@ void System::requireWithoutMBX(std::span<const System> systems, std::string_view
 void System::validateMBX() const
 {
   if (!usesMBX()) return;
+  if (mbxMinimizationCluster)
+    throw std::invalid_argument("MBXMinimizationBoundary Cluster is supported only by Minimization");
   if (!mbxAvailable()) throw std::runtime_error("This system requires RASPA built with -DBUILD_MBX=ON");
   if (Units::unitSystem == Units::System::ReducedUnits) throw std::runtime_error("MBX requires physical RASPA units");
   if ((framework && framework->hasMobileAtoms()) || forceField.computePolarization || !crossLinks.empty() ||
@@ -1758,14 +1767,44 @@ void System::validateMBX() const
   validateMBXComponentDefinitions();
 }
 
-void System::validateMBXComponentDefinitions() const
+void System::validateMBXMinimization() const
+{
+  if (!usesMBX()) return;
+  if (!mbxAvailable()) throw std::runtime_error("MBX minimization requires RASPA built with -DBUILD_MBX=ON");
+  if (Units::unitSystem == Units::System::ReducedUnits)
+    throw std::invalid_argument("MBX minimization requires physical RASPA units");
+  if (framework || hasExternalField || forceField.computePolarization || !crossLinks.empty() ||
+      !polymerLinks.empty() || !reactions.list.empty())
+    throw std::invalid_argument("MBX minimization uses the full native MBX molecular potential and requires a box "
+                                "without a framework, external field, classical polarization, cross-links or reactions");
+  if (!mbxMutualInduction || mbxCBMCBlockLength.value_or(0) || mbxUseGPUPME)
+    throw std::invalid_argument("MBX minimization uses native energy and gradients with full mutual induction; "
+                                "the MC block and GPU PME modes are unsupported");
+  if (mbxCacheFrameworkField.value_or(false) || mbxReuseStateEnergy.value_or(false) ||
+      mbxReuseFrameworkSiteFields.value_or(false) || mbxBlockGuestEwald.value_or(false) ||
+      mbxBlockDuringEquilibration.value_or(false) || mbxDelayedAcceptanceInput.value_or(false) ||
+      mbxMCAcceleration.gpuCO2ESP || computeZeroLoadingHeatOfAdsorption)
+    throw std::invalid_argument("MC proposal, scalar cache and surrogate options cannot be used for native MBX minimization");
+  for (const auto& [name, enabled] : mbxMCAcceleration.requested)
+    if (enabled)
+      throw std::invalid_argument(std::format("MBX minimization does not use the MC option '{}'", name));
+  if (mbxMinimizationCluster)
+  {
+    const auto config = parseMBXSettings(mbxSettings, mbxSettingsFilePath).at("MBX");
+    if (config.contains("box") && (!config.at("box").is_array() || !config.at("box").empty()))
+      throw std::invalid_argument("MBXMinimizationBoundary Cluster requires an empty or omitted 'MBX.box' in MBXSettingsFile");
+  }
+  validateMBXComponentDefinitions(true);
+}
+
+void System::validateMBXComponentDefinitions(bool allowFlexible) const
 {
   if (!usesMBX()) return;
   for (const Component& component : components)
   {
     if (component.hasFractionalMolecule || component.fixedLambdaBin)
       throw std::runtime_error("MBX requires integer molecules");
-    if (!component.rigid)
+    if (!component.rigid && !allowFlexible)
     {
       throw std::runtime_error(
           std::format("[System MBX validation]: component '{}' is flexible; MBX supports rigid guests only "
@@ -2276,6 +2315,18 @@ RunningEnergy System::mbxGradients(std::span<const Atom> moleculeAtoms, std::spa
   RunningEnergy result{};
   result.mbxEnergy = MBXEngine::retainedEnergy(terms) / Units::EnergyToKCalPerMol;
   return result;
+}
+
+double System::mbxMinimizationEnergyGradient()
+{
+  const auto atoms = spanOfMoleculeAtoms();
+  auto dynamics = spanOfMoleculeDynamics();
+  const MBXEngine::Configuration configuration = mbxConfiguration(atoms);
+  std::vector<double> gradient(configuration.xyz.size());
+  const double total = mbx.fullEnergyAndGradients(mbxSettings, mbxHost(), configuration, gradient, mbxMinimizationCluster);
+  for (std::size_t i = 0; i < dynamics.size(); ++i)
+    dynamics[i].gradient = Units::KCalPerMolToEnergy * double3(gradient[3 * i], gradient[3 * i + 1], gradient[3 * i + 2]);
+  return total * Units::KCalPerMolToEnergy;
 }
 
 ForceField System::mbxRetainedForceField() const
@@ -3990,7 +4041,9 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
     else
       s.mbx.forgetEnergies();
   }
-  archive << s.versionNumber;
+  // Keep the v19 format byte-compatible for existing periodic campaigns.
+  const std::uint64_t archiveVersion = s.mbxMinimizationCluster ? s.versionNumber : 19;
+  archive << archiveVersion;
 
   archive << s.temperature;
   archive << s.pressure;
@@ -4203,6 +4256,7 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.mbxMCAcceleration.gpuWaterDampingTable;
   archive << s.mbxMCAcceleration.gpuCO2PairTensorReuse;
   archive << s.mbxMCAcceleration.gpuCO2PermanentPairReuse;
+  if (archiveVersion >= 20) archive << s.mbxMinimizationCluster;
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -4472,7 +4526,6 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
     archive >> s.mbxBlockDuringEquilibration;
     archive >> s.mbxDelayedAcceptance;
     // (after the options it tests are read)
-    s.validateMBX();
     s.mbx.forgetEnergies();
   }
   s.mbxLegacyExecutionModes = versionNumber < 4;
@@ -4606,6 +4659,15 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
     archive >> s.mbxMCAcceleration.gpuCO2PairTensorReuse;
     archive >> s.mbxMCAcceleration.gpuCO2PermanentPairReuse;
   }
+  s.mbxMinimizationCluster = false;
+  s.mbxMinimizationBoundarySpecified = false;
+  if (versionNumber >= 20) archive >> s.mbxMinimizationCluster;
+  if (s.mbxMinimizationCluster && !s.usesMBX())
+    throw std::invalid_argument("A cluster minimization restart must use MBX");
+  if (s.mbxMinimizationCluster || std::ranges::any_of(s.components, [](const Component& c) { return !c.rigid; }))
+    s.validateMBXMinimization();
+  else
+    s.validateMBX();
   s.forceField.mbxGPUCBMCTrialGeometry = s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
   s.forceField.gpuFrameworkPairDifference = s.mbxMCAcceleration.gpuFrameworkPairDifference;
   s.forceField.gpuCBMCReusePacking = s.mbxMCAcceleration.gpuCBMCReusePacking;

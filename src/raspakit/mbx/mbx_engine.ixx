@@ -260,6 +260,11 @@ export struct MBXEngine
                            std::array<double, 9>& virial, bool withoutMutualInduction = false,
                            bool withVirial = true);
 
+  /// Native MBX total (including 1B) and its Cartesian derivatives in kcal/mol and kcal/(mol Angstrom).
+  /// For minimization of the molecular system without an external host or an MC surrogate.
+  double fullEnergyAndGradients(const std::string& settings, const Host& host, const Configuration& configuration,
+                                std::span<double> gradients, bool isolatedCluster);
+
   /// The permanent electrostatic energy of the host charges without any molecule.
   [[nodiscard]] double bareHostEnergy(const std::string& settings, const Host& host);
 

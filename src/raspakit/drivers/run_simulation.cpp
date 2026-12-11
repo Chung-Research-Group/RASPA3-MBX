@@ -55,6 +55,7 @@ void runSimulation(InputReader& inputReader)
     bool gpuCBMCTrialEnergies;
     bool gpuCBMCResidentGuests;
     bool gpuCBMCBufferedTransfers;
+    std::optional<bool> minimizationCluster;
   };
   std::vector<InputAcceleration> acceleration;
   if (inputReader.restartFromBinary)
@@ -67,7 +68,9 @@ void runSimulation(InputReader& inputReader)
                               system.mbxUseGPUPME, system.mbxDelayedAcceptanceInput, system.mbxMutualInductionInput,
                               system.mbxSettingOverrides, system.mbxBlockGuestEwald, system.mbxMCAcceleration,
                               system.forceField.mbxParallelCO2CBMC, system.forceField.mbxGPUCBMCTrialEnergies,
-                              system.forceField.mbxGPUCBMCResidentGuests, system.forceField.mbxGPUCBMCBufferedTransfers});
+                              system.forceField.mbxGPUCBMCResidentGuests, system.forceField.mbxGPUCBMCBufferedTransfers,
+                              system.mbxMinimizationBoundarySpecified ? std::optional<bool>{system.mbxMinimizationCluster}
+                                                                     : std::nullopt});
     }
   }
   auto applyInputDevices = [&](std::vector<System>& systems)
@@ -80,6 +83,9 @@ void runSimulation(InputReader& inputReader)
       if (i < acceleration.size())
       {
         const auto& options = acceleration[i];
+        if (options.minimizationCluster && *options.minimizationCluster != system.mbxMinimizationCluster)
+          throw std::invalid_argument("MBXMinimizationBoundary in the input differs from the binary restart; "
+                                      "use a coordinate restart to change the boundary");
         const bool storedPCG = system.mbxMCAcceleration.gpuInductionMolecularPCG;
         const bool nativeCM590CG = !storedPCG && system.framework && system.framework->rigid &&
                                    system.components.size() == 1 && system.components.front().rigid &&

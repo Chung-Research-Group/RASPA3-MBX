@@ -141,9 +141,9 @@ export struct System
          bool computeZeroLoadingHeatOfAdsorption = false, std::optional<bool> mbxCacheFrameworkField = {},
          std::optional<bool> mbxReuseStateEnergy = {}, std::optional<std::size_t> mbxCBMCBlockLength = {},
          std::optional<bool> mbxReuseFrameworkSiteFields = {}, std::optional<bool> mbxBlockDuringEquilibration = {},
-         bool useGPUPME = false, MBXSettingOverrides mbxSettingOverrides = {});
+         bool useGPUPME = false, MBXSettingOverrides mbxSettingOverrides = {}, bool forMBXMinimization = false);
 
-  std::uint64_t versionNumber{19};
+  std::uint64_t versionNumber{20};
 
   // Settings are captured when the input is read and carried in binary checkpoints.
   std::string mbxSettings{};
@@ -207,6 +207,8 @@ export struct System
   };
   MBXMCAcceleration mbxMCAcceleration{};
   bool mbxUseGPUPME{false};
+  bool mbxMinimizationCluster{false};  ///< Use the isolated native MBX Hamiltonian during fixed-cell minimization.
+  bool mbxMinimizationBoundarySpecified{false};  ///< Input alone; an omitted key inherits the boundary on restart.
   bool mbxLegacyExecutionModes{false};  // Read a pre-v4 System without a stored device or dipole solver.
   // The MBX PME settings of the input. The binary archive does not store them, because mbxSettings contains
   // their values.
@@ -265,7 +267,11 @@ export struct System
   /// Throws when a requested value differs from the value in mbxSettings. A binary restart uses this check.
   void requireMBXSettingOverrides(const MBXSettingOverrides& requested) const;
   void validateMBX() const;
-  void validateMBXComponentDefinitions() const;
+  void validateMBXComponentDefinitions(bool allowFlexible = false) const;
+  void validateMBXMinimization() const;
+  /// Full native MBX energy and Cartesian gradients of a fixed-cell molecular box, in RASPA units.
+  /// Overwrites the guest atom gradients. Unlike the rigid-MC target, includes monomer deformation.
+  double mbxMinimizationEnergyGradient();
   /// The cell and the charges of the fixed framework, as MBX takes them.
   MBXEngine::Host mbxHost() const;
   /// The molecules of 'atoms' (those of the system, in its order) as MBX takes them. With 'replacedMolecule' that
