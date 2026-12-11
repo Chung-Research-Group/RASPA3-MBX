@@ -4104,6 +4104,16 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
         }
         useMBXCalculator = value["UseMBX"].get<bool>();
       }
+      std::optional<bool> isolatedMBXCluster;
+      if (value.contains("MBXMinimizationBoundary"))
+      {
+        if (!useMBXCalculator || simulationType != SimulationType::Minimization)
+          throw std::invalid_argument("MBXMinimizationBoundary requires Minimization with UseMBX");
+        const auto& boundary = value.at("MBXMinimizationBoundary");
+        if (!boundary.is_string() || (boundary != "Periodic" && boundary != "Cluster"))
+          throw std::invalid_argument("MBXMinimizationBoundary must be 'Periodic' or 'Cluster'");
+        isolatedMBXCluster = boundary == "Cluster";
+      }
       const auto cacheOption = [&](const char* key) -> std::optional<bool>
       {
         if (!value.contains(key)) return std::nullopt;
@@ -4916,7 +4926,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                      jsonCreateNumberOfMolecules[systemId], jsonNumberOfBlocks, mc_moves_probabilities,
                      useMBXCalculator, mbxFilePath, writeEnergyLog, computeZeroLoadingHeatOfAdsorption,
                      cacheFrameworkField, reuseStateEnergy, cbmcBlockLength, reuseFrameworkSiteFields,
-                     blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater, gpuFlexibleWater);
+                     blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater, gpuFlexibleWater,
+                     simulationType == SimulationType::Minimization);
         }
         // refused like every other input error (an exit ended the Python interpreter that read the input)
         else if (cif.error() == CIFReader::ParseError::invalidInput)
@@ -4988,7 +4999,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                    jsonComponents[systemId], jsonRestartFilePositions[systemId], jsonCreateNumberOfMolecules[systemId],
                    jsonNumberOfBlocks, mc_moves_probabilities, useMBXCalculator, mbxFilePath, writeEnergyLog,
                    computeZeroLoadingHeatOfAdsorption, cacheFrameworkField, reuseStateEnergy, cbmcBlockLength,
-                   reuseFrameworkSiteFields, blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater, gpuFlexibleWater);
+                   reuseFrameworkSiteFields, blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater, gpuFlexibleWater,
+                   simulationType == SimulationType::Minimization);
       }
       else
       {
@@ -4996,6 +5008,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
             std::format("[Input reader]: system key 'Type' must have value 'Box' or 'Framework'\n"));
       }
       System& current = systems[systemId];
+      current.mbxMinimizationCluster = isolatedMBXCluster.value_or(false);
+      current.mbxMinimizationBoundarySpecified = isolatedMBXCluster.has_value();
       auto& execution = current.mbxMCAcceleration;
       if (const auto mode = cacheOption("MBXGPUFlexibleWaterPressureVirial"))
       {
@@ -5222,12 +5236,17 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       systems[systemId].mbxMutualInduction = mutualInduction.value_or(true);
       systems[systemId].mbxMutualInductionInput = mutualInduction;
       // (the combinations that need the mutual induction are refused with the option known)
-      systems[systemId].validateMBX();
+      if (simulationType == SimulationType::Minimization)
+        systems[systemId].validateMBXMinimization();
+      else
+        systems[systemId].validateMBX();
 
       if (useMBXCalculator &&
           simulationType != SimulationType::MonteCarlo && simulationType != SimulationType::EnergyEvaluation &&
+          simulationType != SimulationType::Minimization &&
           (simulationType != SimulationType::MonteCarloTransitionMatrix || jsonNumberOfSystems != 1))
-        throw std::runtime_error("UseMBX requires MonteCarlo, EnergyEvaluation or single-box MonteCarloTransitionMatrix");
+        throw std::runtime_error(
+            "UseMBX requires MonteCarlo, EnergyEvaluation, fixed-cell Minimization or single-box MonteCarloTransitionMatrix");
 
       // the system renormalizes the mole fractions over its swappable components (and copies a pair driver's to
       // its partner), so the imposed fugacities survive only when every such component has a chemical potential
@@ -8074,7 +8093,9 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
   for (std::size_t i = 0; i < systems.size(); ++i)
   {
     const auto& system = systems[i];
-    if (system.usesMBX() && simulationType != SimulationType::EnergyEvaluation)
+    if (system.usesMBX() && simulationType == SimulationType::Minimization)
+      system.validateMBXMinimization();
+    else if (system.usesMBX() && simulationType != SimulationType::EnergyEvaluation)
       system.validateMBXMonteCarloConfiguration(simulationType == SimulationType::MonteCarloTransitionMatrix);
     // A classical box can initiate a Gibbs or tempering move on an MBX box, which need not be its neighbour.
     const bool hasMBXPartner = std::ranges::any_of(systems, [](const System& other) { return other.usesMBX(); });
@@ -8282,6 +8303,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "ExternalField",
     "UseMBX",
     "MBXSettingsFile",
+    "MBXMinimizationBoundary",
     "MBXUseGPUPME",
     "MBXEwaldAlphaElectrostatics",
     "MBXGridDensityElectrostatics",

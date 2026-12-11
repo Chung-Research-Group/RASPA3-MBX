@@ -57,6 +57,7 @@ void runSimulation(InputReader& inputReader)
     bool gpuCBMCTrialEnergies;
     bool gpuCBMCResidentGuests;
     bool gpuCBMCBufferedTransfers;
+    std::optional<bool> minimizationCluster;
   };
   std::vector<InputAcceleration> acceleration;
   if (inputReader.restartFromBinary)
@@ -71,7 +72,9 @@ void runSimulation(InputReader& inputReader)
                               system.mbxMutualInductionInput, system.mbxSettingOverrides, system.mbxBlockGuestEwald,
                               system.mbxMCAcceleration, system.forceField.mbxParallelCO2CBMC,
                               system.forceField.mbxGPUCBMCTrialEnergies, system.forceField.mbxGPUCBMCResidentGuests,
-                              system.forceField.mbxGPUCBMCBufferedTransfers});
+                              system.forceField.mbxGPUCBMCBufferedTransfers,
+                              system.mbxMinimizationBoundarySpecified ? std::optional<bool>{system.mbxMinimizationCluster}
+                                                                     : std::nullopt});
     }
   }
   auto applyInputDevices = [&](std::vector<System>& systems)
@@ -96,6 +99,9 @@ void runSimulation(InputReader& inputReader)
             !options.useGPUPME)
           throw std::runtime_error("This flexible-water binary restart uses GPU electrostatics; use a "
                                    "coordinate restart to change devices.");
+        if (options.minimizationCluster && *options.minimizationCluster != system.mbxMinimizationCluster)
+          throw std::invalid_argument("MBXMinimizationBoundary in the input differs from the binary restart; "
+                                      "use a coordinate restart to change the boundary");
         const bool storedPCG = system.mbxMCAcceleration.gpuInductionMolecularPCG;
         const bool nativeCM590CG = !storedPCG && system.framework && system.framework->rigid &&
                                    system.components.size() == 1 && system.components.front().rigid &&
