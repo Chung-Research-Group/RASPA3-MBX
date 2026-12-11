@@ -58,6 +58,7 @@ void runSimulation(InputReader& inputReader)
     bool gpuCBMCResidentGuests;
     bool gpuCBMCBufferedTransfers;
     std::optional<bool> minimizationCluster;
+    bool minimizationGPUWaterTrimer;
   };
   std::vector<InputAcceleration> acceleration;
   if (inputReader.restartFromBinary)
@@ -74,7 +75,8 @@ void runSimulation(InputReader& inputReader)
                               system.forceField.mbxGPUCBMCTrialEnergies, system.forceField.mbxGPUCBMCResidentGuests,
                               system.forceField.mbxGPUCBMCBufferedTransfers,
                               system.mbxMinimizationBoundarySpecified ? std::optional<bool>{system.mbxMinimizationCluster}
-                                                                     : std::nullopt});
+                                                                     : std::nullopt,
+                              static_cast<bool>(system.mbxMinimizationGPUWaterTrimerCalls)});
     }
   }
   auto applyInputDevices = [&](std::vector<System>& systems)
@@ -102,6 +104,12 @@ void runSimulation(InputReader& inputReader)
         if (options.minimizationCluster && *options.minimizationCluster != system.mbxMinimizationCluster)
           throw std::invalid_argument("MBXMinimizationBoundary in the input differs from the binary restart; "
                                       "use a coordinate restart to change the boundary");
+        if (options.minimizationGPUWaterTrimer)
+        {
+          if (!system.mbxMinimizationCluster)
+            throw std::invalid_argument("MBXMinimizationGPUWaterTrimer requires a cluster checkpoint");
+          system.mbxMinimizationGPUWaterTrimerCalls = std::make_shared<std::atomic_size_t>(0);
+        }
         const bool storedPCG = system.mbxMCAcceleration.gpuInductionMolecularPCG;
         const bool nativeCM590CG = !storedPCG && system.framework && system.framework->rigid &&
                                    system.components.size() == 1 && system.components.front().rigid &&

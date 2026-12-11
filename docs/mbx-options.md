@@ -10,6 +10,7 @@ Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]`
 | `MBXFlexibleWater` | `false` | Sample flexible bulk MB-pol water with internal atomic displacements and include the monomer deformation energy. |
 | `MBXGPUFlexibleWaterElectrostatics` | `false` | Compute geometry-dependent permanent fields and mutual induction on CUDA. Requires the full water electrostatics backend. |
 | `MBXGPUInductionMolecularPCG` | `false` | Solve the mutual-induction equations using molecular block-Jacobi preconditioning on CUDA. For flexible water, rebuild each molecule's preconditioner from its current four electrostatic sites. |
+| `MBXMinimizationGPUWaterTrimer` | `false` | In fixed-cell minimization of three isolated MB-pol waters, evaluate the three-body polynomial energy and its Cartesian gradient on CUDA. The remaining terms use native MBX. Set this option again to use CUDA when resuming a minimization. |
 | `MBXGPUFlexibleWaterPressureVirial` | `false` | Evaluate the isotropic pressure from two centered GPU energy evaluations at fixed mesh dimensions. Native MBX provides analytic forces and the pressure tensor. |
 | `MBXMutualInduction` | `true` | Solve for mutually induced dipoles. Disabling this option selects a direct-polarization model. |
 | `MBXDelayedAcceptance` | `true` | Screen eligible molecular moves with the classical force field and apply the MBX correction to proposals that pass. |

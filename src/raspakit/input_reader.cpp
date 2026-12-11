@@ -4148,6 +4148,10 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                (key == "MBXGPUInductionPollInterval" && option.is_number_integer() && option != 0)))
             throw std::invalid_argument(key + " is unsupported with MBXFlexibleWater.");
       }
+      const bool gpuMinimizationWaterTrimer = cacheOption("MBXMinimizationGPUWaterTrimer").value_or(false);
+      if (gpuMinimizationWaterTrimer && (!useMBXCalculator || simulationType != SimulationType::Minimization ||
+                                         !isolatedMBXCluster.value_or(restartFromBinary)))
+        throw std::invalid_argument("MBXMinimizationGPUWaterTrimer requires Minimization, UseMBX, and the Cluster boundary");
       if (useGPUPME && !useMBXCalculator) throw std::invalid_argument("MBXUseGPUPME requires UseMBX");
       // An MBX PME setting of this system replaces the value of the MBX settings file.
       const auto positiveNumberOption = [&](const char* name) -> std::optional<double>
@@ -5010,6 +5014,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       System& current = systems[systemId];
       current.mbxMinimizationCluster = isolatedMBXCluster.value_or(false);
       current.mbxMinimizationBoundarySpecified = isolatedMBXCluster.has_value();
+      if (gpuMinimizationWaterTrimer)
+        current.mbxMinimizationGPUWaterTrimerCalls = std::make_shared<std::atomic_size_t>(0);
       auto& execution = current.mbxMCAcceleration;
       if (const auto mode = cacheOption("MBXGPUFlexibleWaterPressureVirial"))
       {
@@ -8304,6 +8310,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "UseMBX",
     "MBXSettingsFile",
     "MBXMinimizationBoundary",
+    "MBXMinimizationGPUWaterTrimer",
     "MBXUseGPUPME",
     "MBXEwaldAlphaElectrostatics",
     "MBXGridDensityElectrostatics",

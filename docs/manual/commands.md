@@ -641,7 +641,7 @@ reported separately at the end of the simulation.
     MBX potential, including the one-body distortion energy. Supply the starting
     coordinates, set the MC preparation cycles to zero, and specify the
     `MBXSettingsFile`. Flexible molecules can relax internally. The Baker
-    minimizer uses native CPU energy gradients and obtains its Hessian by
+    minimizer uses native CPU energy gradients by default and obtains its Hessian by
     central differences. This mode supports full mutual induction in a box
     without a framework or applied field. The final coordinates, energy
     (kcal/mol) and Cartesian gradients (kcal/mol/Å) are recorded in
@@ -651,7 +651,11 @@ reported separately at the end of the simulation.
     for the RASPA cell or `"Cluster"` for an isolated group of molecules. For a
     cluster, supply Cartesian coordinates for the whole assembly and leave the
     box in the native MBX settings empty. The coordinates can extend outside
-    the nominal RASPA cell.
+    the nominal RASPA cell. For three isolated waters using the built-in MB-pol
+    model, `"MBXMinimizationGPUWaterTrimer": true` evaluates the three-body
+    energy and Cartesian gradient on CUDA. The other terms use native MBX.
+    Set this option on each invocation, including a binary continuation.
+    The output reports the backend and its number of successful evaluations.
 
     `"ComputeElasticConstants" : boolean` optionally computes the static,
     relaxed elastic tensor after convergence. The calculation uses the full

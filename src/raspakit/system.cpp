@@ -296,7 +296,7 @@ System::System(ForceField forcefield, std::optional<SimulationBox> box, bool has
   {
     if (!mbxFilePath || mbxFilePath->empty()) throw std::invalid_argument("UseMBX requires MBXSettingsFile");
     if (forMBXMinimization && mbxUseGPUPME)
-      throw std::invalid_argument("MBX minimization uses native CPU energy and gradients; MBXUseGPUPME is unsupported");
+      throw std::invalid_argument("MBXUseGPUPME is a Monte Carlo electrostatics option and is unsupported in minimization");
     configureMBX(*mbxFilePath);
     if (forMBXMinimization)
       validateMBXMinimization();
@@ -2438,7 +2438,8 @@ double System::mbxMinimizationEnergyGradient()
   auto dynamics = spanOfMoleculeDynamics();
   const MBXEngine::Configuration configuration = mbxConfiguration(atoms);
   std::vector<double> gradient(configuration.xyz.size());
-  const double total = mbx.fullEnergyAndGradients(mbxSettings, mbxHost(), configuration, gradient, mbxMinimizationCluster);
+  const double total = mbx.fullEnergyAndGradients(mbxSettings, mbxHost(), configuration, gradient,
+                                                  mbxMinimizationCluster, mbxMinimizationGPUWaterTrimerCalls.get());
   for (std::size_t i = 0; i < dynamics.size(); ++i)
     dynamics[i].gradient = Units::KCalPerMolToEnergy * double3(gradient[3 * i], gradient[3 * i + 1], gradient[3 * i + 2]);
   return total * Units::KCalPerMolToEnergy;
@@ -4834,6 +4835,7 @@ Archive<std::ifstream>& System::readArchive(Archive<std::ifstream>& archive, Sys
   // Two experimental v20 writers used one byte for different flags. The enclosing driver identifies its meaning.
   s.mbxMinimizationCluster = false;
   s.mbxMinimizationBoundarySpecified = false;
+  s.mbxMinimizationGPUWaterTrimerCalls.reset();
   if (versionNumber == 20 && forMinimization)
     archive >> s.mbxMinimizationCluster;
   else if (versionNumber >= 20)

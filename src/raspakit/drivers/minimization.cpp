@@ -491,8 +491,10 @@ void Minimization::setup()
         throw std::invalid_argument("MBX minimization supports fixed-cell coordinates and Gamma-point normal modes only");
       if (outputToFiles && !resumedFromBinaryRestart)
         std::print(streams[systemIndex],
-                   "{}\nMBX fixed-cell Baker minimization ({}): native analytic gradients, central-difference Hessian\n",
-                   system.writeOutputHeader(), system.mbxMinimizationCluster ? "Cluster" : "Periodic");
+                   "{}\nMBX fixed-cell Baker minimization ({}): analytic gradients, central-difference Hessian\n"
+                   "MBX three-body energy and gradients: {}\n",
+                   system.writeOutputHeader(), system.mbxMinimizationCluster ? "Cluster" : "Periodic",
+                   system.mbxMinimizationGPUWaterTrimerCalls ? "CUDA MB-pol water trimer" : "native CPU");
       continue;
     }
     // A variable-cell minimization keeps the cut-offs and Ewald parameters of the starting cell while the cell
@@ -1184,7 +1186,9 @@ void Minimization::output()
         const double3 g = Units::EnergyToKCalPerMol * dynamics[i].gradient;
         std::print(json, "{}[{:.17g}, {:.17g}, {:.17g}]", i == 0 ? "" : ", ", g.x, g.y, g.z);
       }
-      std::print(json, "]}}");
+      std::print(json, "], \"threeBodyBackend\": \"{}\", \"gpuWaterTrimerEnergyGradientCalls\": {}}}",
+                 system.mbxMinimizationGPUWaterTrimerCalls ? "CUDA" : "CPU",
+                 system.mbxMinimizationGPUWaterTrimerCalls ? system.mbxMinimizationGPUWaterTrimerCalls->load() : 0uz);
     }
     if (result.elasticConstants)
     {

@@ -1,4 +1,5 @@
 """Compare an isolated, flexible MB-pol trimer against a native MBX L-BFGS-B minimum."""
+import argparse
 import itertools
 import json
 import math
@@ -6,12 +7,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 
 def main():
-    executable = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("--gpu-trimer", action="store_true",
+                        help="require GPU evaluation of the isolated water three-body energy and gradient")
+    args = parser.parse_args()
+    executable = args.executable.resolve()
     fixture = Path(__file__).with_name("water_trimer_minimization")
     reference = json.loads((fixture / "reference.json").read_text())
     with tempfile.TemporaryDirectory() as temp:
@@ -19,9 +24,20 @@ def main():
         for path in fixture.glob("*.json"):
             if path.name != "reference.json":
                 shutil.copy2(path, work)
+        if args.gpu_trimer:
+            card = work / "simulation.json"
+            config = json.loads(card.read_text())
+            config["Systems"][0]["MBXMinimizationGPUWaterTrimer"] = True
+            card.write_text(json.dumps(config))
         subprocess.run([str(executable)], cwd=work, check=True, env={**os.environ, "OMP_NUM_THREADS": "1"})
         result = json.loads((work / "output/minimization.s0.json").read_text())
     mbx = result["mbx"]
+    calls = mbx["gpuWaterTrimerEnergyGradientCalls"]
+    if args.gpu_trimer:
+        if mbx["threeBodyBackend"] != "CUDA" or calls <= 0:
+            raise AssertionError("The requested GPU water trimer produced no energy/gradient evaluations")
+    elif mbx["threeBodyBackend"] != "CPU" or calls != 0:
+        raise AssertionError("The native minimizer unexpectedly evaluated the water trimer on CUDA")
     if not result["converged"] or result["negativeModes"] != 0 or mbx["boundary"] != "Cluster":
         raise AssertionError("Expected a stable minimum of the isolated trimer")
     if not math.isclose(mbx["initialEnergyKcalPerMol"], reference["initial_energy"], rel_tol=0, abs_tol=1e-8):

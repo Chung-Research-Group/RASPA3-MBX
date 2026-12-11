@@ -214,6 +214,8 @@ export struct System
   std::optional<double> currentMBXIsotropicExcessPressure;  ///< Last sampled isotropic excess pressure when the scalar estimator is used.
   bool mbxFlexibleWater{false};  ///< Sample the MB-pol one-body deformation energy of unconstrained bulk water.
   bool mbxMinimizationCluster{false};  ///< Use the isolated native MBX Hamiltonian during fixed-cell minimization.
+  // Trial and Hessian-displacement copies share the count of successful CUDA evaluations for this system.
+  std::shared_ptr<std::atomic_size_t> mbxMinimizationGPUWaterTrimerCalls{};
   bool mbxMinimizationBoundarySpecified{false};  ///< Input alone; an omitted key inherits the boundary on restart.
   bool mbxLegacyExecutionModes{false};  // Read a pre-v4 System without a stored device or dipole solver.
   // The MBX PME settings of the input. The binary archive does not store them, because mbxSettings contains

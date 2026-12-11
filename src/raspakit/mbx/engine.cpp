@@ -22,9 +22,11 @@ module;
 #pragma GCC optimize("no-fast-math")
 #endif
 #if defined(__ELF__)
+extern "C" int raspa_gpu_water_trimer_energy_gradient(const double*, double*, double*) __attribute__((weak));
 extern "C" int raspa_mbx_gpu_dispersion_base_available() __attribute__((weak));
 extern "C" void raspa_run_packed_terms(void (*)(void*), void*) __attribute__((weak));
 #else
+static constexpr auto raspa_gpu_water_trimer_energy_gradient = static_cast<int (*)(const double*, double*, double*)>(nullptr);
 static constexpr auto raspa_mbx_gpu_dispersion_base_available = static_cast<int (*)()>(nullptr);
 static constexpr auto raspa_run_packed_terms = static_cast<void (*)(void (*)(void*), void*)>(nullptr);
 #endif
@@ -125,7 +127,8 @@ struct MBXEngine::Slot
     None = 0,     ///< No host charges.
     Charges = 1,  ///< The host as external point charges.
     Field = 2,    ///< The host as a potential and field at the sites.
-    Cluster = 3   ///< Isolated molecules; never reuse the state of a periodic calculation.
+    Cluster = 3,  ///< Isolated native molecular cluster.
+    ClusterGPUWaterTrimer = 4  ///< Native total omits only the CUDA-evaluated water 3B polynomial.
   };
 
   bblock::System system{};
@@ -735,6 +738,15 @@ Slot& acquire(MBXEngine& engine, const MBXEngine::Configuration& configuration, 
       }
     }
     slot->system.SetUpFromJson(engine.settings);
+    if (hostMode == Slot::HostMode::ClusterGPUWaterTrimer)
+    {
+      const auto params = slot->system.GetJsonConfig().at("MBX");
+      if (std::strcmp(MBX_VERSION, "1.4.0") != 0 || !slot->system.Get3bIgnorePoly().empty() ||
+          params.at("monomers_file") != "" || params.at("nonbonded_file") != "" ||
+          params.at("connectivity_file") != "")
+        throw std::invalid_argument("CUDA water-trimer minimization requires the built-in MB-pol model with 3B enabled");
+      slot->system.Add3bIgnorePoly("h2o", "h2o", "h2o");
+    }
     if (withoutInduction)
     {
       // The permanent term does not depend on the induced dipoles. The iterative solver leaves before its first
@@ -759,7 +771,8 @@ Slot& acquire(MBXEngine& engine, const MBXEngine::Configuration& configuration, 
   }
   slot->environment = engine.environment;
   // also places the virtual sites of the new positions
-  slot->system.SetPBC(hostMode == Slot::HostMode::Cluster ? std::vector<double>{} : boxOf(engine.host));
+  const bool isolated = hostMode == Slot::HostMode::Cluster || hostMode == Slot::HostMode::ClusterGPUWaterTrimer;
+  slot->system.SetPBC(isolated ? std::vector<double>{} : boxOf(engine.host));
   return *slot;
 }
 
@@ -1047,6 +1060,7 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
     case Slot::HostMode::Charges:
       terms[MBXEngine::PermanentElectrostatics] -= bareHostEnergy;
       break;
+    case Slot::HostMode::ClusterGPUWaterTrimer:
     case Slot::HostMode::Cluster:
     case Slot::HostMode::None:
       break;
@@ -1691,9 +1705,18 @@ std::array<double, 2> MBXEngine::pmeGridDensities(const std::string& settings)
 
 double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host& host,
                                          const Configuration& configuration, std::span<double> gradients,
-                                         bool isolatedCluster)
+                                         bool isolatedCluster, std::atomic_size_t* gpuWaterTrimerCalls)
 {
   const EvaluationMeasurement measure(*this);
+  if (gpuWaterTrimerCalls)
+  {
+    if (!isolatedCluster || configuration.runs.size() != 1 || configuration.runs[0].monomer != "h2o" ||
+        configuration.runs[0].numberOfMolecules != 3 || configuration.runs[0].siteNames.size() != 3 ||
+        configuration.xyz.size() != 27)
+      throw std::invalid_argument("MBXMinimizationGPUWaterTrimer requires exactly three isolated H2O molecules");
+    if (!raspa_gpu_water_trimer_energy_gradient)
+      throw std::runtime_error("CUDA water-trimer energy/gradient entry point is unavailable; load the CUDA companion");
+  }
   if (!host.charges.empty() || !host.xyz.empty())
     throw std::invalid_argument("Full MBX minimization requires a molecular box without framework charges");
   requireCoordinates(configuration);
@@ -1708,11 +1731,34 @@ double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host
   synchronize(*this, settings, host, false);
   try
   {
-    const Slot::HostMode boundary = isolatedCluster ? Slot::HostMode::Cluster : Slot::HostMode::None;
+    Slot::HostMode boundary = isolatedCluster ? Slot::HostMode::Cluster : Slot::HostMode::None;
+    if (gpuWaterTrimerCalls) boundary = Slot::HostMode::ClusterGPUWaterTrimer;
     Slot& slot = acquire(*this, configuration, boundary, false);
     slot.system.ResetDipoleHistory();
-    const double total = slot.system.Energy(true);
-    const auto nativeGradient = slot.system.GetRealGrads();
+    double total = slot.system.Energy(true);
+    auto nativeGradient = slot.system.GetRealGrads();
+    if (gpuWaterTrimerCalls && nativeGradient.size() == gradients.size())
+    {
+      // Native MBX chooses the triplet and its center/tag order using the configured spatial cutoff.
+      std::vector<std::size_t> indices;
+      systools::AddClusters(3, slot.system.Get3bCutoff(), {0, 1, 2}, 3, false, {}, {}, configuration.xyz,
+                            {0, 3, 6}, {1, 1, 1}, {1, 2, 3, 4, 5, 6, 7, 8, 9}, indices, false);
+      if (!indices.empty())
+      {
+        if (indices.size() != 3)
+          throw std::runtime_error("Native MBX produced an invalid isolated trimer list");
+        std::array<double, 27> xyz{}, derivative{};
+        for (std::size_t m = 0; m < 3; ++m)
+          std::copy_n(configuration.xyz.data() + 9 * indices[m], 9, xyz.data() + 9 * m);
+        double energy{};
+        const int error = raspa_gpu_water_trimer_energy_gradient(xyz.data(), &energy, derivative.data());
+        if (error) throw std::runtime_error(std::format("CUDA water-trimer energy/gradient failed (status {})", error));
+        gpuWaterTrimerCalls->fetch_add(1, std::memory_order_relaxed);
+        total += energy;
+        for (std::size_t m = 0; m < 3; ++m)
+          for (std::size_t k = 0; k < 9; ++k) nativeGradient[9 * indices[m] + k] += derivative[9 * m + k];
+      }
+    }
     if (nativeGradient.size() != gradients.size() || !isFiniteDouble(total) ||
         !std::ranges::all_of(nativeGradient, isFiniteDouble))
       throw std::runtime_error("Invalid native MBX energy or Cartesian gradients during minimization");
