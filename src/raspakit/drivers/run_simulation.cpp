@@ -46,6 +46,7 @@ void runSimulation(InputReader& inputReader)
     std::optional<bool> reuseSites;
     std::optional<bool> blockDuringEquilibration;
     bool useGPUPME;
+    bool flexibleWater;
     std::optional<bool> delayedAcceptance;
     std::optional<bool> mutualInduction;
     System::MBXSettingOverrides settingOverrides;
@@ -64,7 +65,7 @@ void runSimulation(InputReader& inputReader)
       inputUsesMBX.push_back(system.usesMBX());
       acceleration.push_back({system.mbxCacheFrameworkField, system.mbxReuseStateEnergy, system.mbxCBMCBlockLength,
                               system.mbxReuseFrameworkSiteFields, system.mbxBlockDuringEquilibration,
-                              system.mbxUseGPUPME, system.mbxDelayedAcceptanceInput, system.mbxMutualInductionInput,
+                              system.mbxUseGPUPME, system.mbxFlexibleWater, system.mbxDelayedAcceptanceInput, system.mbxMutualInductionInput,
                               system.mbxSettingOverrides, system.mbxBlockGuestEwald, system.mbxMCAcceleration,
                               system.forceField.mbxParallelCO2CBMC, system.forceField.mbxGPUCBMCTrialEnergies,
                               system.forceField.mbxGPUCBMCResidentGuests, system.forceField.mbxGPUCBMCBufferedTransfers});
@@ -80,6 +81,8 @@ void runSimulation(InputReader& inputReader)
       if (i < acceleration.size())
       {
         const auto& options = acceleration[i];
+        if (system.mbxFlexibleWater != options.flexibleWater)
+          throw std::runtime_error("MBXFlexibleWater differs from the binary restart; use a coordinate restart to change the model");
         const bool storedPCG = system.mbxMCAcceleration.gpuInductionMolecularPCG;
         const bool nativeCM590CG = !storedPCG && system.framework && system.framework->rigid &&
                                    system.components.size() == 1 && system.components.front().rigid &&

@@ -1,0 +1,240 @@
+"""Check flexible-water snapshot energies and an NVT bead-displacement chain."""
+import argparse
+import ctypes as ct
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+EXAMPLE = Path(__file__).resolve().parents[2] / "examples/raspa3_mbx/10_flexible_water512"
+KELVIN_TO_KCAL = 8.314464919 / 4184.0  # Units::MolarGasConstant / joules per kcal
+TERMS = (
+    "oneBody (1B)",
+    "twoBody (2B)",
+    "threeBody (3B)",
+    "fourBody (4B)",
+    "dispersion",
+    "permanentElectrostatics",
+    "inducedElectrostatics",
+)
+
+
+def read(file):
+    return json.loads(file.read_text(encoding="utf-8"))
+
+
+def write(file, value):
+    file.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def close(actual, expected):
+    if not math.isclose(actual, expected, rel_tol=2e-10, abs_tol=2e-8):
+        raise AssertionError(f"{actual:.12g} != {expected:.12g} kcal/mol")
+
+
+def native_mbx(lib, coordinates, lengths, settings):
+    """Independent native CPU MBX C API, with no calls through RASPA."""
+    real = ct.c_double
+    integer = ct.c_int
+    dp, ip, sp = ct.POINTER(real), ct.POINTER(integer), ct.POINTER(ct.c_char_p)
+    natoms = len(coordinates)
+    n = natoms // 3
+    xyz = (real * (3 * natoms))(*(x for site in coordinates for x in site))
+    box = (real * 9)(lengths[0], 0, 0, 0, lengths[1], 0, 0, 0, lengths[2])
+    sizes = (integer * n)(*([3] * n))
+    elements = (ct.c_char_p * natoms)(*([b"O", b"H", b"H"] * n))
+    monomers = (ct.c_char_p * n)(*([b"h2o"] * n))
+    lib.initialize_system_py_.argtypes = [dp, ip, sp, sp, ip, ct.c_char_p]
+    lib.get_energy_pbc_.argtypes = [dp, ip, dp, dp]
+    lib.get_energy_decomp_pbc_.argtypes = [dp, ip, dp] + [dp] * 7
+    lib.finalize_system_.argtypes = []
+    for func in (
+        lib.initialize_system_py_,
+        lib.get_energy_pbc_,
+        lib.get_energy_decomp_pbc_,
+        lib.finalize_system_,
+    ):
+        func.restype = None
+    lib.initialize_system_py_(
+        xyz, sizes, elements, monomers, ct.byref(integer(n)), os.fsencode(settings)
+    )
+    try:
+        total = real()
+        lib.get_energy_pbc_(xyz, ct.byref(integer(natoms)), box, ct.byref(total))
+        parts = [real() for _ in range(7)]
+        lib.get_energy_decomp_pbc_(xyz, ct.byref(integer(natoms)), box, *(ct.byref(v) for v in parts))
+        close(sum(v.value for v in parts), total.value)
+        return total.value, parts[0].value
+    finally:
+        lib.finalize_system_()
+
+
+def run(binary, case, coordinates, simulation_type):
+    case.mkdir()
+    for file in ("h2o.json", "force_field.json", "mbx.json"):
+        shutil.copyfile(EXAMPLE / file, case / file)
+    deck = read(EXAMPLE / "simulation.json")
+    deck["SimulationType"] = simulation_type
+    deck.update(NumberOfEquilibrationCycles=0, NumberOfProductionCycles=40, WriteRestartEvery=40)
+    deck["Components"][0].update(TranslationProbability=0.0, RotationProbability=0.0)
+    if simulation_type == "MonteCarlo":
+        deck["Systems"][0].update(PrintEnergyTerms=True, MBXWriteProductionFrames=True)
+    write(case / "start.json", {"h2o": coordinates})
+    write(case / "simulation.json", deck)
+    env = dict(os.environ, RASPA_DIR=str(case), OMP_NUM_THREADS="1")
+    if simulation_type == "MonteCarlo":
+        env["RASPA_MBX_STEPS_PER_CYCLE"] = "1"
+    with (case / "run.log").open("w") as log:
+        process = subprocess.run([str(binary)], cwd=case, env=env, stdout=log, stderr=subprocess.STDOUT)
+    if process.returncode:
+        raise RuntimeError((case / "run.log").read_text(errors="replace")[-4000:])
+    if simulation_type == "EnergyEvaluation":
+        return read(case / "output/energy_evaluation.json")["systems"][0]
+    (path,) = (case / "output").glob("output_*.json")
+    return read(path)["output"]
+
+
+def water(center, length, angle):
+    angle = math.radians(angle)
+    x, y, z = center
+    return [[x, y, z], [x + length, y, z], [x + 0.958 * math.cos(angle), y + 0.958 * math.sin(angle), z]]
+
+
+def geometry(coords):
+    o, h1, h2 = coords
+    r1, r2 = math.dist(o, h1), math.dist(o, h2)
+    cos_theta = sum((h1[i] - o[i]) * (h2[i] - o[i]) for i in range(3)) / (r1 * r2)
+    return r1, r2, math.degrees(math.acos(max(-1.0, min(1.0, cos_theta))))
+
+
+def check_accepted_step(chain, start, lib, lengths, settings):
+    """One attempted displacement per frame links a single MC decision to its MBX delta."""
+    log = chain / "output/energy_terms.s0.csv"
+    with log.open(newline="") as stream:
+        accepted_rows = [row for row in csv.DictReader(stream) if row["type"] == "bead displacement"]
+    frames = sorted((chain / "production_frames").glob("*.json"))
+    assert len(frames) == 40, len(frames)
+    # RASPA energy units are amu Å² ps⁻² per particle (the CSV stores internal units).
+    unit = 1.6605402e-27 * (1e-10 / 1e-12) ** 2 * 6.0221419947e23 / 4184.0
+    previous = start
+    accepted = 0
+    first = {}
+    for path in frames:
+        frame = read(path)
+        current = frame["h2o"]
+        moved = [i for i, (a, b) in enumerate(zip(previous, current)) if math.dist(a, b) > 1e-12]
+        if moved:
+            assert len(moved) == 1, moved
+            row = accepted_rows[accepted]
+            accepted += 1
+            if not first:
+                idx = 3 * (moved[0] // 3)
+                first = dict(
+                    cycle=frame["production_cycle"],
+                    zeroBasedAtom=moved[0],
+                    geometryBefore=geometry(previous[idx : idx + 3]),
+                    geometryAfter=geometry(current[idx : idx + 3]),
+                    loggedDelta_kcal_per_mol_box=float(row["E_diff"]) * unit,
+                )
+                if lib:
+                    initial, _ = native_mbx(lib, previous, lengths, settings)
+                    final, _ = native_mbx(lib, current, lengths, settings)
+                    delta = final - initial
+                    close(first["loggedDelta_kcal_per_mol_box"], delta)
+                    first.update(
+                        nativeDelta_kcal_per_mol_box=delta,
+                        residual_kcal_per_mol_box=first["loggedDelta_kcal_per_mol_box"] - delta,
+                    )
+        previous = current
+    assert first and accepted == len(accepted_rows)
+    return first
+
+
+def exercise(binary, library, root):
+    lib = ct.CDLL(str(library)) if library else None
+    settings = EXAMPLE / "mbx.json"
+    lengths = read(EXAMPLE / "simulation.json")["Systems"][0]["BoxLengths"]
+    neighbor = water([9.4, 8.0, 8.0], 0.958, 104.52)
+    cases = [
+        ("reference", 0.958, 104.52),
+        ("stretch", 1.015, 104.52),
+        ("bend", 0.958, 112.0),
+        ("returned", 0.958, 104.52),
+    ]
+    energies = {}
+    for label, length, angle in cases:
+        coords = water([6.5, 8.0, 8.0], length, angle) + neighbor
+        report = run(binary, root / label, coords, "EnergyEvaluation")
+        terms = report["mbxRawEnergyTerms [kcal/mol]"]
+        total = report["energy"]["Total potential energy [K]"] * KELVIN_TO_KCAL
+        close(total, sum(terms[key] for key in TERMS))
+        energies[label] = {"total": total, "oneBody": terms[TERMS[0]]}
+        if lib:
+            full, one = native_mbx(lib, coords, lengths, settings)
+            close(total, full)
+            close(terms[TERMS[0]], one)
+            energies[label].update(
+                nativeTotal=full,
+                nativeOneBody=one,
+                totalResidual=total - full,
+                oneBodyResidual=terms[TERMS[0]] - one,
+            )
+    for label in ("stretch", "bend"):
+        assert abs(energies[label]["oneBody"] - energies["reference"]["oneBody"]) > 0.1, label
+        fwd = energies[label]["total"] - energies["reference"]["total"]
+        rev = energies["returned"]["total"] - energies[label]["total"]
+        close(fwd, -rev)
+        energies[label].update(deltaForward=fwd, deltaReverse=rev)
+    start = water([6.5, 8.0, 8.0], 0.958, 104.52) + neighbor
+    report = run(binary, root / "chain", start, "MonteCarlo")
+    stats = report["MCMoveStatistics"]["system"]["h2o"]["Bead displacement"]
+    accepted = sum(stats["accepted"]) if isinstance(stats["accepted"], list) else stats["accepted"]
+    assert 0 < accepted < stats["all"], stats
+    (path,) = (root / "chain/output").glob("restart*.json")
+    final = read(path)["h2o"]
+    geometries = [geometry(final[i : i + 3]) for i in range(0, len(final), 3)]
+    assert any(max(abs(a - 0.958), abs(b - 0.958)) > 1e-4 for a, b, _ in geometries), geometries
+    assert any(abs(angle - 104.52) > 0.01 for _, _, angle in geometries), geometries
+    total = report["runningEnergies"]["Total potential energy [K]"] * KELVIN_TO_KCAL
+    close(total, report["recomputedEnergies"]["Total potential energy [K]"] * KELVIN_TO_KCAL)
+    restart = run(binary, root / "reread", final, "EnergyEvaluation")
+    close(total, restart["energy"]["Total potential energy [K]"] * KELVIN_TO_KCAL)
+    if lib:
+        full, one = native_mbx(lib, final, lengths, settings)
+        close(total, full)
+        close(report["mbxRawEnergyTerms [kcal/mol]"][TERMS[0]], one)
+    result = {
+        "snapshotEnergies_kcal_per_mol_box": energies,
+        "nativeCPUReference": bool(lib),
+        "attempted": stats["all"],
+        "accepted": accepted,
+        "OH1_OH2_angstrom_angle_degrees": geometries,
+        "finalEnergy_kcal_per_mol_box": total,
+    }
+    if lib:
+        result["finalNativeEnergy_kcal_per_mol_box"] = full
+        result["finalResidual_kcal_per_mol_box"] = total - full
+    result["firstAcceptedBeadMove"] = check_accepted_step(root / "chain", start, lib, lengths, settings)
+    write(root / "verification.json", result)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--library", type=Path, help="also compare to a native MBX shared library")
+    parser.add_argument("--output", type=Path, help="new directory for replay inputs and results")
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    library = args.library.resolve() if args.library else None
+    if args.output:
+        root = args.output.resolve()
+        root.mkdir(parents=True, exist_ok=False)
+        exercise(binary, library, root)
+    else:
+        with tempfile.TemporaryDirectory() as temp:
+            exercise(binary, library, Path(temp))

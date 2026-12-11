@@ -10,6 +10,7 @@ For local MB-pol two- and three-body updates, parallel CO₂ CBMC trials and CO�
 | --- | --- | --- |
 | `UseMBX` | `false` | Use MBX for the guest molecules. Requires an MBX-enabled build. |
 | `MBXSettingsFile` | Required with `UseMBX` | MBX JSON file. Relative paths resolve from the directory containing `simulation.json`. |
+| `MBXFlexibleWater` | `false` | Sample flexible bulk MB-pol water at fixed molecule count. Use a flexible three-site `h2o` component in O,H,H order and a positive `BeadDisplacementProbability` in MC. The target includes the MB-pol one-body deformation energy. The current implementation uses native MBX on the CPU. |
 | `MBXMutualInduction` | `true` | Solve for mutually induced dipoles. Setting this to `false` selects a different potential with direct polarization only and precludes polarization blocks. |
 | `MBXDelayedAcceptance` | `true` | Screen eligible moves with the classical force field, then apply the MBX correction. Inner block moves and TMMC swaps use their own acceptance rules. |
 | `MBXCBMCBlockLength` | `0` | Zero selects per-move sampling. A positive integer groups that many **attempted molecular moves** into one proposal with a full-energy endpoint correction. Requires single-box Monte Carlo. |
@@ -83,7 +84,7 @@ The CMake defaults for `BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` 
 
 Build the [CUDA companion](../src/raspakit/mbx/gpu-pme/README.md) with ESP support. The same Coulomb split applies to guest electrostatics, the framework field and mutual induction. For scalar energies of a single rigid framework guest, select molecular PCG for `co2`, or set `MBXGPUInductionMolecularPCG: false` for native CG with `co2cm590`. Enable `UseMBX`, `MBXUseGPUPME`, `MBXCacheFrameworkField` and `MBXMutualInduction`, and set `MBX_GPU_ELECTROSTATICS=1` and `MBX_GPU_FRAMEWORK_FIELD=1`. Real- and reciprocal-space induction can run concurrently with `MBXGPUInductionStreamOverlap`. Change the electrostatic operator when starting from coordinates. ESP supports scalar energies only. [ESP method](https://doi.org/10.1038/s41467-026-73232-8)
 
-Read branch-specific v16 and experimental v18 checkpoints with the executable that wrote them. Use a coordinate restart to move those runs between branches. Version 19 records the two CO₂ pair-reuse settings, the water damping table and the reciprocal influence layout. Repeat the CBMC inline-rotation flag in the input for a binary continuation.
+Read branch-specific v16 and experimental v18 checkpoints with the executable that wrote them. Use a coordinate restart to move those runs between branches. Version 20 saves `MBXFlexibleWater`. Use the same water model on binary continuation. Version 19 records the two CO₂ pair-reuse settings, the water damping table and the reciprocal influence layout. Repeat the CBMC inline-rotation flag in the input for a binary continuation.
 
 Electrostatic and dispersion PME meshes, Ewald parameters and mesh densities are defined in the MBX settings file. Changing any mesh changes the discretization. See the [smooth-grid input generator](../src/raspakit/mbx/gpu-pme/README-grid.md).
 

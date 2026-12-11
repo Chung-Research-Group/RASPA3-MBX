@@ -4111,6 +4111,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
           throw std::invalid_argument(std::format("[Input reader]: '{}' must be a boolean", key));
         return value.at(key).get<bool>();
       };
+      const bool flexibleWater = cacheOption("MBXFlexibleWater").value_or(false);
+      if (flexibleWater && !useMBXCalculator) throw std::invalid_argument("MBXFlexibleWater requires UseMBX");
       const bool useGPUPME = cacheOption("MBXUseGPUPME").value_or(false);
       if (useGPUPME && !useMBXCalculator) throw std::invalid_argument("MBXUseGPUPME requires UseMBX");
       // An MBX PME setting of this system replaces the value of the MBX settings file.
@@ -4887,7 +4889,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                      jsonCreateNumberOfMolecules[systemId], jsonNumberOfBlocks, mc_moves_probabilities,
                      useMBXCalculator, mbxFilePath, writeEnergyLog, computeZeroLoadingHeatOfAdsorption,
                      cacheFrameworkField, reuseStateEnergy, cbmcBlockLength, reuseFrameworkSiteFields,
-                     blockDuringEquilibration, useGPUPME, settingOverrides);
+                     blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater);
         }
         // refused like every other input error (an exit ended the Python interpreter that read the input)
         else if (cif.error() == CIFReader::ParseError::invalidInput)
@@ -4959,7 +4961,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                    jsonComponents[systemId], jsonRestartFilePositions[systemId], jsonCreateNumberOfMolecules[systemId],
                    jsonNumberOfBlocks, mc_moves_probabilities, useMBXCalculator, mbxFilePath, writeEnergyLog,
                    computeZeroLoadingHeatOfAdsorption, cacheFrameworkField, reuseStateEnergy, cbmcBlockLength,
-                   reuseFrameworkSiteFields, blockDuringEquilibration, useGPUPME, settingOverrides);
+                   reuseFrameworkSiteFields, blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater);
       }
       else
       {
@@ -8295,6 +8297,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "MBXGPUInductionBatchedChecks",
     "MBXBlockDuringEquilibration",
     "MBXDelayedAcceptance",
+    "MBXFlexibleWater",
     "MBXMutualInduction",
     "PrintEnergyTerms",
     "WriteEnergyLog",

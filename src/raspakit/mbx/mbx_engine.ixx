@@ -40,12 +40,12 @@ export struct MBXEngine
   };
   using Terms = std::array<double, NumberOfTerms>;
 
-  /// The energy RASPA takes from MBX. The one-body (deformation) energy of the rigid molecules, the Buckingham
-  /// and Lennard-Jones terms of MBX and the electrostatics of the bare host are not part of it.
-  [[nodiscard]] static double retainedEnergy(const Terms& terms) noexcept
+  /// The MBX energy sampled by RASPA. Flexible water includes intramolecular one-body deformation.
+  [[nodiscard]] static double retainedEnergy(const Terms& terms, bool includeOneBody = false) noexcept
   {
-    return terms[TwoBody] + terms[ThreeBody] + terms[FourBody] + terms[Dispersion] + terms[PermanentElectrostatics] +
-           terms[InducedElectrostatics];
+    const double intermolecular = terms[TwoBody] + terms[ThreeBody] + terms[FourBody] + terms[Dispersion] +
+                                  terms[PermanentElectrostatics] + terms[InducedElectrostatics];
+    return includeOneBody ? intermolecular + terms[OneBody] : intermolecular;
   }
 
   /// Molecules of one kind that follow each other in the coordinates.
@@ -258,7 +258,7 @@ export struct MBXEngine
   Terms energyAndGradients(const std::string& settings, const Host& host, double bareHostEnergy,
                            const Configuration& configuration, std::span<double> gradients,
                            std::array<double, 9>& virial, bool withoutMutualInduction = false,
-                           bool withVirial = true);
+                           bool withVirial = true, bool includeOneBody = false);
 
   /// The permanent electrostatic energy of the host charges without any molecule.
   [[nodiscard]] double bareHostEnergy(const std::string& settings, const Host& host);

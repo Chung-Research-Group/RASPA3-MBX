@@ -753,13 +753,27 @@ struct FrameworkRequest
 /// up here term by term.
 MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, std::span<double> gradients,
                           std::array<double, 9>* virial, std::optional<double> referencePermanent = {},
-                          [[maybe_unused]] const FrameworkRequest* framework = nullptr)
+                          [[maybe_unused]] const FrameworkRequest* framework = nullptr, bool includeOneBody = false)
 {
   Raspa27Scope p27_evaluate_terms("evaluate_terms");
   bblock::System& mbx = slot.system;
   // a kept system answers as a new one: no dipoles of an earlier configuration enter the induction
   mbx.ResetDipoleHistory();
   const bool withGradients = !gradients.empty();
+  const auto collectDerivatives = [&]()
+  {
+    const std::vector<double> termGradients = mbx.GetRealGrads();
+    if (termGradients.size() != gradients.size())
+    {
+      throw std::runtime_error("[MBX]: the gradients are not those of the atoms of the molecules");
+    }
+    for (std::size_t k = 0; k < gradients.size(); ++k) gradients[k] += termGradients[k];
+    if (virial)
+    {
+      const std::vector<double> termVirial = mbx.GetVirial();
+      for (std::size_t k = 0; k < 9; ++k) (*virial)[k] += termVirial[k];
+    }
+  };
   const auto term = [&](std::size_t timer, auto&& function) -> double
   {
     const std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
@@ -767,25 +781,11 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
     Raspa27Scope p27_term(names[timer]);
     const double energy = function();
     engine.statistics.seconds[timer] += std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-    if (withGradients)
-    {
-      const std::vector<double> termGradients = mbx.GetRealGrads();
-      if (termGradients.size() != gradients.size())
-      {
-        throw std::runtime_error("[MBX]: the gradients are not those of the atoms of the molecules");
-      }
-      for (std::size_t k = 0; k < gradients.size(); ++k) gradients[k] += termGradients[k];
-      if (virial)
-      {
-        const std::vector<double> termVirial = mbx.GetVirial();
-        for (std::size_t k = 0; k < 9; ++k) (*virial)[k] += termVirial[k];
-      }
-    }
+    if (withGradients) collectDerivatives();
     return energy;
   };
 
   MBXEngine::Terms terms{};
-  // the one-body energy is reported and not sampled; of a rigid molecule it has no force to give
   const bool useLocalMonomer = !withGradients && slot.localMonomerEnergy && engine.facts.builtInDatabase &&
                                slot.runs.size() == 1 && slot.runs.front().siteNames.size() == 3 &&
                                (slot.runs.front().monomer == "h2o" || slot.runs.front().monomer == "co2" ||
@@ -793,7 +793,8 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
                                raspa_mbx::MonomerLedger::supported(mbx);
   { Raspa27Scope p27_1b("one_body");
   terms[MBXEngine::OneBody] = useLocalMonomer ? slot.monomerLedger.evaluate(mbx, slot.runs.front().monomer)
-                                              : mbx.OneBodyEnergy(false);
+                                              : mbx.OneBodyEnergy(withGradients && includeOneBody);
+  if (withGradients && includeOneBody) collectDerivatives();
   }
   const bool localWater = !withGradients && slot.localWaterEligible;
   const auto clusterTerm = [&](std::size_t order)
@@ -1563,7 +1564,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
 MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, const Host& host, double bareHostEnergy,
                                                const Configuration& configuration, std::span<double> gradients,
                                                std::array<double, 9>& virial, bool withoutMutualInduction,
-                                               bool withVirial)
+                                               bool withVirial, bool includeOneBody)
 {
   const EvaluationMeasurement measure(*this);
   if (gradients.size() != configuration.xyz.size())
@@ -1586,7 +1587,7 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
   {
     Slot& slot = acquire(*this, configuration, hostMode, withoutMutualInduction);
     ++statistics.gradientCalls;
-    terms = evaluate(*this, slot, bareHostEnergy, gradients, withVirial ? &virial : nullptr);
+    terms = evaluate(*this, slot, bareHostEnergy, gradients, withVirial ? &virial : nullptr, {}, nullptr, includeOneBody);
   }
   catch (...)
   {
