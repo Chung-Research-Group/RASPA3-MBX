@@ -100,6 +100,7 @@ export struct MBXEngine
     /// Evaluate the particle-mesh Ewald of the electrostatics of the molecules on the GPU. This needs an MBX with
     /// the CUDA extension of mbx/gpu-pme (BUILD_MBX_GPU_PME); an evaluation with gradients stays on the CPU.
     bool gpuPME{false};
+    bool flexibleWater{};
     bool gpuFlexibleWaterElectrostatics{};  ///< Require a full CUDA scalar solve using current MBX water sites and charges.
     std::optional<bool> localWaterClusters;
     bool gpuWaterTwoBody{};
@@ -142,7 +143,7 @@ export struct MBXEngine
     std::optional<bool> gpuCO2SplineReuse;
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
-    using LocalEnergyModes = std::array<bool, 39>;
+    using LocalEnergyModes = std::array<bool, 40>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -183,7 +184,8 @@ export struct MBXEngine
                         localMonomerEnergy,
                         gpuWaterPairTensorReuse,
                         gpuInductionBatchedChecks,
-                        gpuFlexibleWaterElectrostatics};
+                        gpuFlexibleWaterElectrostatics,
+                        flexibleWater};
     }
   };
 
@@ -267,6 +269,7 @@ export struct MBXEngine
 
   /// The largest of the real-space, two-, three- and four-body cut-offs of 'settings', in Angstrom: the periodic
   /// cell has to hold a sphere of twice this radius.
+  [[nodiscard]] static std::array<double, 2> pmeGridDensities(const std::string& settings);
   [[nodiscard]] double largestCutOff(const std::string& settings);
 
   /// Forget everything but the statistics.

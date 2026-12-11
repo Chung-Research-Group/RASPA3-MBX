@@ -83,6 +83,9 @@ void runSimulation(InputReader& inputReader)
         const auto& options = acceleration[i];
         if (system.mbxFlexibleWater != options.flexibleWater)
           throw std::runtime_error("MBXFlexibleWater differs from the binary restart; use a coordinate restart to change the model");
+        if (const auto v = options.mc.requested.find("MBXGPUFlexibleWaterPressureVirial");
+            v != options.mc.requested.end() && v->second != system.mbxGPUFlexibleWaterPressureVirial)
+          throw std::runtime_error("Switch pressure estimators using a coordinate restart to keep pressure averages consistent.");
         if (const auto selected = options.mc.requested.find("MBXGPUFlexibleWaterElectrostatics");
             selected != options.mc.requested.end() && selected->second != system.mbxGPUFlexibleWaterElectrostatics)
           throw std::runtime_error("Changing MBXGPUFlexibleWaterElectrostatics requires a coordinate restart.");
@@ -123,6 +126,19 @@ void runSimulation(InputReader& inputReader)
           throw std::runtime_error("The binary restart uses molecular PCG and requires MBXUseGPUPME.");
         system.mbxBlockGuestEwald = options.blockGuestEwald;
         system.mbxMCAcceleration = options.mc;
+        if (savedPairOptions.hasArchivedWaterDimerOptions)
+        {
+          auto& next = system.mbxMCAcceleration;
+          if (!options.mc.requested.contains("MBXGPUWaterTwoBody"))
+            next.gpuWaterTwoBody = savedPairOptions.gpuWaterTwoBody;
+          if (!options.mc.requested.contains("MBXGPUWaterTwoBodyRebuilds"))
+            next.gpuWaterTwoBodyRebuilds = savedPairOptions.gpuWaterTwoBodyRebuilds;
+          if (!options.mc.requested.contains("MBXLocalWaterClusters"))
+            next.localWaterClusters = savedPairOptions.localWaterClusters || next.gpuWaterTwoBody ||
+                                      next.gpuWaterTwoBodyRebuilds;
+          if (!next.localWaterClusters && (next.gpuWaterTwoBody || next.gpuWaterTwoBodyRebuilds))
+            throw std::runtime_error("GPU water dimer updates and rebuilds require MBXLocalWaterClusters.");
+        }
         system.mbxMCAcceleration.gpuCO2ESP = savedPairOptions.gpuCO2ESP;
         if (!options.mc.requested.contains("MBXGPUCO2PairTensorReuse"))
           system.mbxMCAcceleration.gpuCO2PairTensorReuse = savedPairOptions.gpuCO2PairTensorReuse;
@@ -158,7 +174,7 @@ void runSimulation(InputReader& inputReader)
           system.mbxMCAcceleration.dimerSkipHostPairRecords = savedPairOptions.dimerSkipHostPairRecords;
         if (!options.mc.requested.contains("MBXGPUCompactDimerList"))
           system.mbxMCAcceleration.gpuCompactDimerList = savedPairOptions.gpuCompactDimerList;
-        system.mbxMCAcceleration.validateDimerSearch(system.mbxUseGPUPME);
+        system.mbxMCAcceleration.validateDimerSearch(system.mbxUseGPUPME || system.mbxFlexibleWater);
         system.forceField.mbxProfileCBMC = system.mbxMCAcceleration.profileCBMC;
         system.mbxMCAcceleration.gpuInductionMolecularPCG = storedPCG;
         if (!options.mc.requested.contains("MBXGPUInductionStreamOverlap"))
@@ -221,7 +237,7 @@ void runSimulation(InputReader& inputReader)
           system.mbxMCAcceleration.localCO2Clusters = storedCO2Cache;
         system.forceField.mbxParallelCO2CBMC = options.parallelCO2CBMC;
         if (system.mbxMCAcceleration.gpuWaterTrimers &&
-            !(system.mbxUseGPUPME && system.mbxMCAcceleration.waterTrimerCache))
+            !((system.mbxUseGPUPME || system.mbxFlexibleWater) && system.mbxMCAcceleration.waterTrimerCache))
           throw std::runtime_error("GPU water trimers require MBXUseGPUPME and MBXWaterTrimerCache on restart.");
         system.forceField.mbxGPUCBMCTrialEnergies =
             options.mc.requested.contains("MBXGPUCBMCTrialEnergies") ? options.gpuCBMCTrialEnergies : storedBufferedCBMC;

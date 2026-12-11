@@ -1041,7 +1041,7 @@ void System::sampleProperties(std::size_t systemId, std::size_t currentBlock, st
   // molecules does not survive. It is sampled when the driver says it is current.
   if (excessPressureIsCurrent)
   {
-    averagePressure.addSample(currentBlock, currentIdealPressure, currentExcessPressureTensor, w);
+    averagePressure.addSample(currentBlock, currentIdealPressure, currentExcessPressureTensor, w, currentMBXIsotropicExcessPressure);
   }
 
   for (std::size_t componentId{0}; Component& component : components)
@@ -2143,6 +2143,7 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
                                    .reuseSiteFields = mbxReuseFrameworkSiteFields.value_or(false),
                                    .reuseEnergies = reuseMBXEnergies(*this),
                                    .gpuPME = mbxUseGPUPME,
+                                   .flexibleWater = mbxFlexibleWater,
                                    .gpuFlexibleWaterElectrostatics = mbxGPUFlexibleWaterElectrostatics,
                                    .localWaterClusters = mbxMCAcceleration.localWaterClusters,
                                    .gpuWaterTwoBody = mbxMCAcceleration.gpuWaterTwoBody,
@@ -2212,6 +2213,7 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
                              .reuseSiteFields = mbxReuseFrameworkSiteFields.value_or(false),
                              .reuseEnergies = reuseMBXEnergies(*this),
                              .gpuPME = mbxUseGPUPME,
+                             .flexibleWater = mbxFlexibleWater,
                              .gpuFlexibleWaterElectrostatics = mbxGPUFlexibleWaterElectrostatics,
                              .localWaterClusters = mbxMCAcceleration.localWaterClusters,
                              .gpuWaterTwoBody = mbxMCAcceleration.gpuWaterTwoBody,
@@ -2276,8 +2278,73 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
   return MBXEngine::retainedEnergy(result, mbxFlexibleWater) / Units::EnergyToKCalPerMol;
 }
 
+double System::flexibleWaterIsotropicMBXVirial(double logVolumeStep) const
+{
+  if (!usesMBX() || !mbxFlexibleWater || !mbxMutualInduction || framework || hasExternalField)
+    throw std::invalid_argument("An isotropic GPU molecular virial requires fully polarizable bulk flexible MB-pol water.");
+  if (!(logVolumeStep > 0.0) || !std::isfinite(logVolumeStep))
+    throw std::invalid_argument("The logarithmic volume step must be positive and finite.");
+  if (moleculeData.empty()) return 0.0;
+  const auto original = mbxHost();
+  for (const std::size_t j : {1uz, 2uz, 3uz, 5uz, 6uz, 7uz})
+    if (!(std::abs(original.cell[j]) <= 1.e-10))
+      throw std::invalid_argument("The flexible GPU isotropic virial requires an orthorhombic cell.");
+
+  // Each strained evaluation scales molecular centers, keeping the two OH lengths and HOH angle fixed.
+  // Its independent engine owns its own exact energy, dimer and trimer caches.
+  MBXEngine probe;
+  MBXEngine::Options options{};
+  options.gpuPME = true;
+  options.flexibleWater = true;
+  options.gpuFlexibleWaterElectrostatics = true;
+  options.localWaterClusters = true;
+  options.gpuWaterTwoBody = options.gpuWaterTwoBodyRebuilds = true;
+  options.waterTrimerCache = options.gpuWaterTrimers = true;
+  options.localRealDispersion = options.gpuLocalRealDispersion = true;
+  options.gpuReciprocalDispersion = true;
+
+  const auto unstrainedSettings = parseMBXSettings(mbxSettings, mbxSettingsFilePath);
+  const auto& mesh = unstrainedSettings.at("MBX");
+  const auto densities = mesh.contains("grid_density_elec") && mesh.contains("grid_density_disp")
+      ? std::array{mesh.at("grid_density_elec").get<double>(), mesh.at("grid_density_disp").get<double>()}
+      : MBXEngine::pmeGridDensities(mbxSettings);
+  const auto endpoint = [&](double logVolumeRatio)
+  {
+    const double scale = std::exp(logVolumeRatio / 3.0);
+    auto settings = unstrainedSettings;
+    auto& cfg = settings.at("MBX");
+    // Preserve the *original* integer grid request of each axis, including an original cell exactly
+    // on a mesh boundary. helPME then picks the same dimensions for both strains and the central cell.
+    for (std::size_t term = 0; term < 2; ++term)
+    {
+      const char* meshKey = term == 0 ? "grid_fftdim_elec" : "grid_fftdim_disp";
+      if (cfg.contains(meshKey) && !cfg.at(meshKey).empty()) continue;
+      double low = 0.0, high = std::numeric_limits<double>::infinity();
+      for (const std::size_t j : {0uz, 4uz, 8uz})
+      {
+        const double length = original.cell[j];
+        const double requested = std::floor(length * densities[term]);
+        low = std::max(low, requested / length);
+        high = std::min(high, (requested + 1.0) / length);
+      }
+      if (!(high > low)) throw std::runtime_error("No common mesh-density interval for the isotropic MBX virial.");
+      cfg[term == 0 ? "grid_density_elec" : "grid_density_disp"] = std::midpoint(low, high) / scale;
+    }
+    auto host = original;
+    for (auto& x : host.cell) x *= scale;
+    const auto [molecules, atoms] = scaledCenterOfMassPositions(scale);
+    const auto terms = probe.energy(settings.dump(), host, 0.0, mbxConfiguration(atoms), options);
+    return MBXEngine::retainedEnergy(terms, true);
+  };
+  const double plus = endpoint(logVolumeStep);
+  const double minus = endpoint(-logVolumeStep);
+  return -(plus - minus) * Units::KCalPerMolToEnergy / (2.0 * logVolumeStep);
+}
+
 std::string System::mbxPressureEstimator() const
 {
+  if (mbxGPUFlexibleWaterPressureVirial)
+    return "isotropic molecular virial from GPU MB-pol energies at fixed PME dimensions (central dU/dlnV)";
   if (framework.has_value() && framework->rigid)
     return "not computed: no pressure is reported with a rigid framework";
   return mbxMutualInduction || MBXEngine::gradientsWithoutMutualInduction()
@@ -2776,6 +2843,37 @@ void System::computeTotalElectricField() noexcept
 
 std::pair<EnergyStatus, double3x3> System::computeMolecularPressure(bool symmetrize)
 {
+  return computeMolecularPressureImpl(symmetrize, nullptr);
+}
+
+void System::updateMolecularPressureForMC()
+{
+  double mbxVirial{};
+  const char* trace = std::getenv("RASPA_MBX_TIME_FLEX_VIRIAL");
+  const bool timeSample = mbxFlexibleWater && trace && std::string_view(trace) == "1";
+  const auto start = timeSample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  auto [energy, virial] = computeMolecularPressureImpl(true, mbxGPUFlexibleWaterPressureVirial ? &mbxVirial : nullptr);
+  if (timeSample)
+  {
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::fprintf(stderr, "FLEX_PRESSURE_TIME backend=%s seconds=%.12g\n",
+                 mbxGPUFlexibleWaterPressureVirial ? "gpu_isotropic" : "native_cpu", seconds);
+  }
+  currentEnergyStatus = std::move(energy);
+  if (mbxGPUFlexibleWaterPressureVirial)
+  {
+    currentMBXIsotropicExcessPressure = (virial.trace() / 3.0 + mbxVirial) / simulationBox.volume;
+    currentExcessPressureTensor = PressureData::unavailableTensor();
+  }
+  else
+  {
+    currentMBXIsotropicExcessPressure.reset();
+    currentExcessPressureTensor = virial / simulationBox.volume;
+  }
+}
+
+std::pair<EnergyStatus, double3x3> System::computeMolecularPressureImpl(bool symmetrize, double* scalarMBXVirial)
+{
   // Scratch buffer so molecular-pressure sampling does not mutate live MD site gradients.
   // Strain-derivative routines write intermolecular/framework forces here for the atomic-to-molecular
   // virial correction. Intramolecular bonded forces are intentionally omitted (they cancel in the
@@ -3098,7 +3196,13 @@ std::pair<EnergyStatus, double3x3> System::computeMolecularPressure(bool symmetr
     // terms with the framework as explicit charges, on the CPU) would be made for nothing at every sample. The
     // energy is then the one the moves sample, which the engine remembers.
     const bool pressureIsReported = !(framework.has_value() && framework->rigid);
-    status.mbxEnergy =
+    if (scalarMBXVirial)
+    {
+      // Add this molecular contribution to the trace after the classical atomic-to-molecular correction.
+      *scalarMBXVirial = flexibleWaterIsotropicMBXVirial();
+      status.mbxEnergy = EnergyDuDlambda(mbxEnergy(), 0.0);
+    }
+    else status.mbxEnergy =
         pressureIsReported && (mbxMutualInduction || MBXEngine::gradientsWithoutMutualInduction())
             ? EnergyDuDlambda(mbxGradients(moleculeAtoms, pressureDynamics, &pressureInfo.second).mbxEnergy, 0.0)
             : EnergyDuDlambda(mbxEnergy(), 0.0);
@@ -3763,7 +3867,7 @@ std::string System::writeMBXStatus() const
       "Current retained MBX guest energy: {: .6e} [{}]\n"
       "Bare-framework permanent electrostatics removed from MBX: {: .6e} [{}]\n\n",
       mbxSettingsFilePath, settingOverrides,
-      mbxGPUFlexibleWaterElectrostatics ? "CUDA (flexible-water permanent and induced energy; CPU gradients/virial)"
+      mbxGPUFlexibleWaterElectrostatics ? "CUDA (flexible-water permanent and induced energies; native CPU forces)"
                                        : (mbxUseGPUPME ? "CUDA (supported reciprocal terms)" : "CPU"),
       energyTermsDestination, widomEnergyTermsDestination, computeZeroLoadingHeatOfAdsorption ? "enabled" : "disabled",
       mbxDelayedAcceptance ? "delayed (classical force field first, MBX for the moves it accepts)"
@@ -4125,7 +4229,11 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.rigidEnergies;
   archive << s.runningEnergies;
 
-  archive << s.currentExcessPressureTensor;
+  archive << s.mbxGPUFlexibleWaterPressureVirial;
+  if (s.mbxGPUFlexibleWaterPressureVirial)
+    archive << s.currentMBXIsotropicExcessPressure;
+  else
+    archive << s.currentExcessPressureTensor;
   archive << s.currentEnergyStatus;
 
   archive << s.numberOfHybridMCSteps;
@@ -4259,6 +4367,10 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.mbxMCAcceleration.gpuCO2PermanentPairReuse;
   archive << s.mbxFlexibleWater;
   archive << s.mbxGPUFlexibleWaterElectrostatics;
+  archive << s.mbxGPUFlexibleWaterPressureVirial;
+  archive << s.mbxMCAcceleration.localWaterClusters;
+  archive << s.mbxMCAcceleration.gpuWaterTwoBody;
+  archive << s.mbxMCAcceleration.gpuWaterTwoBodyRebuilds;
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -4371,7 +4483,16 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
   archive >> s.rigidEnergies;
   archive >> s.runningEnergies;
 
-  archive >> s.currentExcessPressureTensor;
+  bool scalarOnlyPressure = false;
+  if (versionNumber >= 23) archive >> scalarOnlyPressure;
+  s.currentMBXIsotropicExcessPressure.reset();
+  if (scalarOnlyPressure)
+  {
+    archive >> s.currentMBXIsotropicExcessPressure;
+    s.currentExcessPressureTensor = PressureData::unavailableTensor();
+  }
+  else
+    archive >> s.currentExcessPressureTensor;
   archive >> s.currentEnergyStatus;
 
   archive >> s.numberOfHybridMCSteps;
@@ -4664,6 +4785,28 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
   if (versionNumber >= 20) archive >> s.mbxFlexibleWater;
   s.mbxGPUFlexibleWaterElectrostatics = false;
   if (versionNumber >= 21) archive >> s.mbxGPUFlexibleWaterElectrostatics;
+  s.mbxGPUFlexibleWaterPressureVirial = false;
+  if (versionNumber >= 22) archive >> s.mbxGPUFlexibleWaterPressureVirial;
+  s.mbxMCAcceleration.hasArchivedWaterDimerOptions = versionNumber >= 23;
+  if (s.mbxMCAcceleration.hasArchivedWaterDimerOptions)
+  {
+    archive >> s.mbxMCAcceleration.localWaterClusters;
+    archive >> s.mbxMCAcceleration.gpuWaterTwoBody;
+    archive >> s.mbxMCAcceleration.gpuWaterTwoBodyRebuilds;
+  }
+  else
+  {
+    s.mbxMCAcceleration.localWaterClusters = false;
+    s.mbxMCAcceleration.gpuWaterTwoBody = false;
+    s.mbxMCAcceleration.gpuWaterTwoBodyRebuilds = false;
+  }
+  if (versionNumber == 22 && s.mbxGPUFlexibleWaterPressureVirial)
+  {
+    // The first scalar-mode format kept the scalar block sums and wrote NaNs in the tensor slots.
+    for (auto& [sample, weight] : s.averagePressure.bookKeeping)
+      if (weight > 0.0) sample.hasExcessTensor = false;
+    s.currentExcessPressureTensor = PressureData::unavailableTensor();
+  }
   if (versionNumber >= 3) s.validateMBX();
   s.forceField.mbxGPUCBMCTrialGeometry = s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
   s.forceField.gpuFrameworkPairDifference = s.mbxMCAcceleration.gpuFrameworkPairDifference;

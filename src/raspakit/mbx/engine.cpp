@@ -23,8 +23,10 @@ module;
 #pragma GCC optimize("no-fast-math")
 #endif
 #if defined(__ELF__)
+extern "C" int raspa_mbx_gpu_dispersion_base_available() __attribute__((weak));
 extern "C" void raspa_run_packed_terms(void(*)(void*),void*) __attribute__((weak));
 #else
+static constexpr auto raspa_mbx_gpu_dispersion_base_available = static_cast<int (*)()>(nullptr);
 static constexpr auto raspa_run_packed_terms=static_cast<void(*)(void(*)(void*),void*)>(nullptr);
 #endif
 #include "accepted_pair_pip.hpp"
@@ -914,7 +916,7 @@ terms[MBXEngine::Dispersion] =
   // Batch only when 3B and 4B will both return zero without entering native MBX.
   // Active CO2 trimers require individual host ledger entries and remain on the ordinary path.
   const bool packShortRange =
-      slot.gpuPackedTermResults && !withGradients && slot.gpuPairCache && slot.dispersionMode == 3 &&
+      slot.gpuPackedTermResults && !withGradients && slot.gpuPairCache && (slot.dispersionMode == 3 || slot.dispersionMode == 5) &&
       slot.gpuReciprocalDispersion &&
       ((slot.pairModel == raspa_pair_pip::Model::Water && slot.gpuWaterTrimers) ||
        ((slot.pairModel == raspa_pair_pip::Model::CO2CM590 || slot.pairModel == raspa_pair_pip::Model::CO2) &&
@@ -1354,7 +1356,10 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
 {
   Raspa27Scope p27_mbx_engine("mbx_engine");
   const EvaluationMeasurement measure(*this);
-  validateDimerSearch(options, options.gpuPME);
+  validateDimerSearch(options, options.gpuPME || options.flexibleWater);
+  if (options.flexibleWater && options.gpuLocalRealDispersion &&
+      !(raspa_mbx_gpu_dispersion_base_available && raspa_mbx_gpu_dispersion_base_available()))
+    throw std::invalid_argument("Flexible GPU real dispersion requires MBX and CUDA companions with full-state dispersion support");
   if (options.gpuInductionStreamOverlap || options.gpuInductionGeometryGuess)
   {
 #ifndef BUILD_MBX_GPU_PME
@@ -1527,6 +1532,8 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     slot.dispersionMode = options.gpuLocalRealDispersion ? (options.verifyLocalRealDispersion ? 4 : 3)
                           : options.localRealDispersion  ? (options.verifyLocalRealDispersion ? 2 : 1)
                                                          : 0;
+    // Modes 5/6 extend the real-space GPU path to cold states and changed cells.
+    if (options.flexibleWater && options.gpuLocalRealDispersion) slot.dispersionMode += 2;
     slot.profileDispersion = options.profileRealDispersion;
     if ((slot.useCO2Clusters || slot.useGPUCO2Trimers) && !co2Clusters) co2Clusters = std::make_unique<CO2Clusters>();
     slot.gpuWaterTwoBody = options.gpuWaterTwoBody;
@@ -1642,6 +1649,14 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
   }
   measure.finish(statistics.perfGradientWallSeconds, &statistics.perfGradientTermSeconds);
   return terms;
+}
+
+std::array<double, 2> MBXEngine::pmeGridDensities(const std::string& settings)
+{
+  bblock::System mbx;
+  mbx.SetUpFromJson(settings);
+  const auto cfg = mbx.GetJsonConfig().at("MBX");
+  return {cfg.at("grid_density_elec").get<double>(), cfg.at("grid_density_disp").get<double>()};
 }
 
 double MBXEngine::largestCutOff(const std::string& settings)
