@@ -2297,6 +2297,7 @@ double System::flexibleWaterIsotropicMBXVirial(double logVolumeStep) const
   options.gpuPME = true;
   options.flexibleWater = true;
   options.gpuFlexibleWaterElectrostatics = true;
+  options.gpuInductionMolecularPCG = mbxMCAcceleration.gpuInductionMolecularPCG;
   options.localWaterClusters = true;
   options.gpuWaterTwoBody = options.gpuWaterTwoBodyRebuilds = true;
   options.waterTrimerCache = options.gpuWaterTrimers = true;

@@ -4132,7 +4132,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       if (flexibleWater)
       {
         for (const auto& [key, option] : value.items())
-          if (key.starts_with("MBXGPU") && key != "MBXGPUFlexibleWaterElectrostatics" && !flexibleTermGPUOption(key) &&
+          if (key.starts_with("MBXGPU") && key != "MBXGPUFlexibleWaterElectrostatics" &&
+              key != "MBXGPUInductionMolecularPCG" && !flexibleTermGPUOption(key) &&
               ((option.is_boolean() && option.get<bool>()) ||
                (key == "MBXGPUInductionPollInterval" && option.is_number_integer() && option != 0)))
             throw std::invalid_argument(key + " is unsupported with MBXFlexibleWater.");
@@ -5200,9 +5201,14 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
           throw std::invalid_argument("MBXWaterTrimerCache requires single-component bulk water");
         if (execution.localCO2Clusters && !frameworkCO2Model)
           throw std::invalid_argument("MBXLocalCO2Clusters requires single-component rigid CO2 in a rigid framework");
-        if (execution.gpuInductionMolecularPCG && (!(frameworkCO2 || bulkWater) || !mutualInduction.value_or(true)))
-          throw std::invalid_argument(
-              "MBXGPUInductionMolecularPCG requires mutual induction in bulk water or framework CO2 MC");
+        // A binary continuation may inherit both the solver and the flexible device from its archive.
+        const bool inheritFlexibleDevice = restartFromBinary && !value.contains("MBXGPUFlexibleWaterElectrostatics") &&
+                                          !value.contains("MBXUseGPUPME");
+        if (execution.gpuInductionMolecularPCG &&
+            (!(frameworkCO2 || bulkWater || (flexibleBulkWater && (gpuFlexibleWater || inheritFlexibleDevice))) ||
+             !mutualInduction.value_or(true)))
+          throw std::invalid_argument("MBXGPUInductionMolecularPCG requires mutual induction in bulk water or "
+                                      "framework CO2. Flexible water also requires MBXGPUFlexibleWaterElectrostatics.");
         execution.gpuCO2SplineReuse = executionOption("MBXGPUCO2SplineReuse", "MBX_GPU_CO2_SPLINE_REUSE", false, true);
         systems[systemId].initialVelocities = std::move(restart_velocities);
         systems[systemId].mbxBlockGuestEwald = blockGuestEwald;

@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -81,12 +82,14 @@ def native_mbx(lib, coordinates, lengths, settings, separate_electrostatics=Fals
         lib.finalize_system_()
 
 
-def run(binary, case, coordinates, simulation_type, gpu=False):
+def run(binary, case, coordinates, simulation_type, gpu=False, pcg=False, settings=EXAMPLE / "mbx.json"):
     case.mkdir()
-    for file in ("h2o.json", "force_field.json", "mbx.json"):
+    shutil.copyfile(settings, case / "mbx.json")
+    for file in ("h2o.json", "force_field.json"):
         shutil.copyfile(EXAMPLE / file, case / file)
     deck = read(EXAMPLE / "simulation.json")
     deck["SimulationType"] = simulation_type
+    deck["Systems"][0]["MBXGPUInductionMolecularPCG"] = pcg
     if gpu:
         deck["Systems"][0].update(MBXGPUFlexibleWaterElectrostatics=True, MBXUseGPUPME=True, MBXLocalWaterClusters=True)
     deck.update(NumberOfEquilibrationCycles=0, NumberOfProductionCycles=40, WriteRestartEvery=40)
@@ -97,12 +100,23 @@ def run(binary, case, coordinates, simulation_type, gpu=False):
     write(case / "simulation.json", deck)
     env = dict(os.environ, RASPA_DIR=str(case), OMP_NUM_THREADS="1")
     env["MBX_GPU_ELECTROSTATICS"] = "1" if gpu else "0"
+    if pcg:
+        env["RASPA_MBX_CACHE_STATS"] = "1"
     if simulation_type == "MonteCarlo":
         env["RASPA_MBX_STEPS_PER_CYCLE"] = "1"
     with (case / "run.log").open("w") as log:
         process = subprocess.run([str(binary)], cwd=case, env=env, stdout=log, stderr=subprocess.STDOUT)
     if process.returncode:
         raise RuntimeError((case / "run.log").read_text(errors="replace")[-4000:])
+    if pcg:
+        output = (case / "run.log").read_text(errors="replace")
+        records = re.findall(r"MBX_GPU_MOLECULAR_PCG calls=(\d+) iterations=(\d+) max_true_residual2=(\S+)", output)
+        if not records:
+            raise AssertionError("No CUDA molecular PCG solver counters")
+        tolerance = read(settings)["MBX"]["dipole_tolerance"]
+        for calls, iterations, residual in records:
+            assert int(calls) > 0 and int(iterations) > 0, records
+            assert 0.0 <= float(residual) < tolerance, (residual, tolerance)
     if simulation_type == "EnergyEvaluation":
         return read(case / "output/energy_evaluation.json")["systems"][0]
     (path,) = (case / "output").glob("output_*.json")
@@ -165,11 +179,17 @@ def check_accepted_step(chain, start, lib, lengths, settings):
     return first
 
 
-def exercise(binary, library, root, gpu=False):
+def exercise(binary, library, root, gpu=False, pcg=False):
     # RASPA subprocesses select the tested device; this process is the independent CPU reference.
     os.environ["MBX_GPU_ELECTROSTATICS"] = "0"
     lib = ct.CDLL(str(library)) if library else None
     settings = EXAMPLE / "mbx.json"
+    if pcg:
+        # Compare solver accuracy after convergence using the same Hamiltonian and the same squared-residual gate.
+        config = read(settings)
+        config["MBX"]["dipole_tolerance"] = 1e-26
+        settings = root / "tight-mbx.json"
+        write(settings, config)
     lengths = read(EXAMPLE / "simulation.json")["Systems"][0]["BoxLengths"]
     neighbor = water([9.4, 8.0, 8.0], 0.958, 104.52)
     cases = [
@@ -181,7 +201,7 @@ def exercise(binary, library, root, gpu=False):
     energies = {}
     for label, length, angle in cases:
         coords = water([6.5, 8.0, 8.0], length, angle) + neighbor
-        report = run(binary, root / label, coords, "EnergyEvaluation", gpu)
+        report = run(binary, root / label, coords, "EnergyEvaluation", gpu, pcg, settings)
         terms = report["mbxRawEnergyTerms [kcal/mol]"]
         total = report["energy"]["Total potential energy [K]"] * KELVIN_TO_KCAL
         close(total, sum(terms[key] for key in TERMS))
@@ -193,6 +213,10 @@ def exercise(binary, library, root, gpu=False):
                 permanent, induced = reference[2:]
                 close(terms[TERMS[-2]], permanent)
                 close(terms[TERMS[-1]], induced)
+                if pcg:
+                    # Absolute box energies, kcal/mol; compare to a separate native CPU MBX invocation.
+                    for observed, expected in ((total, full), (terms[TERMS[-2]], permanent), (terms[TERMS[-1]], induced)):
+                        assert abs(observed - expected) <= 1e-8, (label, observed, expected)
                 energies[label]["permanentResidual"] = terms[TERMS[-2]] - permanent
                 energies[label]["inducedResidual"] = terms[TERMS[-1]] - induced
             close(total, full)
@@ -210,7 +234,7 @@ def exercise(binary, library, root, gpu=False):
         close(fwd, -rev)
         energies[label].update(deltaForward=fwd, deltaReverse=rev)
     start = water([6.5, 8.0, 8.0], 0.958, 104.52) + neighbor
-    report = run(binary, root / "chain", start, "MonteCarlo", gpu)
+    report = run(binary, root / "chain", start, "MonteCarlo", gpu, pcg, settings)
     stats = report["MCMoveStatistics"]["system"]["h2o"]["Bead displacement"]
     accepted = sum(stats["accepted"]) if isinstance(stats["accepted"], list) else stats["accepted"]
     assert 0 < accepted < stats["all"], stats
@@ -221,7 +245,7 @@ def exercise(binary, library, root, gpu=False):
     assert any(abs(angle - 104.52) > 0.01 for _, _, angle in geometries), geometries
     total = report["runningEnergies"]["Total potential energy [K]"] * KELVIN_TO_KCAL
     close(total, report["recomputedEnergies"]["Total potential energy [K]"] * KELVIN_TO_KCAL)
-    restart = run(binary, root / "reread", final, "EnergyEvaluation", gpu)
+    restart = run(binary, root / "reread", final, "EnergyEvaluation", gpu, pcg, settings)
     close(total, restart["energy"]["Total potential energy [K]"] * KELVIN_TO_KCAL)
     if lib:
         full, one = native_mbx(lib, final, lengths, settings)
@@ -239,6 +263,22 @@ def exercise(binary, library, root, gpu=False):
         result["finalNativeEnergy_kcal_per_mol_box"] = full
         result["finalResidual_kcal_per_mol_box"] = total - full
     result["firstAcceptedBeadMove"] = check_accepted_step(root / "chain", start, lib, lengths, settings)
+    if pcg:
+        # A fresh CPU chain with the same RNG stream must retain the same coordinates after every trial.
+        run(binary, root / "cpu-chain", start, "MonteCarlo", settings=settings)
+        expected = sorted((root / "cpu-chain/production_frames").glob("*.json"))
+        actual = sorted((root / "chain/production_frames").glob("*.json"))
+        assert len(actual) == len(expected) == 40
+        for first, second in zip(actual, expected):
+            assert read(first)["h2o"] == read(second)["h2o"], first.name
+        # Catch silent fallback when molecular PCG is requested without flexible GPU electrostatics.
+        try:
+            run(binary, root / "missing-device", start, "EnergyEvaluation", pcg=True, settings=settings)
+        except RuntimeError as exc:
+            assert "MBXGPUInductionMolecularPCG" in str(exc), str(exc)
+        else:
+            raise AssertionError("The flexible molecular-PCG request silently fell back to CPU")
+        result["cpuAndPCGTrialDecisionsMatch"] = True
     write(root / "verification.json", result)
     print(json.dumps(result, indent=2))
 
@@ -248,14 +288,17 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--library", type=Path, help="also compare to a native MBX shared library")
     parser.add_argument("--gpu", action="store_true", help="exercise flexible scalar CUDA electrostatics")
+    parser.add_argument("--molecular-pcg", action="store_true", help="verify flexible CUDA PCG against tight native CPU MBX")
     parser.add_argument("--output", type=Path, help="new directory for replay inputs and results")
     args = parser.parse_args()
+    if args.molecular_pcg and not (args.gpu and args.library):
+        parser.error("--molecular-pcg requires --gpu and --library")
     binary = args.binary.resolve()
     library = args.library.resolve() if args.library else None
     if args.output:
         root = args.output.resolve()
         root.mkdir(parents=True, exist_ok=False)
-        exercise(binary, library, root, args.gpu)
+        exercise(binary, library, root, args.gpu, args.molecular_pcg)
     else:
         with tempfile.TemporaryDirectory() as temp:
-            exercise(binary, library, Path(temp), args.gpu)
+            exercise(binary, library, Path(temp), args.gpu, args.molecular_pcg)

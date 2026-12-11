@@ -6,7 +6,7 @@ Run `sh run.sh` in a copy of this directory with `RASPA3_EXECUTABLE` set to the 
 
 The `MBXFlexibleWater` system option selects classical nuclear Monte Carlo for flexible MB-pol. For a physical-time trajectory the MBX project also supplies LAMMPS inputs in `plugins/lammps/examples/512h2o`.
 
-For scalar GPU electrostatics, set `MBXGPUFlexibleWaterElectrostatics` and `MBXUseGPUPME` to `true` in the system entry and export `MBX_GPU_ELECTROSTATICS=1` before launching. Set `MBXLocalWaterClusters` to `true` for CPU updates of the affected dimers and trimers. The CUDA solver receives the site positions and charges of the current molecular geometry at each evaluation. It uses the native MBX initial iterate and convergence criterion for the induced dipoles. It supports up to 512 waters in an orthorhombic cell with sixth-order PME, standard MB-pol damping and CG mutual induction. Native MBX gradients supply the default pressure estimator. Use a coordinate restart to change electrostatics devices.
+For scalar GPU electrostatics, set `MBXGPUFlexibleWaterElectrostatics` and `MBXUseGPUPME` to `true` in the system entry and export `MBX_GPU_ELECTROSTATICS=1` before launching. Set `MBXLocalWaterClusters` to `true` for CPU updates of the affected dimers and trimers. The CUDA solver receives the site positions and charges of the current molecular geometry at each evaluation. CG uses the native MBX initial iterate and stopping criterion. With `MBXGPUInductionMolecularPCG`, the same initial dipoles are refined using a molecular block-Jacobi preconditioner built from the current geometry. PCG checks the squared residual of the full polarization equation at convergence. It supports up to 512 waters in an orthorhombic cell with sixth-order PME, standard MB-pol damping and CG mutual induction. Native MBX gradients supply the default pressure estimator. Use a coordinate restart to change electrostatics devices.
 
 The real-space, cluster, and PME parameters in this example follow the MBX 512-water LAMMPS input, with a dipole convergence tolerance of 1e-9. To check flexible energies against an installed MBX shared library, run from the RASPA3 repository root.
 
@@ -31,12 +31,12 @@ raspa3
 | Three-body polynomials and accepted trimers | `MBXWaterTrimerCache`, `MBXWaterTrimerIncidentList`, `MBXGPUWaterTrimers`, `MBXGPUWaterTrimerParallelPIP` |
 | Real-space and reciprocal-space dispersion | `MBXLocalRealSpaceDispersion`, `MBXGPULocalRealSpaceDispersion`, `MBXGPUReciprocalDispersion` |
 | Single transfer of available dimer, trimer and dispersion results | `MBXGPUPackedTermResults` |
-| Permanent electrostatics and mutual induction | `MBXGPUFlexibleWaterElectrostatics`, `MBXUseGPUPME` |
+| Permanent electrostatics and mutual induction | `MBXGPUFlexibleWaterElectrostatics`, `MBXUseGPUPME`, `MBXGPUInductionMolecularPCG` |
 | Isotropic molecular pressure | `MBXGPUFlexibleWaterPressureVirial` |
 | Two-stage acceptance | `MBXDelayedAcceptance` |
 | Live caches across checkpoint writes and buffered energy logging | `MBXKeepCacheOnCheckpointWrite`, `MBXBufferedEnergyLog`, `PrintEnergyTerms` |
 
-Use `--disable` followed by one or more groups listed in `--help` to generate comparison runs. Disabling a producer also disables four-term result packing in the generated input. The GPU dimer and trimer paths use the current O,H,H coordinates, so an internal displacement invalidates terms involving the deformed water. Prepare matching MBX and CUDA libraries from this checkout to enable full real-space dispersion rebuilds on the GPU.
+Use `--disable` followed by one or more groups listed in `--help` to generate comparison runs. Use `--disable molecular-pcg` to select GPU CG with the same energy terms. Disabling GPU electrostatics also disables molecular PCG. Disabling a producer also disables four-term result packing in the generated input. The GPU dimer and trimer paths use the current O,H,H coordinates, so an internal displacement invalidates terms involving the deformed water. Prepare matching MBX and CUDA libraries from this checkout to enable full real-space dispersion rebuilds on the GPU.
 
 Stage 1 uses the SPC/E nonbonded parameters with Ewald electrostatics on the current flexible geometry. Stage 2 corrects to the full flexible MB-pol energy, including monomer deformation. The NPT volume trial scales molecular centers of mass and preserves each molecule's internal coordinates. The pressure option estimates the isotropic excess pressure by a centered difference in log volume (step `1e-5`) at fixed PME dimensions. Volume acceptance uses the energy difference and external pressure. For native analytic pressure and tensor components, disable `pressure-virial`.
 

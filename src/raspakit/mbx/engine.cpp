@@ -280,6 +280,8 @@ struct GuestPMEScope
     }
     if (setMolecularPCG) savedPCG = setMolecularPCG(options.gpuInductionMolecularPCG);
     if (setOverlap) savedOverlap = setOverlap(options.gpuInductionStreamOverlap);
+    // Keep the same current-geometry initial iterate for flexible CG and PCG; the preconditioner
+    // changes the search direction, independently of the starting dipoles.
     if (setNativeWaterCG) savedNativeWaterCG = setNativeWaterCG(options.gpuFlexibleWaterElectrostatics);
     if (setNativeCO2CG) savedNativeCO2CG = setNativeCO2CG(nativeCM590CG);
     if (setCO2PairReuse) savedCO2Pairs = setCO2PairReuse(options.gpuCO2PairTensorReuse);
@@ -1407,6 +1409,12 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
   }
   if (options.gpuInductionMolecularPCG)
   {
+    // The flexible-water block is rebuilt from the current four-site real-space tensor on every solve.
+    // Keep geometry predictors and inter-trial tensor reuse independently disabled on this path.
+    if (options.flexibleWater && (!options.gpuFlexibleWaterElectrostatics || options.gpuInductionGeometryGuess ||
+                                  options.gpuWaterPairTensorReuse))
+      throw std::invalid_argument("Flexible molecular PCG requires full flexible-water GPU electrostatics "
+                                  "without a molecular dipole guess or inter-trial pair-tensor reuse.");
 #ifdef BUILD_MBX_GPU_PME
     if (!options.gpuPME) throw std::invalid_argument("MBXGPUInductionMolecularPCG requires MBXUseGPUPME");
 #else

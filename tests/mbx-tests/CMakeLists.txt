@@ -146,6 +146,11 @@ if(Python3_Interpreter_FOUND)
         if(RASPA_TEST_MBX_FULL_SCF_COUNTERS AND RASPA_TEST_MBX_WATER_NATIVE_CG)
           add_test(NAME MBX.FlexibleWaterGPU COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/verify_flexible_water.py" $<TARGET_FILE:raspa3> --gpu --library "${MBX_LIBRARY}")
+          if(RASPA_TEST_MBX_MOLECULAR_PCG)
+            add_test(NAME MBX.FlexibleWaterMolecularPCG COMMAND "${Python3_EXECUTABLE}" -B
+              "${CMAKE_CURRENT_SOURCE_DIR}/verify_flexible_water.py" $<TARGET_FILE:raspa3>
+              --gpu --molecular-pcg --library "${MBX_LIBRARY}")
+          endif()
           check_library_exists("${MBX_GPU_PME_LIBRARY}" raspa_gpu_local_dispersion_base "" RASPA_TEST_MBX_FULL_WATER_DISPERSION)
           if(RASPA_TEST_MBX_FULL_WATER_DISPERSION)
             add_test(NAME MBX.FlexibleWaterGPUPressure COMMAND "${Python3_EXECUTABLE}" -B

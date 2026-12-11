@@ -1,12 +1,14 @@
 """Prepare an editable flexible MB-pol W512 NPT GPU input with an SPC/E proposal potential."""
 import argparse
 import json
+import math
 from pathlib import Path
 import shutil
 
 
 SWITCHES = {
     "electrostatics": ("MBXGPUFlexibleWaterElectrostatics", "MBXUseGPUPME"),
+    "molecular-pcg": ("MBXGPUInductionMolecularPCG",),
     "dimer-cache": ("MBXAcceptedDimerCache", "MBXGPUAcceptedDimerCache", "MBXGPUDimerList", "MBXGPUFusedDimerRows"),
     "trimers": ("MBXWaterTrimerCache", "MBXGPUWaterTrimers", "MBXWaterTrimerIncidentList", "MBXGPUWaterTrimerParallelPIP"),
     "real-dispersion": ("MBXLocalRealSpaceDispersion", "MBXGPULocalRealSpaceDispersion"),
@@ -19,7 +21,9 @@ SWITCHES = {
 }
 
 
-def prepare(source, destination, equilibration=1, production=5, disabled=()):
+def prepare(source, destination, equilibration=1, production=5, disabled=(), dipole_tolerance=None):
+    if dipole_tolerance is not None and (not math.isfinite(dipole_tolerance) or dipole_tolerance <= 0.0):
+        raise ValueError("dipole tolerance must be positive and finite")
     deck = json.loads((source / "simulation.json").read_text(encoding="utf-8"))
     ff = json.loads((source / "force_field.json").read_text(encoding="utf-8"))
     deck.update(NumberOfEquilibrationCycles=equilibration, NumberOfProductionCycles=production,
@@ -27,7 +31,8 @@ def prepare(source, destination, equilibration=1, production=5, disabled=()):
                 NumberOfBlocks=min(production, 5), OptimizeMCMovesEvery=50)
     system = deck["Systems"][0]
     system.update(UseMBX=True, MBXFlexibleWater=True, MBXGPUFlexibleWaterElectrostatics=True,
-                  MBXUseGPUPME=True, MBXLocalWaterClusters=True, MBXLocalMonomerEnergy=False,
+                  MBXUseGPUPME=True, MBXGPUInductionMolecularPCG=True,
+                  MBXLocalWaterClusters=True, MBXLocalMonomerEnergy=False,
                   MBXReuseStateEnergy=True, MBXAcceptedDimerCache=True, MBXGPUAcceptedDimerCache=True,
                   MBXGPUDimerList=True, MBXGPUFusedDimerRows=True,
                   MBXWaterTrimerCache=True, MBXGPUWaterTrimers=True, MBXWaterTrimerIncidentList=True,
@@ -41,6 +46,8 @@ def prepare(source, destination, equilibration=1, production=5, disabled=()):
     for feature in disabled:
         for key in SWITCHES[feature]:
             system[key] = False
+    if "electrostatics" in disabled:
+        system["MBXGPUInductionMolecularPCG"] = False
     if set(disabled).intersection(("dimer-cache", "trimers", "real-dispersion", "reciprocal-dispersion")):
         system["MBXGPUPackedTermResults"] = False
     deck["Components"][0].update(TranslationProbability=1.0, RotationProbability=1.0,
@@ -51,14 +58,19 @@ def prepare(source, destination, equilibration=1, production=5, disabled=()):
     for interaction in ff["SelfInteractions"]:
         if interaction["name"] == "Ow":
             interaction["parameters"] = [78.2, 3.166]
-    inputs = [source / name for name in ("h2o.json", "mbx.json", "start.json")]
+    mbx = json.loads((source / "mbx.json").read_text(encoding="utf-8"))
+    if dipole_tolerance is not None:
+        mbx["MBX"]["dipole_tolerance"] = dipole_tolerance
+    elif system["MBXGPUInductionMolecularPCG"]:
+        mbx["MBX"]["dipole_tolerance"] = 1e-22
+    inputs = [source / name for name in ("h2o.json", "start.json")]
     for item in inputs:
         if not item.is_file():
             raise FileNotFoundError(item)
     destination.mkdir(parents=True, exist_ok=False)
     for item in inputs:
         shutil.copy2(item, destination / item.name)
-    for name, contents in (("simulation.json", deck), ("force_field.json", ff)):
+    for name, contents in (("simulation.json", deck), ("force_field.json", ff), ("mbx.json", mbx)):
         (destination / name).write_text(json.dumps(contents, indent=2) + "\n", encoding="utf-8")
 
 
@@ -68,7 +80,8 @@ if __name__ == "__main__":
     parser.add_argument("--equilibration", type=int, default=1)
     parser.add_argument("--production", type=int, default=5)
     parser.add_argument("--disable", choices=SWITCHES, nargs="+", default=[], help="turn off the named features")
+    parser.add_argument("--dipole-tolerance", type=float, help="squared residual tolerance for the induced dipoles")
     args = parser.parse_args()
     if args.equilibration < 0 or args.production < 1:
         parser.error("equilibration must be nonnegative and production must be positive")
-    prepare(Path(__file__).resolve().parent, args.destination, args.equilibration, args.production, args.disable)
+    prepare(Path(__file__).resolve().parent, args.destination, args.equilibration, args.production, args.disable, args.dipole_tolerance)
