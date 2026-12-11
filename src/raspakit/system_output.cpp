@@ -1406,6 +1406,7 @@ nlohmann::json System::jsonSystemStatus() const
     if (mbxCBMCBlockLength) system["MBXCBMCBlockLength"] = *mbxCBMCBlockLength;
     system["MBXDelayedAcceptance"] = mbxDelayedAcceptance;
     system["MBXFlexibleWater"] = mbxFlexibleWater;
+    if (mbxFlexibleWater) system["MBXGPUFlexibleWaterElectrostatics"] = mbxGPUFlexibleWaterElectrostatics;
     system["mbxEnergy [K]"] = runningEnergies.mbxEnergy * Units::EnergyToKelvin;
   }
 

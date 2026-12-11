@@ -4113,7 +4113,21 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       };
       const bool flexibleWater = cacheOption("MBXFlexibleWater").value_or(false);
       if (flexibleWater && !useMBXCalculator) throw std::invalid_argument("MBXFlexibleWater requires UseMBX");
-      const bool useGPUPME = cacheOption("MBXUseGPUPME").value_or(false);
+      const auto flexibleElectrostatics = cacheOption("MBXGPUFlexibleWaterElectrostatics");
+      const bool gpuFlexibleWater = flexibleElectrostatics.value_or(false);
+      const bool useGPUPME = cacheOption("MBXUseGPUPME").value_or(gpuFlexibleWater);
+      if (gpuFlexibleWater && (!flexibleWater || !useGPUPME))
+        throw std::invalid_argument("MBXGPUFlexibleWaterElectrostatics requires MBXFlexibleWater and GPU PME.");
+      // Rigid-water sub-options configure different kernels, solver paths or cache invariants.
+      // The flexible route uses the current MBX charge surface and the native CG algorithm on CUDA.
+      if (gpuFlexibleWater)
+      {
+        for (const auto& [key, option] : value.items())
+          if (key.starts_with("MBXGPU") && key != "MBXGPUFlexibleWaterElectrostatics" &&
+              ((option.is_boolean() && option.get<bool>()) ||
+               (key == "MBXGPUInductionPollInterval" && option.is_number_integer() && option != 0)))
+            throw std::invalid_argument(key + " cannot be combined with MBXGPUFlexibleWaterElectrostatics.");
+      }
       if (useGPUPME && !useMBXCalculator) throw std::invalid_argument("MBXUseGPUPME requires UseMBX");
       // An MBX PME setting of this system replaces the value of the MBX settings file.
       const auto positiveNumberOption = [&](const char* name) -> std::optional<double>
@@ -4889,7 +4903,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                      jsonCreateNumberOfMolecules[systemId], jsonNumberOfBlocks, mc_moves_probabilities,
                      useMBXCalculator, mbxFilePath, writeEnergyLog, computeZeroLoadingHeatOfAdsorption,
                      cacheFrameworkField, reuseStateEnergy, cbmcBlockLength, reuseFrameworkSiteFields,
-                     blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater);
+                     blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater, gpuFlexibleWater);
         }
         // refused like every other input error (an exit ended the Python interpreter that read the input)
         else if (cif.error() == CIFReader::ParseError::invalidInput)
@@ -4961,7 +4975,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                    jsonComponents[systemId], jsonRestartFilePositions[systemId], jsonCreateNumberOfMolecules[systemId],
                    jsonNumberOfBlocks, mc_moves_probabilities, useMBXCalculator, mbxFilePath, writeEnergyLog,
                    computeZeroLoadingHeatOfAdsorption, cacheFrameworkField, reuseStateEnergy, cbmcBlockLength,
-                   reuseFrameworkSiteFields, blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater);
+                   reuseFrameworkSiteFields, blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater, gpuFlexibleWater);
       }
       else
       {
@@ -4970,6 +4984,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       }
       System& current = systems[systemId];
       auto& execution = current.mbxMCAcceleration;
+      if (flexibleElectrostatics)
+        execution.requested.emplace("MBXGPUFlexibleWaterElectrostatics", *flexibleElectrostatics);
       if (const auto device = cacheOption("MBXUseGPUPME")) execution.requested.emplace("MBXUseGPUPME", *device);
       const bool ordinaryMC = useMBXCalculator && simulationType == SimulationType::MonteCarlo;
       const bool rigidGuest = ordinaryMC && current.components.size() == 1 && current.components.front().rigid;
@@ -8298,6 +8314,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "MBXBlockDuringEquilibration",
     "MBXDelayedAcceptance",
     "MBXFlexibleWater",
+    "MBXGPUFlexibleWaterElectrostatics",
     "MBXMutualInduction",
     "PrintEnergyTerms",
     "WriteEnergyLog",

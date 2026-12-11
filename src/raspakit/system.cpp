@@ -115,13 +115,14 @@ System::System(ForceField forcefield, std::optional<SimulationBox> box, bool has
                std::optional<bool> cacheFrameworkField, std::optional<bool> reuseStateEnergy,
                std::optional<std::size_t> cbmcBlockLength, std::optional<bool> reuseFrameworkSiteFields,
                std::optional<bool> blockDuringEquilibration, bool useGPUPME, MBXSettingOverrides settingOverrides,
-               bool flexibleWater)
+               bool flexibleWater, bool gpuFlexibleWaterElectrostatics)
     : mbxCacheFrameworkField(cacheFrameworkField),
       mbxReuseStateEnergy(reuseStateEnergy),
       mbxCBMCBlockLength(cbmcBlockLength),
       mbxReuseFrameworkSiteFields(reuseFrameworkSiteFields),
       mbxBlockDuringEquilibration(blockDuringEquilibration),
       mbxUseGPUPME(useGPUPME),
+      mbxGPUFlexibleWaterElectrostatics(gpuFlexibleWaterElectrostatics),
       mbxFlexibleWater(flexibleWater),
       mbxSettingOverrides(settingOverrides),
       writeEnergyLog(enableEnergyLog),
@@ -1744,9 +1745,17 @@ void System::validateMBX() const
       throw std::runtime_error("Move 'HybridMC' with 'MBXMutualInduction' false needs the MBX sources that RASPA "
                                "prepares: it is unsupported with an installed MBX (MBX_ROOT)");
   }
-  if (mbxFlexibleWater && mbxUseGPUPME)
-    throw std::invalid_argument("MBXFlexibleWater uses native MBX electrostatics with geometry-dependent "
-                                "charges; set MBXUseGPUPME to false.");
+  if (mbxFlexibleWater && mbxUseGPUPME != mbxGPUFlexibleWaterElectrostatics)
+    throw std::invalid_argument("Use MBXGPUFlexibleWaterElectrostatics to select scalar GPU electrostatics "
+                                "for flexible MB-pol water; MBXUseGPUPME must agree when supplied.");
+  if (mbxGPUFlexibleWaterElectrostatics)
+  {
+    if (!mbxFlexibleWater || !mbxUseGPUPME)
+      throw std::invalid_argument("MBXGPUFlexibleWaterElectrostatics requires flexible water and CUDA PME.");
+    const char* full = std::getenv("MBX_GPU_ELECTROSTATICS");
+    if (!full || std::string_view(full) != "1")
+      throw std::invalid_argument("Set MBX_GPU_ELECTROSTATICS=1 when using MBXGPUFlexibleWaterElectrostatics.");
+  }
   if (mbxFlexibleWater && (framework || hasExternalField || tmmc.doTMMC || !mbxMutualInduction ||
                            mbxCBMCBlockLength.value_or(0) > 0 || mbxBlockGuestEwald.value_or(false)))
     throw std::invalid_argument("MBXFlexibleWater requires bulk water with mutual induction and fixed-N, "
@@ -1952,6 +1961,18 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   if (window.owner == this) window.clearState();
   const double oldMBXEnergy = mbxEnergy();
   result.mbxEnergy = mbxEnergy(component, replacedMolecule, trial, terms) - oldMBXEnergy;
+  if (mbxFlexibleWater && terms && replacedMolecule && trial.size() == 3)
+  {
+    const char* trace = std::getenv("RASPA_MBX_TRACE_FLEX_TRIALS");
+    if (trace && std::string_view(trace) == "1")
+      std::println(std::cerr, "FLEX_TRIAL {} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g} "
+                              "{:.17g} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g}",
+                   *replacedMolecule, result.potentialEnergy() * Units::EnergyToKCalPerMol,
+                   (*terms)[MBXEngine::PermanentElectrostatics], (*terms)[MBXEngine::InducedElectrostatics],
+                   trial[0].position.x, trial[0].position.y, trial[0].position.z,
+                   trial[1].position.x, trial[1].position.y, trial[1].position.z,
+                   trial[2].position.x, trial[2].position.y, trial[2].position.z);
+  }
   return result;
 }
 
@@ -2122,6 +2143,7 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
                                    .reuseSiteFields = mbxReuseFrameworkSiteFields.value_or(false),
                                    .reuseEnergies = reuseMBXEnergies(*this),
                                    .gpuPME = mbxUseGPUPME,
+                                   .gpuFlexibleWaterElectrostatics = mbxGPUFlexibleWaterElectrostatics,
                                    .localWaterClusters = mbxMCAcceleration.localWaterClusters,
                                    .gpuWaterTwoBody = mbxMCAcceleration.gpuWaterTwoBody,
                                    .gpuWaterTwoBodyRebuilds = mbxMCAcceleration.gpuWaterTwoBodyRebuilds,
@@ -2190,6 +2212,7 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
                              .reuseSiteFields = mbxReuseFrameworkSiteFields.value_or(false),
                              .reuseEnergies = reuseMBXEnergies(*this),
                              .gpuPME = mbxUseGPUPME,
+                             .gpuFlexibleWaterElectrostatics = mbxGPUFlexibleWaterElectrostatics,
                              .localWaterClusters = mbxMCAcceleration.localWaterClusters,
                              .gpuWaterTwoBody = mbxMCAcceleration.gpuWaterTwoBody,
                              .gpuWaterTwoBodyRebuilds = mbxMCAcceleration.gpuWaterTwoBodyRebuilds,
@@ -3739,7 +3762,9 @@ std::string System::writeMBXStatus() const
       "{}Pressure estimator: {}\n"
       "Current retained MBX guest energy: {: .6e} [{}]\n"
       "Bare-framework permanent electrostatics removed from MBX: {: .6e} [{}]\n\n",
-      mbxSettingsFilePath, settingOverrides, mbxUseGPUPME ? "CUDA (supported reciprocal terms)" : "CPU",
+      mbxSettingsFilePath, settingOverrides,
+      mbxGPUFlexibleWaterElectrostatics ? "CUDA (flexible-water permanent and induced energy; CPU gradients/virial)"
+                                       : (mbxUseGPUPME ? "CUDA (supported reciprocal terms)" : "CPU"),
       energyTermsDestination, widomEnergyTermsDestination, computeZeroLoadingHeatOfAdsorption ? "enabled" : "disabled",
       mbxDelayedAcceptance ? "delayed (classical force field first, MBX for the moves it accepts)"
                            : "single test on the MBX energy",
@@ -4233,6 +4258,7 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.mbxMCAcceleration.gpuCO2PairTensorReuse;
   archive << s.mbxMCAcceleration.gpuCO2PermanentPairReuse;
   archive << s.mbxFlexibleWater;
+  archive << s.mbxGPUFlexibleWaterElectrostatics;
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -4636,6 +4662,8 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
   }
   s.mbxFlexibleWater = false;
   if (versionNumber >= 20) archive >> s.mbxFlexibleWater;
+  s.mbxGPUFlexibleWaterElectrostatics = false;
+  if (versionNumber >= 21) archive >> s.mbxGPUFlexibleWaterElectrostatics;
   if (versionNumber >= 3) s.validateMBX();
   s.forceField.mbxGPUCBMCTrialGeometry = s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
   s.forceField.gpuFrameworkPairDifference = s.mbxMCAcceleration.gpuFrameworkPairDifference;

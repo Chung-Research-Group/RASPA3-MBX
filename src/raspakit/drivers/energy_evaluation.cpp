@@ -120,6 +120,8 @@ void EnergyEvaluation::run()
       systemOutput["mbxRawEnergyTerms [kcal/mol]"] = rawMBXTerms(mbxTerms, system.mbxDirectPolarization());
       systemOutput["mbxMutualInduction"] = system.mbxMutualInduction;
       systemOutput["MBXFlexibleWater"] = system.mbxFlexibleWater;
+      if (system.mbxFlexibleWater)
+        systemOutput["MBXGPUFlexibleWaterElectrostatics"] = system.mbxGPUFlexibleWaterElectrostatics;
       systemOutput["mbxEnergyConvention"] = system.mbxFlexibleWater
           ? "The MB-pol total includes the intramolecular one-body deformation energy."
           : "The raw MBX one-body (1B) term is reported here but excluded from the RASPA-MBX total energy.";

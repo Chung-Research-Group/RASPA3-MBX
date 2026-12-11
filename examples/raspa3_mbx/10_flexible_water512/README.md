@@ -6,6 +6,8 @@ Run `sh run.sh` in a copy of this directory with `RASPA3_EXECUTABLE` set to the 
 
 The `MBXFlexibleWater` system option selects classical nuclear Monte Carlo for flexible MB-pol. For a physical-time trajectory the MBX project also supplies LAMMPS inputs in `plugins/lammps/examples/512h2o`.
 
+For scalar GPU electrostatics, set `MBXGPUFlexibleWaterElectrostatics` and `MBXUseGPUPME` to `true` in the system entry and export `MBX_GPU_ELECTROSTATICS=1` before launching. Set `MBXLocalWaterClusters` to `true` for CPU updates of the affected dimers and trimers. The CUDA solver receives the site positions and charges of the current molecular geometry at each evaluation. It uses the native MBX initial iterate and convergence criterion for the induced dipoles. It supports up to 512 waters in an orthorhombic cell with sixth-order PME, standard MB-pol damping and CG mutual induction. Pressure sampling uses the native MBX gradients and virial. Use a coordinate restart to change electrostatics devices.
+
 The real-space, cluster, and PME parameters in this example follow the MBX 512-water LAMMPS input, with a dipole convergence tolerance of 1e-9. To check flexible energies against an installed MBX shared library, run from the RASPA3 repository root.
 
 ~~~sh

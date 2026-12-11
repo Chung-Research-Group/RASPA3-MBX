@@ -48,12 +48,15 @@ extern "C" __attribute__((weak)) int mbx_gpu_pme_set_pcg_poll_interval(int) noex
 extern "C" __attribute__((weak)) int mbx_gpu_pme_set_pcg_graph_reuse(int) noexcept;
 extern "C" __attribute__((weak)) int mbx_gpu_set_influence_layout(int) noexcept;
 extern "C" __attribute__((weak)) int mbx_gpu_set_water_damping_table(int) noexcept;
+extern "C" __attribute__((weak)) int mbx_gpu_water_set_native_cg(int) noexcept;
+static constexpr auto setNativeWaterCG = &mbx_gpu_water_set_native_cg;
 static constexpr auto setDamping = &mbx_gpu_set_water_damping_table;
 static constexpr auto setLayout = &mbx_gpu_set_influence_layout;
 static constexpr auto setGraphReuse = &mbx_gpu_pme_set_pcg_graph_reuse;
 static constexpr auto setIterationGraph = &mbx_gpu_pme_set_pcg_graph;
 static constexpr auto setPollInterval = &mbx_gpu_pme_set_pcg_poll_interval;
 #else
+static constexpr auto setNativeWaterCG = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setDamping = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setLayout = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setGraphReuse = static_cast<int (*)(int) noexcept>(nullptr);
@@ -212,6 +215,12 @@ struct GuestPMEScope
     if (!options.gpuPME) return;
     const auto full = std::getenv("MBX_GPU_ELECTROSTATICS");
     const bool fullCUDA = full && std::string_view(full) == "1";
+    if (options.gpuFlexibleWaterElectrostatics && (!fullCUDA || !setNativeWaterCG))
+    {
+      mbx_gpu_pme_set_enabled(previous);
+      throw std::invalid_argument(
+          "MBXGPUFlexibleWaterElectrostatics requires the CUDA companion with native water CG support.");
+    }
     if ((nativeCM590CG && fullCUDA && !setNativeCO2CG) ||
         (options.gpuCO2PairTensorReuse && (!nativeCM590CG || !fullCUDA || !setCO2PairReuse)) ||
         (options.gpuCO2PermanentPairReuse && (!options.gpuCO2PairTensorReuse || !setCO2PermanentReuse)) ||
@@ -269,6 +278,7 @@ struct GuestPMEScope
     }
     if (setMolecularPCG) savedPCG = setMolecularPCG(options.gpuInductionMolecularPCG);
     if (setOverlap) savedOverlap = setOverlap(options.gpuInductionStreamOverlap);
+    if (setNativeWaterCG) savedNativeWaterCG = setNativeWaterCG(options.gpuFlexibleWaterElectrostatics);
     if (setNativeCO2CG) savedNativeCO2CG = setNativeCO2CG(nativeCM590CG);
     if (setCO2PairReuse) savedCO2Pairs = setCO2PairReuse(options.gpuCO2PairTensorReuse);
     if (setCO2PermanentReuse) savedCO2Permanent = setCO2PermanentReuse(options.gpuCO2PermanentPairReuse);
@@ -288,6 +298,7 @@ struct GuestPMEScope
     if (savedOverlap) setOverlap(*savedOverlap);
     if (savedCO2Permanent.has_value()) setCO2PermanentReuse(*savedCO2Permanent);
     if (savedCO2Pairs.has_value()) setCO2PairReuse(*savedCO2Pairs);
+    if (savedNativeWaterCG.has_value()) setNativeWaterCG(*savedNativeWaterCG);
     if (savedNativeCO2CG.has_value()) setNativeCO2CG(*savedNativeCO2CG);
     if (savedESP.has_value()) setESP(*savedESP);
     if (savedDamping.has_value()) setDamping(*savedDamping);
@@ -306,7 +317,7 @@ struct GuestPMEScope
   GuestPMEScope& operator=(const GuestPMEScope&) = delete;
   std::optional<int> savedDamping;
   std::optional<int> savedLayout;
-  std::optional<int> savedESP, savedNativeCO2CG, savedCO2Pairs, savedCO2Permanent;
+  std::optional<int> savedESP, savedNativeWaterCG, savedNativeCO2CG, savedCO2Pairs, savedCO2Permanent;
   int previous;
 };
 #endif
@@ -1276,6 +1287,22 @@ std::array<double, 2> MBXEngine::guestEwaldEndpoint(const Configuration& configu
 
 namespace
 {
+// The prepared CUDA water kernel increments this thread-local count only after a full
+// mutual-induction solve. Ordinary reciprocal PME calls also increment the generic GPU
+// counter and cannot distinguish a CPU real-space/induction fallback.
+unsigned long long fullWaterSolveCount()
+{
+#if defined(BUILD_MBX_GPU_PME) && defined(MBX_HAS_RASPA_MC_ELECTROSTATICS) && defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
+  if (mbx_gpu_full_scf_counters)
+  {
+    unsigned long long calls{}, iterations{};
+    mbx_gpu_full_scf_counters(&calls, &iterations);
+    return calls;
+  }
+#endif
+  throw std::runtime_error("MBXGPUFlexibleWaterElectrostatics requires the full CUDA MBX companion with SCF counters.");
+}
+
 struct EvaluationMeasurement
 {
   using Clock = std::chrono::steady_clock;
@@ -1387,6 +1414,10 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     throw std::invalid_argument("The selected dispersion option requires MBX prepared with the local dispersion hooks");
 #endif
   synchronize(*this, settings, host, options.gpuPME);
+  if (options.gpuFlexibleWaterElectrostatics &&
+      (!options.gpuPME || !host.charges.empty() || configuration.runs.size() != 1 ||
+       configuration.runs.front().monomer != "h2o" || configuration.xyz.size() > 512 * 9))
+    throw std::invalid_argument("MBXGPUFlexibleWaterElectrostatics supports up to 512 bulk MB-pol waters.");
   const bool localWater = options.localWaterClusters.value_or(raspa_water_clusters::requested()) &&
                           host.charges.empty() && configuration.runs.size() == 1 &&
                           configuration.runs.front().monomer == "h2o" &&
@@ -1524,9 +1555,14 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     const auto overlapBefore = overlap ? overlapCalls() : 0;
     const auto guessBefore = guess ? guessCalls() : 0;
 #endif
+    const bool requireWaterSolve = options.gpuFlexibleWaterElectrostatics && !options.withoutInduction;
+    const auto waterSolvesBefore = requireWaterSolve ? fullWaterSolveCount() : 0;
     const FrameworkRequest request{options.reuseSiteFields, systemAtFault};
     terms = evaluate(*this, slot, bareHostEnergy, {}, nullptr, options.guestEwaldPermanent,
                      hostMode == Slot::HostMode::Field && gpuFramework ? &request : nullptr);
+    if (requireWaterSolve && fullWaterSolveCount() - waterSolvesBefore != 1)
+      throw std::runtime_error("Flexible-water scalar energy did not execute the full CUDA induction solve. "
+                               "Check CG, sixth-order PME, the orthorhombic cell, real-space cutoff, and GPU memory.");
     if (options.guestEwaldPermanent) ++statistics.guestEwaldSkipped;
     if (hostMode == Slot::HostMode::Field)
       hostContribution = 2.0 * slot.system.GetPermanentElectrostaticEnergyExternalFieldContribution();
@@ -1576,6 +1612,12 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
     if (performanceTracking) ++statistics.perfEmptyGradient;
     return {};
   }
+#ifdef BUILD_MBX_GPU_PME
+  // Flexible water uses MBX charge derivatives and virtual-site forces for its molecular virial.
+  // Also disable the generic reciprocal PME hook until the complete native gradient call returns.
+  std::optional<GuestPMEScope> cpuGradient;
+  if (includeOneBody) cpuGradient.emplace(MBXEngine::Options{}, false);
+#endif
   // the memo holds energies only, and this evaluation is on the CPU: what is remembered stays as it is
   synchronize(*this, settings, host, gpuPME);
   if (!host.charges.empty() && !bareHost) bareHost = evaluateBareHost(this->settings, this->host, true);

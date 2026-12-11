@@ -83,6 +83,13 @@ void runSimulation(InputReader& inputReader)
         const auto& options = acceleration[i];
         if (system.mbxFlexibleWater != options.flexibleWater)
           throw std::runtime_error("MBXFlexibleWater differs from the binary restart; use a coordinate restart to change the model");
+        if (const auto selected = options.mc.requested.find("MBXGPUFlexibleWaterElectrostatics");
+            selected != options.mc.requested.end() && selected->second != system.mbxGPUFlexibleWaterElectrostatics)
+          throw std::runtime_error("Changing MBXGPUFlexibleWaterElectrostatics requires a coordinate restart.");
+        if (system.mbxGPUFlexibleWaterElectrostatics && options.mc.requested.contains("MBXUseGPUPME") &&
+            !options.useGPUPME)
+          throw std::runtime_error("This flexible-water binary restart uses GPU electrostatics; use a "
+                                   "coordinate restart to change devices.");
         const bool storedPCG = system.mbxMCAcceleration.gpuInductionMolecularPCG;
         const bool nativeCM590CG = !storedPCG && system.framework && system.framework->rigid &&
                                    system.components.size() == 1 && system.components.front().rigid &&
@@ -105,7 +112,7 @@ void runSimulation(InputReader& inputReader)
         // Retained energies, pending block endpoints and accumulated statistics all use the archived solver.
         // Continue on the archived device when the solver or cluster options were active and the input omits it.
         if (options.mc.requested.contains("MBXUseGPUPME") ||
-            !(storedPCG || storedWaterCache || storedCO2Cache || storedBufferedCBMC ||
+            !(system.mbxGPUFlexibleWaterElectrostatics || storedPCG || storedWaterCache || storedCO2Cache || storedBufferedCBMC ||
               savedPairOptions.gpuAcceptedDimerCache || savedPairOptions.gpuInductionStreamOverlap ||
               savedPairOptions.gpuCO2ESP || savedPairOptions.gpuCO2PairTensorReuse ||
               savedPairOptions.gpuWaterDampingTable || savedPairOptions.gpuPrelayoutInfluence ||

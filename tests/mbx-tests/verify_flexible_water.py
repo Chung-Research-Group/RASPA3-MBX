@@ -36,7 +36,7 @@ def close(actual, expected):
         raise AssertionError(f"{actual:.12g} != {expected:.12g} kcal/mol")
 
 
-def native_mbx(lib, coordinates, lengths, settings):
+def native_mbx(lib, coordinates, lengths, settings, separate_electrostatics=False):
     """Independent native CPU MBX C API, with no calls through RASPA."""
     real = ct.c_double
     integer = ct.c_int
@@ -68,17 +68,27 @@ def native_mbx(lib, coordinates, lengths, settings):
         parts = [real() for _ in range(7)]
         lib.get_energy_decomp_pbc_(xyz, ct.byref(integer(natoms)), box, *(ct.byref(v) for v in parts))
         close(sum(v.value for v in parts), total.value)
+        if separate_electrostatics:
+            split = lib.get_electrostatic_energy_decomp_pbc_
+            split.argtypes = [dp, ip, dp, dp, dp]
+            split.restype = None
+            permanent, induced = real(), real()
+            split(xyz, ct.byref(integer(natoms)), box, ct.byref(permanent), ct.byref(induced))
+            close(permanent.value + induced.value, parts[-1].value)
+            return total.value, parts[0].value, permanent.value, induced.value
         return total.value, parts[0].value
     finally:
         lib.finalize_system_()
 
 
-def run(binary, case, coordinates, simulation_type):
+def run(binary, case, coordinates, simulation_type, gpu=False):
     case.mkdir()
     for file in ("h2o.json", "force_field.json", "mbx.json"):
         shutil.copyfile(EXAMPLE / file, case / file)
     deck = read(EXAMPLE / "simulation.json")
     deck["SimulationType"] = simulation_type
+    if gpu:
+        deck["Systems"][0].update(MBXGPUFlexibleWaterElectrostatics=True, MBXUseGPUPME=True, MBXLocalWaterClusters=True)
     deck.update(NumberOfEquilibrationCycles=0, NumberOfProductionCycles=40, WriteRestartEvery=40)
     deck["Components"][0].update(TranslationProbability=0.0, RotationProbability=0.0)
     if simulation_type == "MonteCarlo":
@@ -86,6 +96,7 @@ def run(binary, case, coordinates, simulation_type):
     write(case / "start.json", {"h2o": coordinates})
     write(case / "simulation.json", deck)
     env = dict(os.environ, RASPA_DIR=str(case), OMP_NUM_THREADS="1")
+    env["MBX_GPU_ELECTROSTATICS"] = "1" if gpu else "0"
     if simulation_type == "MonteCarlo":
         env["RASPA_MBX_STEPS_PER_CYCLE"] = "1"
     with (case / "run.log").open("w") as log:
@@ -154,7 +165,9 @@ def check_accepted_step(chain, start, lib, lengths, settings):
     return first
 
 
-def exercise(binary, library, root):
+def exercise(binary, library, root, gpu=False):
+    # RASPA subprocesses select the tested device; this process is the independent CPU reference.
+    os.environ["MBX_GPU_ELECTROSTATICS"] = "0"
     lib = ct.CDLL(str(library)) if library else None
     settings = EXAMPLE / "mbx.json"
     lengths = read(EXAMPLE / "simulation.json")["Systems"][0]["BoxLengths"]
@@ -168,13 +181,20 @@ def exercise(binary, library, root):
     energies = {}
     for label, length, angle in cases:
         coords = water([6.5, 8.0, 8.0], length, angle) + neighbor
-        report = run(binary, root / label, coords, "EnergyEvaluation")
+        report = run(binary, root / label, coords, "EnergyEvaluation", gpu)
         terms = report["mbxRawEnergyTerms [kcal/mol]"]
         total = report["energy"]["Total potential energy [K]"] * KELVIN_TO_KCAL
         close(total, sum(terms[key] for key in TERMS))
         energies[label] = {"total": total, "oneBody": terms[TERMS[0]]}
         if lib:
-            full, one = native_mbx(lib, coords, lengths, settings)
+            reference = native_mbx(lib, coords, lengths, settings, separate_electrostatics=gpu)
+            full, one = reference[:2]
+            if gpu:
+                permanent, induced = reference[2:]
+                close(terms[TERMS[-2]], permanent)
+                close(terms[TERMS[-1]], induced)
+                energies[label]["permanentResidual"] = terms[TERMS[-2]] - permanent
+                energies[label]["inducedResidual"] = terms[TERMS[-1]] - induced
             close(total, full)
             close(terms[TERMS[0]], one)
             energies[label].update(
@@ -190,7 +210,7 @@ def exercise(binary, library, root):
         close(fwd, -rev)
         energies[label].update(deltaForward=fwd, deltaReverse=rev)
     start = water([6.5, 8.0, 8.0], 0.958, 104.52) + neighbor
-    report = run(binary, root / "chain", start, "MonteCarlo")
+    report = run(binary, root / "chain", start, "MonteCarlo", gpu)
     stats = report["MCMoveStatistics"]["system"]["h2o"]["Bead displacement"]
     accepted = sum(stats["accepted"]) if isinstance(stats["accepted"], list) else stats["accepted"]
     assert 0 < accepted < stats["all"], stats
@@ -201,7 +221,7 @@ def exercise(binary, library, root):
     assert any(abs(angle - 104.52) > 0.01 for _, _, angle in geometries), geometries
     total = report["runningEnergies"]["Total potential energy [K]"] * KELVIN_TO_KCAL
     close(total, report["recomputedEnergies"]["Total potential energy [K]"] * KELVIN_TO_KCAL)
-    restart = run(binary, root / "reread", final, "EnergyEvaluation")
+    restart = run(binary, root / "reread", final, "EnergyEvaluation", gpu)
     close(total, restart["energy"]["Total potential energy [K]"] * KELVIN_TO_KCAL)
     if lib:
         full, one = native_mbx(lib, final, lengths, settings)
@@ -227,6 +247,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--library", type=Path, help="also compare to a native MBX shared library")
+    parser.add_argument("--gpu", action="store_true", help="exercise flexible scalar CUDA electrostatics")
     parser.add_argument("--output", type=Path, help="new directory for replay inputs and results")
     args = parser.parse_args()
     binary = args.binary.resolve()
@@ -234,7 +255,7 @@ if __name__ == "__main__":
     if args.output:
         root = args.output.resolve()
         root.mkdir(parents=True, exist_ok=False)
-        exercise(binary, library, root)
+        exercise(binary, library, root, args.gpu)
     else:
         with tempfile.TemporaryDirectory() as temp:
-            exercise(binary, library, Path(temp))
+            exercise(binary, library, Path(temp), args.gpu)

@@ -100,6 +100,7 @@ export struct MBXEngine
     /// Evaluate the particle-mesh Ewald of the electrostatics of the molecules on the GPU. This needs an MBX with
     /// the CUDA extension of mbx/gpu-pme (BUILD_MBX_GPU_PME); an evaluation with gradients stays on the CPU.
     bool gpuPME{false};
+    bool gpuFlexibleWaterElectrostatics{};  ///< Require a full CUDA scalar solve using current MBX water sites and charges.
     std::optional<bool> localWaterClusters;
     bool gpuWaterTwoBody{};
     bool gpuWaterTwoBodyRebuilds{};
@@ -141,7 +142,7 @@ export struct MBXEngine
     std::optional<bool> gpuCO2SplineReuse;
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
-    using LocalEnergyModes = std::array<bool, 38>;
+    using LocalEnergyModes = std::array<bool, 39>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -181,7 +182,8 @@ export struct MBXEngine
                         gpuFusedDimerRows,
                         localMonomerEnergy,
                         gpuWaterPairTensorReuse,
-                        gpuInductionBatchedChecks};
+                        gpuInductionBatchedChecks,
+                        gpuFlexibleWaterElectrostatics};
     }
   };
 
