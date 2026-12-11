@@ -6687,7 +6687,10 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
   for (System& system : systems)
   {
     system.printMoveStatistics = printMoveStatistics;
-    system.checkMinimumImageCutOffs();
+    // A minimization restart can supply the boundary. Its placeholder cell may contain an isolated cluster.
+    if (!(restartFromBinary && simulationType == SimulationType::Minimization && system.usesMBX() &&
+          !system.mbxMinimizationBoundarySpecified))
+      system.checkMinimumImageCutOffs();
   }
 
   // for (std::size_t i = 0uz; i < systems.size(); ++i)

@@ -31,6 +31,26 @@ def main():
             card.write_text(json.dumps(config))
         subprocess.run([str(executable)], cwd=work, check=True, env={**os.environ, "OMP_NUM_THREADS": "1"})
         result = json.loads((work / "output/minimization.s0.json").read_text())
+        if not args.gpu_trimer:
+            # The 24 Å placeholder would violate the periodic cut-off for this isolated cluster.
+            # Reading the archive must restore its boundary before checking minimum images.
+            resumed = work / "resumed"
+            resumed.mkdir()
+            for path in work.glob("*.json"):
+                shutil.copy2(path, resumed)
+            shutil.copy2(work / "restart_data.bin", resumed / "input.bin")
+            card = resumed / "simulation.json"
+            config = json.loads(card.read_text())
+            del config["Systems"][0]["MBXMinimizationBoundary"]
+            config.update(RestartFromBinaryFile=True, BinaryRestartFileName="input.bin")
+            card.write_text(json.dumps(config))
+            subprocess.run([str(executable)], cwd=resumed, check=True, env={**os.environ, "OMP_NUM_THREADS": "1"})
+            replay = json.loads((resumed / "output/minimization.s0.json").read_text())
+            if replay["mbx"]["boundary"] != "Cluster" or replay["atomPositions"] != result["atomPositions"]:
+                raise AssertionError("The binary continuation did not retain the isolated minimum")
+            if not math.isclose(replay["mbx"]["energyKcalPerMol"], result["mbx"]["energyKcalPerMol"],
+                                rel_tol=0, abs_tol=1e-9):
+                raise AssertionError("The binary continuation changed the energy of the isolated minimum")
     mbx = result["mbx"]
     calls = mbx["gpuWaterTrimerEnergyGradientCalls"]
     if args.gpu_trimer:

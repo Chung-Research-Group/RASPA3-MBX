@@ -450,6 +450,8 @@ void runSimulation(InputReader& inputReader)
       {
         readBinaryRestartFile(minimization, inputReader.restartFromBinaryFileName);
         applyInputDevices(minimization.systems);
+        for (const System& system : minimization.systems)
+          if (system.usesMBX()) system.checkMinimumImageCutOffs();
       }
       minimization.run();
       break;
