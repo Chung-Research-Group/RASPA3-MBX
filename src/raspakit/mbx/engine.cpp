@@ -1527,7 +1527,6 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
   {
     Slot& slot = acquire(*this, configuration, hostMode, options.withoutInduction);
     slot.localWaterEligible = localWater && facts.builtInDatabase && raspa_water_clusters::supported(slot.system);
-    slot.gpuWaterTrimers = options.gpuWaterTrimers;
     slot.waterTrimerIncidentList = options.waterTrimerIncidentList;
     slot.gpuWaterTrimerParallelPIP = options.gpuWaterTrimerParallelPIP;
     slot.gpuPackedTermResults = options.gpuPackedTermResults;
@@ -1537,6 +1536,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
                            configuration.runs.size() == 1 && configuration.runs.front().monomer == "h2o" &&
                            configuration.runs.front().siteNames.size() == 3 &&
                            raspa_water_clusters::supported(slot.system);
+    slot.gpuWaterTrimers = options.gpuWaterTrimers && (slot.useWaterTrimers || !options.allowNativeWaterClusters);
     if (slot.gpuWaterTrimers && (!slot.useWaterTrimers || !raspa_water_clusters::gpuWaterTrimerAvailable()))
       throw std::invalid_argument("MBXGPUWaterTrimers requires the MB-pol water trimer CUDA companion");
     const bool homogeneousTriatomic =
@@ -1584,8 +1584,9 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     if (options.flexibleWater && options.gpuLocalRealDispersion) slot.dispersionMode += 2;
     slot.profileDispersion = options.profileRealDispersion;
     if ((slot.useCO2Clusters || slot.useGPUCO2Trimers) && !co2Clusters) co2Clusters = std::make_unique<CO2Clusters>();
-    slot.gpuWaterTwoBody = options.gpuWaterTwoBody;
-    slot.gpuWaterTwoBodyRebuilds = options.gpuWaterTwoBodyRebuilds;
+    const bool requestWaterDimers = slot.localWaterEligible || !options.allowNativeWaterClusters;
+    slot.gpuWaterTwoBody = options.gpuWaterTwoBody && requestWaterDimers;
+    slot.gpuWaterTwoBodyRebuilds = options.gpuWaterTwoBodyRebuilds && requestWaterDimers;
     if ((slot.gpuWaterTwoBody || slot.gpuWaterTwoBodyRebuilds) &&
         (!slot.localWaterEligible || !raspa_water_clusters::gpuDimerEnergies))
       throw std::invalid_argument(

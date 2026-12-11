@@ -10,10 +10,14 @@ import tempfile
 from verify_flexible_water import EXAMPLE, read, water, write
 
 
-def run_case(binary, folder, cell, coords, gpu, *, mc=False, checkpoint=None):
+def run_case(binary, folder, cell, coords, gpu, *, mc=False, checkpoint=None, mbx_overrides=None):
     folder.mkdir()
     for name in ("h2o.json", "force_field.json", "mbx.json"):
         shutil.copyfile(EXAMPLE / name, folder / name)
+    if mbx_overrides:
+        settings = read(folder / "mbx.json")
+        settings["MBX"].update(mbx_overrides)
+        write(folder / "mbx.json", settings)
     deck = read(EXAMPLE / "simulation.json")
     deck["SimulationType"] = "MonteCarlo" if mc else "EnergyEvaluation"
     deck["Systems"][0].update(BoxLengths=cell, MBXGPUFlexibleWaterPressureVirial=gpu)

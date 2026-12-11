@@ -128,6 +128,7 @@ export struct MBXEngine
     bool gpuInductionGraph{};
     int gpuInductionPollInterval{};
     bool gpuWaterTrimers{};
+    bool allowNativeWaterClusters{};  ///< Pressure probes may use native polynomials for a nonstandard MBX model.
     bool gpuCO2ESP{};
     bool gpuCO2PairTensorReuse{};
     bool gpuCO2PermanentPairReuse{};
@@ -144,7 +145,7 @@ export struct MBXEngine
     std::optional<bool> gpuCO2SplineReuse;
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
-    using LocalEnergyModes = std::array<bool, 40>;
+    using LocalEnergyModes = std::array<bool, 41>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -186,7 +187,8 @@ export struct MBXEngine
                         gpuWaterPairTensorReuse,
                         gpuInductionBatchedChecks,
                         gpuFlexibleWaterElectrostatics,
-                        flexibleWater};
+                        flexibleWater,
+                        allowNativeWaterClusters};
     }
   };
 
