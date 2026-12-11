@@ -44,9 +44,22 @@ def check_restart(binary, root, box, coords, gpu):
     resumed = root / (stem + "-resumed")
     initial = run_case(binary, start, box, coords, gpu, mc=True)
     replay = run_case(binary, resumed, box, coords, gpu, mc=True, checkpoint=start / "restart_data.bin")
+    initial_restart, = (start / "output").glob("restart*.json")
+    resumed_restart, = (resumed / "output").glob("restart*.json")
+    assert read(initial_restart) == read(resumed_restart), stem
+    assert initial["output"]["MCMoveStatistics"] == replay["output"]["MCMoveStatistics"], stem
     expected = initial["properties"]["averagePressure"]
     actual = replay["properties"]["averagePressure"]
-    assert expected == actual, (expected, actual)
+    # The sums restored from the checkpoint are exact. Re-evaluating the last two
+    # finite differences can move the last few bits of the mean/CI (Pa).
+    def same_pressure(a, b):
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(same_pressure(a[k], b[k]) for k in a)
+        if isinstance(a, list):
+            return len(a) == len(b) and all(same_pressure(x, y) for x, y in zip(a, b))
+        return math.isclose(a, b, rel_tol=0.0, abs_tol=1.e-4)
+
+    assert same_pressure(expected, actual), (expected, actual)
     assert ("averagePressureTensor" in actual) == (not gpu), actual
     if gpu:
         assert math.isfinite(actual["isotropicPressure [Pa]"]["mean"]), actual
@@ -55,7 +68,7 @@ def check_restart(binary, root, box, coords, gpu):
 
 
 def exercise(binary, root):
-    # At Lx = 25.6 Å, a 2.5/Å grid changes from 63 to 64 on crossing the endpoint.
+    # At Lx = 25.6 angstrom, a 2.5/angstrom grid crosses the 63-to-64 boundary.
     # An off-centre, bent/stretched dimer also tests that only molecular centers are scaled.
     configs = [([24.92] * 3, 0.981, 111.0), ([25.6, 26.1, 25.2], 1.011, 100.0)]
     rows = []
