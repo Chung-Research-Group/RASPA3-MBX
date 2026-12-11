@@ -1405,6 +1405,7 @@ nlohmann::json System::jsonSystemStatus() const
     if (mbxReuseFrameworkSiteFields) system["MBXReuseFrameworkSiteFields"] = *mbxReuseFrameworkSiteFields;
     if (mbxCBMCBlockLength) system["MBXCBMCBlockLength"] = *mbxCBMCBlockLength;
     system["MBXDelayedAcceptance"] = mbxDelayedAcceptance;
+    system["MBXVolumeDelayedAcceptance"] = mbxDelayedAcceptance && mbxVolumeDelayedAcceptance.value_or(false);
     system["mbxEnergy [K]"] = runningEnergies.mbxEnergy * Units::EnergyToKelvin;
   }
 

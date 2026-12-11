@@ -109,8 +109,10 @@ void gatherNeighbourhood(const GrowContext& context, Interactions::Neighbourhood
 
 /// Independent external energies of several placements of the same rigid sites. Every set has
 /// the same atom types and coupling attributes in the same order. A retrace pins set zero.
-[[nodiscard]] std::optional<RunningEnergy> gpuFrameworkDifference(const GrowContext& context, const Component& component,
-    std::span<const Atom> oldSites, std::span<const Atom> newSites) noexcept;
+[[nodiscard]] std::optional<RunningEnergy> gpuFrameworkDifference(const GrowContext &context,
+                                                                  const Component &component,
+                                                                  std::span<const Atom> oldSites,
+                                                                  std::span<const Atom> newSites) noexcept;
 
 [[nodiscard]] std::vector<std::optional<RunningEnergy>> rigidCO2TrialEnergies(
     const GrowContext &context, const Component &component, std::span<const std::span<const Atom>> sets,

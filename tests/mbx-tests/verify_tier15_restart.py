@@ -22,7 +22,7 @@ def check(binary, root):
            "MBXGPUInductionGraph": True, "MBXGPUInductionPollInterval": 2}
     compare(binary, root, "h2o", {**pme, "MBXWaterTrimerCache": True, "MBXGPUWaterTrimers": True},
             ("MBXWaterTrimerIncidentList", "MBXGPUWaterTrimerParallelPIP", "MBXLocalMonomerEnergy",
-             "MBXGPUFusedDimerRows"))
+             "MBXGPUFusedDimerRows", "MBXGPUPackedTermResults"))
     compare(binary, root, "co2", {**pme, "MBXGPUCBMCTrialEnergies": True},
             ("MBXGPUInductionGraphReuse", "MBXGPUFrameworkPairDifference", "MBXGPUCBMCReusePacking",
              "MBXGPUCBMCTrialGeometry", "MBXGPUFusedDimerRows", "MBXLocalMonomerEnergy"))

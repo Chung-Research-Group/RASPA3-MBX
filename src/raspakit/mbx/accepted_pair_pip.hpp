@@ -65,6 +65,7 @@ struct State
   long double precise{}, magnitude{};
   double errorBound{};
   int slot{-1};
+  unsigned depth{};  ///< Single-molecule updates since the last full evaluation.
 };
 inline std::vector<int> pairs(bblock::System& system, const std::vector<double>& xyz, int added, bool local,
                               double cutoff, const std::vector<double>& cell, const std::vector<double>& inverse)
@@ -219,7 +220,11 @@ class Cache
         ++hits;
         return states_.front().total;
       }
-      if (parent == states_.end())
+      // The state with the least accumulated error: of a refused trial and the state it was made from, both one
+      // molecule away (a second trial of that molecule), the state, which then is not dropped for the trials.
+      // (the error is zero where the pairs are summed anew: the depth then tells the two apart)
+      if (parent == states_.end() || it->errorBound < parent->errorBound ||
+          (it->errorBound == parent->errorBound && it->depth < parent->depth))
       {
         parent = it;
         removed = change->removed == none ? -1 : static_cast<int>(change->removed);
@@ -240,6 +245,7 @@ class Cache
     {
       std::rotate(states_.begin(), parent, parent + 1);
       parent = states_.begin();
+      trial.depth = parent->depth + 1;
     }
     if ((linear || deviceList) && local)
     {

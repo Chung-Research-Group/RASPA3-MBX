@@ -1,8 +1,8 @@
 module;
 #include <cstdio>
 #include <cstdlib>
-#include "raspa27_profile.hpp"
 
+#include "raspa27_profile.hpp"
 
 module system;
 
@@ -1838,7 +1838,7 @@ struct PinnedMBXTrial
 };
 
 thread_local PinnedMBXTrial pinnedMBXTrial;
-}
+}  // namespace
 
 bool System::beginMBXTrialWindow() const
 {
@@ -1849,15 +1849,17 @@ bool System::beginMBXTrialWindow() const
       (components[0].name != "co2" && components[0].name != "co2cm590" && components[0].name != "h2o") ||
       pinnedMBXTrial.owner)
     return false;
-  // Molecular moves can share the current cell. Isotropic volume moves close
-  // the window before changing the cell and reopen it after the decision.
+  // Isotropic volume moves release the molecular trial window before changing the cell
+  // and reopen it with the accepted or restored cell after the decision.
   for (std::size_t i = 0; i < std::to_underlying(Move::Types::Count); ++i)
   {
     const auto move = static_cast<Move::Types>(i);
     if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::ReinsertionCBMC ||
-        move == Move::Types::Swap || move == Move::Types::SwapCBMC || move == Move::Types::VolumeChange) continue;
+        move == Move::Types::Swap || move == Move::Types::SwapCBMC || move == Move::Types::VolumeChange)
+      continue;
     if (components.front().mc_moves_probabilities.getProbability(move) > 0.0 ||
-        mc_moves_probabilities.getProbability(move) > 0.0) return false;
+        mc_moves_probabilities.getProbability(move) > 0.0)
+      return false;
   }
   pinnedMBXTrial.host = mbxHost();
   pinnedMBXTrial.clearState();
@@ -1908,9 +1910,9 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
     std::copy_n(xyz, 9, saved.begin());
     for (std::size_t i = 0; i < 3; ++i)
     {
-      window.candidate[3*i] = trial[i].position.x;
-      window.candidate[3*i+1] = trial[i].position.y;
-      window.candidate[3*i+2] = trial[i].position.z;
+      window.candidate[3 * i] = trial[i].position.x;
+      window.candidate[3 * i + 1] = trial[i].position.y;
+      window.candidate[3 * i + 2] = trial[i].position.z;
     }
     std::copy(window.candidate.begin(), window.candidate.end(), xyz);
     try
@@ -2211,8 +2213,10 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
   std::optional<MBXEngine::Host> freshHost;
   std::optional<MBXEngine::Configuration> freshConfiguration;
   const auto& host = preparedHost ? *preparedHost : freshHost.emplace(mbxHost());
-  const auto& next = prepared ? *prepared : freshConfiguration.emplace(
-      mbxConfiguration(spanOfMoleculeAtoms(), component, replacedMolecule, trial));
+  const auto& next =
+      prepared
+          ? *prepared
+          : freshConfiguration.emplace(mbxConfiguration(spanOfMoleculeAtoms(), component, replacedMolecule, trial));
   if (mbxBlockGuestEwaldActive && !directPolarizationOnly)
   {
     // The rigid template determines the MB-pol charges, including when the live molecule coordinates have not changed.
@@ -2293,7 +2297,7 @@ bool System::acceptMBX(RandomNumber& random, Move::Types move, std::size_t compo
                        RunningEnergy& energyDifference, std::array<double, 7>* terms, double* acceptanceProbability)
 {
   if (!usesMBX() || mbxSingleTest(move, component)) return true;
-  if(raspa27_da) raspa27_da(2);
+  if (raspa27_da) raspa27_da(2);
   Raspa27Scope p27_correction("DA2_evaluation");
 
   const RunningEnergy sampledDifference =
@@ -2301,7 +2305,8 @@ bool System::acceptMBX(RandomNumber& random, Move::Types move, std::size_t compo
                       [&] { return mbxTrialDifference(component, replacedMolecule, trial, shortRange, terms); });
 
   if (raspa27_active && raspa27_active() && std::getenv("RASPA28_DA_TRACE"))
-    std::fprintf(stderr,"R28_DA %d %.17g\n",static_cast<int>(move),(sampledDifference.potentialEnergy()-classicalEnergyDifference)*Units::EnergyToKCalPerMol);
+    std::fprintf(stderr, "R28_DA %d %.17g\n", static_cast<int>(move),
+                 (sampledDifference.potentialEnergy() - classicalEnergyDifference) * Units::EnergyToKCalPerMol);
   // the classical test accepted on exp(-beta dU_classical); this one makes the product exact for dU_sampled
   const double probability =
       MC_Moves::boundedExp(-beta * (sampledDifference.potentialEnergy() - classicalEnergyDifference));
@@ -3720,14 +3725,16 @@ std::string System::writeMBXStatus() const
       "Bare-framework permanent electrostatics removed from MBX: {: .6e} [{}]\n\n",
       mbxSettingsFilePath, settingOverrides, mbxUseGPUPME ? "CUDA (supported reciprocal terms)" : "CPU",
       energyTermsDestination, widomEnergyTermsDestination, computeZeroLoadingHeatOfAdsorption ? "enabled" : "disabled",
-      mbxDelayedAcceptance ? "delayed (classical force field first, MBX for the moves it accepts)"
+      mbxDelayedAcceptance ? (mbxVolumeDelayedAcceptance.value_or(false)
+                                  ? "delayed for molecular and isotropic volume moves"
+                                  : "delayed for molecular moves; single MBX test for volume moves")
                            : "single test on the MBX energy",
       mbxMutualInduction ? "full (the induced dipoles polarize each other; solved iteratively)"
                          : "direct polarization only (MBXMutualInduction false): the dipoles follow the field of "
                            "the permanent charges, without mutual induction. NOT the full MBX potential",
-      mbxPressureEstimator() + ".",
-      runningEnergies.mbxEnergy * Units::EnergyToKelvin, Units::displayedUnitOfEnergyString,
-      frameworkPermanentInternal * Units::EnergyToKelvin, Units::displayedUnitOfEnergyString);
+      mbxPressureEstimator() + ".", runningEnergies.mbxEnergy * Units::EnergyToKelvin,
+      Units::displayedUnitOfEnergyString, frameworkPermanentInternal * Units::EnergyToKelvin,
+      Units::displayedUnitOfEnergyString);
 }
 
 void System::configureEnergyTermsLog(std::string filePath, bool append)
@@ -4196,8 +4203,7 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   // v14 experimental binaries assigned incompatible meanings to this legacy bit.
   archive << false;
   archive << s.mbxMCAcceleration.gpuPackedTermResults;
-  // Match the public v17 layout. On this branch volume moves follow the global DA setting.
-  archive << std::optional<bool>{true};
+  archive << s.mbxVolumeDelayedAcceptance;
   archive << s.mbxMCAcceleration.gpuCO2ESP;
   archive << s.mbxMCAcceleration.gpuPrelayoutInfluence;
   archive << s.mbxMCAcceleration.gpuWaterDampingTable;
@@ -4576,25 +4582,10 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, System& s)
     archive >> reservedLegacyExperimentalFlag;
   }
   if (versionNumber >= 15) archive >> s.mbxMCAcceleration.gpuPackedTermResults;
+  s.mbxVolumeDelayedAcceptance.reset();
+  if (versionNumber >= 16) archive >> s.mbxVolumeDelayedAcceptance;
   s.mbxMCAcceleration.gpuCO2ESP = false;
-  if (versionNumber == 16)
-  {
-    // The laboratory v16 experiment stored ESP and its device-side polling interval.
-    int archivedPollingInterval{};
-    archive >> s.mbxMCAcceleration.gpuCO2ESP;
-    archive >> archivedPollingInterval;
-  }
-  if (versionNumber >= 17)
-  {
-    std::optional<bool> volumeDelayedAcceptance;
-    archive >> volumeDelayedAcceptance;
-    if (s.mbxDelayedAcceptance && !volumeDelayedAcceptance.value_or(false) &&
-        s.mc_moves_probabilities.getProbability(Move::Types::VolumeChange) > 0.0)
-      throw std::runtime_error(
-          "This binary restart uses direct MBX volume moves. Continue it with the corresponding volume-move "
-          "implementation.");
-    archive >> s.mbxMCAcceleration.gpuCO2ESP;
-  }
+  if (versionNumber >= 17) archive >> s.mbxMCAcceleration.gpuCO2ESP;
   s.mbxMCAcceleration.gpuPrelayoutInfluence = false;
   s.mbxMCAcceleration.gpuWaterDampingTable = false;
   s.mbxMCAcceleration.gpuCO2PairTensorReuse = false;

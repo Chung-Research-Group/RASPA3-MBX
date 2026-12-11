@@ -1,7 +1,7 @@
 module;
-#include "../../raspa27_profile.hpp"
-
 #include <cstdio>
+
+#include "../../raspa27_profile.hpp"
 #ifdef RASPA_MBX_GPU_CBMC
 #include "trial_pairs.h"
 #endif
@@ -691,8 +691,9 @@ bool CBMC::rigidCO2TrialEnergyBatchEnabled(const ForceField &forceField, const C
 #include "gpu_trial_pairs.inc"
 #endif
 
-std::optional<RunningEnergy> CBMC::gpuFrameworkDifference(const GrowContext& context, const Component& component,
-    std::span<const Atom> oldSites, std::span<const Atom> newSites) noexcept
+std::optional<RunningEnergy> CBMC::gpuFrameworkDifference(const GrowContext &context, const Component &component,
+                                                          std::span<const Atom> oldSites,
+                                                          std::span<const Atom> newSites) noexcept
 {
 #ifdef RASPA_MBX_GPU_CBMC
   Raspa27Scope p27_fw_pair("framework_pair_difference");
@@ -700,7 +701,7 @@ std::optional<RunningEnergy> CBMC::gpuFrameworkDifference(const GrowContext& con
       !isRigidCO2(context.forceField, component) || !context.moleculeAtoms.empty() || oldSites.size() != 3 ||
       newSites.size() != 3)
     return {};
-  const std::array<std::span<const Atom>, 2> sites{oldSites,newSites};
+  const std::array<std::span<const Atom>, 2> sites{oldSites, newSites};
   GPUTrialEnergies result(2);
   if (!gpuTrialPairs(context, component, sites, result, nullptr) || !result[0] || !result[1]) return {};
   RunningEnergy diff{};
@@ -710,14 +711,24 @@ std::optional<RunningEnergy> CBMC::gpuFrameworkDifference(const GrowContext& con
     {
       const auto xyz = sites[i];
       const auto empty = std::span<const Atom>{};
-      const auto cpu = context.frameworkCellList ?
-          Interactions::computeFrameworkMoleculeEnergyDifference(context.forceField, context.simulationBox, context.interpolationGrids, context.framework, *context.frameworkCellList, context.frameworkAtoms, xyz, empty) :
-          Interactions::computeFrameworkMoleculeEnergyDifference(context.forceField, context.simulationBox, context.interpolationGrids, context.framework, context.frameworkAtoms, xyz, empty);
-      if (!cpu) { std::fprintf(stderr,"R29_FW_CLASH %zu\n",i); continue; }
-      std::fprintf(stderr,"R29_FW %s %zu %.17g %.17g %.17g %.17g\n",
-          oldSites.data()==newSites.data() ? "snapshot" : "trial", i,
-          cpu->frameworkMoleculeVDW*Units::EnergyToKCalPerMol, result[i]->frameworkMoleculeVDW*Units::EnergyToKCalPerMol,
-          cpu->frameworkMoleculeCharge*Units::EnergyToKCalPerMol, result[i]->frameworkMoleculeCharge*Units::EnergyToKCalPerMol);
+      const auto cpu = context.frameworkCellList
+                           ? Interactions::computeFrameworkMoleculeEnergyDifference(
+                                 context.forceField, context.simulationBox, context.interpolationGrids,
+                                 context.framework, *context.frameworkCellList, context.frameworkAtoms, xyz, empty)
+                           : Interactions::computeFrameworkMoleculeEnergyDifference(
+                                 context.forceField, context.simulationBox, context.interpolationGrids,
+                                 context.framework, context.frameworkAtoms, xyz, empty);
+      if (!cpu)
+      {
+        std::fprintf(stderr, "R29_FW_CLASH %zu\n", i);
+        continue;
+      }
+      std::fprintf(stderr, "R29_FW %s %zu %.17g %.17g %.17g %.17g\n",
+                   oldSites.data() == newSites.data() ? "snapshot" : "trial", i,
+                   cpu->frameworkMoleculeVDW * Units::EnergyToKCalPerMol,
+                   result[i]->frameworkMoleculeVDW * Units::EnergyToKCalPerMol,
+                   cpu->frameworkMoleculeCharge * Units::EnergyToKCalPerMol,
+                   result[i]->frameworkMoleculeCharge * Units::EnergyToKCalPerMol);
     }
   }
   diff.frameworkMoleculeVDW = result[1]->frameworkMoleculeVDW - result[0]->frameworkMoleculeVDW;
@@ -728,22 +739,25 @@ std::optional<RunningEnergy> CBMC::gpuFrameworkDifference(const GrowContext& con
 #endif
 }
 
-std::vector<std::optional<RunningEnergy>> CBMC::rigidCO2TrialEnergies(
-    const GrowContext &context, const Component &component, std::span<const std::span<const Atom>> sets,
-    bool firstBeads, bool *oldGuestOverlap) noexcept
+std::vector<std::optional<RunningEnergy>> CBMC::rigidCO2TrialEnergies(const GrowContext &context,
+                                                                      const Component &component,
+                                                                      std::span<const std::span<const Atom>> sets,
+                                                                      bool firstBeads, bool *oldGuestOverlap) noexcept
 {
   return scoreRigidCO2TrialBatch(context, component, sets, firstBeads, oldGuestOverlap, false);
 }
 
 std::vector<std::optional<RunningEnergy>> CBMC::scoreRigidCO2TrialBatch(const GrowContext &inputContext,
-                                                                      const Component &component,
-                                                                      std::span<const std::span<const Atom>> sets,
-                                                                      bool firstBeads, bool *oldGuestOverlap, bool deferredGather) noexcept
+                                                                        const Component &component,
+                                                                        std::span<const std::span<const Atom>> sets,
+                                                                        bool firstBeads, bool *oldGuestOverlap,
+                                                                        bool deferredGather) noexcept
 {
   Raspa27Scope p27_cbmc_scoring("cbmc_scoring");
   GrowContext context = inputContext;
   thread_local Interactions::Neighbourhood neighbours, hostNeighbours;
-  const auto gather = [&] {
+  const auto gather = [&]
+  {
     if (!deferredGather) return;
     CBMC::gatherNeighbourhood(inputContext, neighbours, sets);
     context.neighbourhood = &neighbours;
@@ -798,8 +812,13 @@ std::vector<std::optional<RunningEnergy>> CBMC::scoreRigidCO2TrialBatch(const Gr
   auto &pool = ThreadPool::ThreadPool<ThreadPool::details::default_function_type, std::jthread>::instance();
   const bool nestedFramework = !context.frameworkCellList && !context.frameworkAtoms.empty() &&
                                pool.getThreadingType() == ThreadPool::ThreadingType::ThreadPool;
+  // The framework is work for the threads only where a trial atom is evaluated by its pairs: an atom that reads
+  // the interpolation grid costs less than the start of the threads. (The sets are placements of one molecule.)
+  const bool frameworkPairs = context.frameworkAtoms.size() >= 64 &&
+                              std::ranges::any_of(sets.front(), [&context](const Atom &atom)
+                                                  { return !readsFrameworkGrid(context, atom); });
   if (sets.size() >= 2 && !nestedFramework && rigidCO2TrialBatchEnabled(context.forceField, component) &&
-      (context.frameworkAtoms.size() >= 64 || context.moleculeAtoms.size() >= 64))
+      (frameworkPairs || context.moleculeAtoms.size() >= 64))
   {
     // lennardJonesRow lazily populates a shared cache. All placements have the same species
     // and scaling. Materialise the possible rows before the workers read the neighbourhoods.

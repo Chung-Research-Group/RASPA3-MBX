@@ -22,10 +22,14 @@ struct Grid {
     double length[3];
 };
 inline void cuda_ok(cudaError_t error, const char* site) {
-    if (error != cudaSuccess) throw std::runtime_error(std::string(site) + ": " + cudaGetErrorString(error));
+    if (error == cudaSuccess) return;
+    cudaGetLastError();  // (read, so that it is not found by the next call: see checkCuda)
+    throw std::runtime_error(std::string(site) + ": " + cudaGetErrorString(error));
 }
 inline void fft_ok(cufftResult error, const char* site) {
-    if (error != CUFFT_SUCCESS) throw std::runtime_error(std::string(site) + ": cuFFT code " + std::to_string(int(error)));
+    if (error == CUFFT_SUCCESS) return;
+    cudaGetLastError();  // (cuFFT can leave an error of the runtime too: read, as in cuda_ok)
+    throw std::runtime_error(std::string(site) + ": cuFFT code " + std::to_string(int(error)));
 }
 
 __global__ void make_axes(int sites, Grid g, const double* xyz, Axis* axes) {
@@ -163,7 +167,7 @@ public:
                 // A captured solver can consume this table on a nonblocking stream.
                 cuda_ok(cudaStreamSynchronize(nullptr),"prepare reciprocal influence layout");
             } else {
-                cuda_ok(cudaMemcpy(influence,host_influence_yxz,freq_count*sizeof(double),cudaMemcpyHostToDevice),"water PME native influence upload");
+            cuda_ok(cudaMemcpy(influence,host_influence_yxz,freq_count*sizeof(double),cudaMemcpyHostToDevice),"water PME native influence upload");
             }
             layoutEnabled = requestedLayout;
             if (std::getenv("RASPA_INFLUENCE_LAYOUT_REPORT"))
@@ -196,7 +200,7 @@ public:
         if (layoutEnabled)
             mbx_influence_layout::multiply<<<(freq_count+127)/128,128,0,stream>>>(influence,freq,freq_count);
         else
-            multiply<<<(freq_count+127)/128,128,0,stream>>>(g,influence,freq,freq_count);
+        multiply<<<(freq_count+127)/128,128,0,stream>>>(g,influence,freq,freq_count);
         cuda_ok(cudaGetLastError(),"water PME influence");
         fft_ok(cufftExecZ2D(backward,freq,real),"water PME inverse FFT");
         interpolate<<<sites,Threads,0,stream>>>(g,axes,real,d_phi,d_field);

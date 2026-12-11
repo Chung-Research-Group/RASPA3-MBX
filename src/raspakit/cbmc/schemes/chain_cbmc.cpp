@@ -1,7 +1,7 @@
 module;
-#include "../../raspa27_profile.hpp"
-
 #include <cstdio>
+
+#include "../../raspa27_profile.hpp"
 
 module cbmc_chain_cbmc;
 
@@ -76,11 +76,13 @@ EvaluatedTrials evaluateTrials(const CBMC::GrowContext &context, const Component
   trialSets.clear();
   trialSets.reserve(stepTrials.size());
   for (const CBMC::StepTrial& trial : stepTrials) trialSets.push_back(trial.positions);
-  const bool rigidBatch = stepTrials.size() >= 2 && CBMC::rigidCO2TrialEnergyBatchEnabled(context.forceField, component) &&
-      step.kind == CBMC::GrowStep::Kind::PlaceSeedFragment && step.rigidBody && step.nextBeads.size() == 2 &&
-      step.rigidTilt.chiralCenters.empty() && context.crossLinkTethers.empty() &&
-      !step.nonBonded.external.hasNonBondedPairs();
-  const bool deferred = rigidBatch && context.forceField.gpuCBMCReusePacking && context.forceField.mbxGPUCBMCTrialEnergies;
+  const bool rigidBatch = stepTrials.size() >= 2 &&
+                          CBMC::rigidCO2TrialEnergyBatchEnabled(context.forceField, component) &&
+                          step.kind == CBMC::GrowStep::Kind::PlaceSeedFragment && step.rigidBody &&
+                          step.nextBeads.size() == 2 && step.rigidTilt.chiralCenters.empty() &&
+                          context.crossLinkTethers.empty() && !step.nonBonded.external.hasNonBondedPairs();
+  const bool deferred =
+      rigidBatch && context.forceField.gpuCBMCReusePacking && context.forceField.mbxGPUCBMCTrialEnergies;
   CBMC::GrowContext batchContext = context;
   if (!deferred)
   {
@@ -91,7 +93,8 @@ EvaluatedTrials evaluateTrials(const CBMC::GrowContext &context, const Component
   }
   if (rigidBatch)
   {
-    const auto batch = CBMC::scoreRigidCO2TrialBatch(batchContext, component, trialSets, false, oldGuestOverlap, deferred);
+    const auto batch =
+        CBMC::scoreRigidCO2TrialBatch(batchContext, component, trialSets, false, oldGuestOverlap, deferred);
     for (std::size_t i = 0; i < batch.size(); ++i)
     {
       if (stepTrials[i].dead || !batch[i]) continue;

@@ -1828,13 +1828,23 @@ reported separately at the end of the simulation.
 
 -   `"MBXUseGPUPME" : boolean`\
     Enables CUDA for supported reciprocal-space guest electrostatics. The default is CPU.
-    Set this per system on each run, including binary restarts. Requires `UseMBX`, a CUDA-capable
+    Set this per system on each run. A binary restart using molecular PCG retains its CUDA setting. Requires `UseMBX`, a CUDA-capable
     device and the [CUDA-enabled MBX build](../../src/raspakit/mbx/gpu-pme). Set
     `RASPA_MBX_CACHE_STATS=1` to report reciprocal-only GPU PME calls in `gpu_pme_calls`.
     Set `MBX_GPU_ELECTROSTATICS=1` to include GPU real space and induction for eligible
     water and CO₂ systems. With `MBXCacheFrameworkField` enabled (OpenCL, Metal, or CUDA with the installed companion),
     set `MBX_GPU_FRAMEWORK_FIELD=1` to evaluate the framework potential and field at CO₂ sites on the GPU
     (default: CPU). See the [supported paths and examples](../../src/raspakit/mbx/gpu-pme/).
+
+-   `"MBXGPUInductionMolecularPCG" : boolean`\
+    Selects molecular block-Jacobi preconditioned conjugate gradients for mutual induction.
+    The default is `false` (ordinary conjugate gradients). Requires `MBXUseGPUPME`,
+    `MBX_GPU_ELECTROSTATICS=1` and a CUDA companion with PCG support. The full electrostatics
+    path supports a single rigid guest species: bulk MB-pol water (up to 512 molecules) or
+    CO₂ in a rigid framework with a cached framework field, using order-6 PME.
+    Each PCG solve checks the squared norm of the residual reconstructed from the final dipoles.
+    The two solvers can yield different energies at finite tolerance. A binary restart retains
+    its solver. Use a coordinate snapshot when changing solvers.
 
 See the [GPU mutual induction inputs](../mbx-cbmc-block.md#gpu-mutual-induction) for the optional overlapping CUDA streams (`MBXGPUInductionStreamOverlap`) and the molecular initial guess for water (`MBXGPUInductionGeometryGuess`). Both default to `false`.
 
@@ -1847,8 +1857,14 @@ See the [GPU mutual induction inputs](../mbx-cbmc-block.md#gpu-mutual-induction)
     Tests a move first with the classical force field of `force_field.json`
     and evaluates MBX only for the moves that pass. The second test, on the
     difference between the MBX and the classical energy change, makes the
-    sampled distribution that of the MBX potential. With `false` every move
-    is tested once, on the MBX potential. Default: `true`.
+    sampled distribution that of the MBX potential. With `false` each eligible
+    move is tested directly on the MBX potential. The default is `true`.
+
+-   `"MBXVolumeDelayedAcceptance" : boolean`\
+    Isotropic volume moves use the full MBX energy by default (`false`).
+    Set this option and `MBXDelayedAcceptance` to `true` to screen volume moves
+    with the classical force field before applying the MBX correction.
+    See the [MBX option reference](../mbx-options.md).
 
 -   `"MBXBlockGuestEwald" : boolean`\
     With a positive block length, use incremental Ewald sums for the permanent electrostatics of rigid CO₂ or bulk rigid MB-pol water. The full MBX energy corrects the proposal at the block boundary. Default: `false`. [Eligibility and restart behavior](../mbx-cbmc-block.md).

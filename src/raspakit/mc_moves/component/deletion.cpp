@@ -38,7 +38,8 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::deletionMove(RandomNu
 {
   std::chrono::steady_clock::time_point time_begin, time_end;
   Move::Types move = Move::Types::Swap;
-  MBXStageOneScope stageOne(&system, move, [&] { return system.usesMBX() && !system.mbxSingleTest(move, selectedComponent); }, 1);
+  MBXStageOneScope stageOne(
+      &system, move, [&] { return system.usesMBX() && !system.mbxSingleTest(move, selectedComponent); }, 1);
   Component& component = system.components[selectedComponent];
 
   // Increment swap deletion move counts for the selected component
@@ -209,9 +210,9 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::deletionMove(RandomNu
     // Apply acceptance/rejection rule
     double acceptanceProbability = Pacc;
     if (stageOne.decision(MC_Moves::acceptedWithBias(random.uniform(), biasTransitionMatrix, Pacc)) &&
-        stageOne.secondDecision(system.acceptMBX(random, move, selectedComponent, selectedMolecule, {}, *externalFieldMolecule + *frameworkMolecule,
-                         acceptanceEnergy, energyDifference, system.writeEnergyLog ? &terms : nullptr,
-                         &acceptanceProbability)))
+        stageOne.secondDecision(system.acceptMBX(
+            random, move, selectedComponent, selectedMolecule, {}, *externalFieldMolecule + *frameworkMolecule,
+            acceptanceEnergy, energyDifference, system.writeEnergyLog ? &terms : nullptr, &acceptanceProbability)))
     {
       // Move accepted; update acceptance statistics
       component.mc_moves_statistics.addAccepted(move, 1);

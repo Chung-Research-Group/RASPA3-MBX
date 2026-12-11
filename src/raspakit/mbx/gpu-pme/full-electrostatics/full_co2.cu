@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cfloat>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,8 +28,11 @@ constexpr int threads = 128;
 constexpr double invsqrtpi = 0.56418958354775628695;
 
 void check(cudaError_t status, const char* context) {
-    if (status != cudaSuccess)
-        throw std::runtime_error(std::string(context) + ": " + cudaGetErrorString(status));
+    if (status == cudaSuccess) return;
+    // (the runtime keeps the error of this thread until it is read: it is read here, or the next call, which can
+    // be a valid one after the caller caught this, finds it at its first kernel launch)
+    cudaGetLastError();
+    throw std::runtime_error(std::string(context) + ": " + cudaGetErrorString(status));
 }
 
 using full_electrostatics::Buffer;
@@ -153,23 +157,21 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
         }
         const bool hit = r2>0 && r2<cutoff2;
         if(hit) {
-            const double ri1=rsqrt(r2), ri2=ri1*ri1;
             bool permanentHit = false;
             if constexpr (reusePermanent) permanentHit = unchanged[i] && unchanged[j];
             if (permanentHit) {
                 const std::size_t index = size_t(i)*n+j;
                 const double2 pair = permanentWeights[index];
-                // q[j] is live. Preserve the original (q[j] * (base+h)) * ri2 grouping.
-                const bool espContact = esp && factor[i]*factor[j]>DBL_EPSILON && r2<1e-6*cutoff2;
-                const double e = espContact ? q[j]*pair.y : q[j]*pair.y*ri2;
-                sumphi += q[j]*pair.x;
+                const double e=q[j]*pair.y;
+                sumphi+=q[j]*pair.x;
                 x+=r.x*e; y+=r.y*e; z+=r.z*e;
-                const double2 saved = memo[index];
+                const double2 saved=memo[index];
                 radial=saved.x; iso=saved.y;
                 if (hitCounters) ++memoHits;
             } else {
-                const double arg=alpha*sqrt(r2);
-                const auto split=esp ? co2_esp::radial(sqrt(r2),sqrt(cutoff2)) : co2_esp::Radial{};
+                const double dist=sqrt(r2), ri1=rsqrt(r2), ri2=ri1*ri1;
+                const double arg=alpha*dist;
+                const auto split=esp ? co2_esp::radial(dist,sqrt(cutoff2)) : co2_esp::Radial{};
                 const double h=esp ? split.h : 2*invsqrtpi*alpha*exp(-arg*arg);
                 const double fac=factor[i]*factor[j];
                 // A pair without damping width takes the undamped limit by its own branch. (A stand-in width of
@@ -184,19 +186,38 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
                 const auto contactTerms=espContact ?
                     co2_esp::dampedContact(sqrt(r2),sqrt(cutoff2),inv_a2,intra?0.0:acc,dipoleDamping) :
                     co2_esp::DampedContact{};
-                const double v=esp ? split.potential-(intra?ri1:0.0) : (intra?-erf(arg):erfc(arg))*ri1;
+                const double alpha3=alpha*alpha*alpha;
+                const double erfc_arg=esp ? 0.0 : erfc(arg);
+                const double v=esp ? split.potential-(intra?ri1:0.0) : (intra?-erf(arg):erfc_arg)*ri1;
                 const double damp=(intra||!damped)?0.0:exp(-acc*arg4);
-                const double base=espContact ? contactTerms.potential : v-damp*ri1;
+                // Two damped sites that are close: erfc(a) - exp(-u) is 1 - 1 there, over r and r^3 (and r^5 in the
+                // tensor below). With (1 - exp(-u)) / u and the Ewald part without its singularity nothing cancels:
+                // the forms of mbxRealPermanent in device/kernel_source.cpp. (Not further out: there the two parts
+                // are 1/r^3 each and their sum exp(-a^2).)
+                const bool contact=!esp && damped && arg<1.0;
+                double base=v-damp*ri1;
+                double radial_field=(base+h)*ri2;
+                if (espContact) {
+                    base=contactTerms.potential;
+                    radial_field=contactTerms.field;
+                } else if(intra && !esp) {
+                    // (-erf(a)/r + h) / r^2 without its difference
+                    radial_field=-alpha3*full_electrostatics::ewald_first(arg);
+                } else if(contact) {
+                    const double scale_charges=acc*inv_a2*inv_a2;
+                    const double decay_charges=full_electrostatics::decay(acc*arg4);
+                    base=scale_charges*r2*dist*decay_charges-erf(arg)*ri1;
+                    radial_field=scale_charges*dist*decay_charges-alpha3*full_electrostatics::ewald_first(arg);
+                }
                 const double s0=base+((intra||!damped)?0.0:pow(acc,0.25)*inv_a*gamma34*gamma_q34(acc*arg4,gamma34));
-                const double e=espContact ? q[j]*contactTerms.field : q[j]*(base+h)*ri2;
-                if constexpr (reusePermanent)
-                    permanentWeights[size_t(i)*n+j]=make_double2(s0,espContact ? contactTerms.field : base+h);
+                const double e=q[j]*radial_field;
+                if constexpr (reusePermanent) permanentWeights[size_t(i)*n+j]=make_double2(s0,radial_field);
                 sumphi+=q[j]*s0;
                 x+=r.x*e; y+=r.y*e; z+=r.z*e;
                 if(exact) {
-                    bool reuse = false;
-                    if constexpr (reuseTensors && !reusePermanent) reuse = unchanged[i] && unchanged[j];
-                    if (reuse) {
+                    bool tensorHit = false;
+                    if constexpr (reuseTensors && !reusePermanent) tensorHit = unchanged[i] && unchanged[j];
+                    if (tensorHit) {
                         const double2 saved=memo[size_t(i)*n+j];
                         radial=saved.x;
                         iso=saved.y;
@@ -204,11 +225,29 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
                     } else {
                         const double add=dipoleDamping;
                         const double u=add*arg4;
-                        const double ex=damped?exp(-u):0.0;
-                        const double b1=((esp?split.potential:erfc(arg)*ri1)+h)*ri2;
+                        const double b1=((esp?split.potential:erfc_arg*ri1)+h)*ri2;
                         const double b2=(3*b1+(esp?split.b2extra:2*alpha*alpha*h))*ri2;
-                        iso=espContact ? contactTerms.isotropic : b1-ex*ri1*ri2;
-                        radial=espContact ? contactTerms.radial : b2-(3+4*u)*ex*ri1*ri2*ri2;
+                        iso=b1;
+                        radial=b2;
+                        if (espContact) {
+                            iso=contactTerms.isotropic;
+                            radial=contactTerms.radial;
+                        } else if (esp) {
+                            const double ex=damped?exp(-u):0.0;
+                            iso=b1-ex*ri1*ri2;
+                            radial=b2-(3+4*u)*ex*ri1*ri2*ri2;
+                        } else if(contact) {
+                            // iso and radial of the branch below without the 1/r^3 and 1/r^5 that cancel
+                            const double scale_dipoles=add*inv_a2*inv_a2;
+                            const double decay_dipoles=full_electrostatics::decay(u);
+                            iso=scale_dipoles*dist*decay_dipoles-alpha3*full_electrostatics::ewald_first(arg);
+                            radial=scale_dipoles*ri1*(3*decay_dipoles-4*exp(-u))
+                                   -alpha3*alpha*alpha*full_electrostatics::ewald_second(arg);
+                        } else if(damped) {
+                            const double decayed=exp(-u)*ri1*ri2;
+                            iso=b1-decayed;
+                            radial=b2-(3+4*u)*decayed*ri2;
+                        }
                         if constexpr (reuseTensors) memo[size_t(i)*n+j]=make_double2(radial,iso);
                     }
                 }
@@ -310,7 +349,9 @@ __global__ void update_solution(int dims,Steps* s,const double* p,const double* 
     if(active) dims=3*(*active);
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<dims && (!batched || !s->convergence.stopped)) {
-        const double alpha=s->r2/s->pap;
+        // (a direction without positive curvature gives no step: the residual is then not a number, which the
+        // batched checks stop at and the caller refuses; the loop without batches reads the curvature itself)
+        const double alpha=s->pap>0.0 ? s->r2/s->pap : CUDART_NAN;
         mu[i]+=alpha*p[i];
         r[i]-=alpha*ap[i];
     }
@@ -501,7 +542,7 @@ extern "C" void mbx_full_co2(int nmol,const double* xyz,const double* q,const do
         w.pairTensorCache.prepare(n,xyz,polfac,box,inverse,cutoff,alpha,esp,pairPermanentReuseRequested,acc,gamma34);
     if (reuseTensors && w.pairTensorCache.permanentActive) {
         real_permanent<true,true><<<n,threads>>>(n,(double3*)w.xyz.p,w.charge.p,w.factor.p,
-            cell,device_phi,reinterpret_cast<const double3*>(device_field),cutoff*cutoff,alpha,acc,gamma34,
+        cell,device_phi,reinterpret_cast<const double3*>(device_field),cutoff*cutoff,alpha,acc,gamma34,
             true,esp,w.phi.p,(double3*)w.field.p,w.pairs.p,w.neighbor_count.p,w.pairTensorCache.coefficients.p,
             w.pairTensorCache.unchanged.p,w.pairTensorCache.hitCounters.p,w.pairTensorCache.permanentWeights.p);
     } else if (reuseTensors) {
@@ -522,7 +563,7 @@ extern "C" void mbx_full_co2(int nmol,const double* xyz,const double* q,const do
         }
         initial_mu_native_cg<<<blocks,threads>>>(dims,w.pol.p,w.field.p,w.mu.p);
     } else {
-        initial_mu<<<blocks,threads>>>(dims,w.pol.p,w.field.p,exact!=0,w.mu.p);
+    initial_mu<<<blocks,threads>>>(dims,w.pol.p,w.field.p,exact!=0,w.mu.p);
     }
     Steps* s=w.steps.p;
     *iterations=0; *residual=0;
@@ -550,7 +591,16 @@ extern "C" void mbx_full_co2(int nmol,const double* xyz,const double* q,const do
             const bool graphReady=(*residual>=tolerance) && prepare_native_cg_graph<false>(w,n,self,tolerance);
             while(*residual>=tolerance && *iterations<=maxiter) {
                 run_native_cg_update<false>(w,n,self,graphReady);
-                check(cudaMemcpy(residual,&s->next_r2,sizeof(double),cudaMemcpyDeviceToHost),"SCF convergence readback");
+                // (the residual and the curvature of the step that was taken, in one transfer)
+                double step[2];
+                static_assert(offsetof(Steps,pap)==offsetof(Steps,next_r2)+sizeof(double),"pap follows next_r2");
+                check(cudaMemcpy(step,&s->next_r2,sizeof(step),cudaMemcpyDeviceToHost),"SCF convergence readback");
+                // The matrix is positive definite as long as the dipoles are bounded. A direction without
+                // positive curvature is the polarization catastrophe of sites that are too close (or a field
+                // that is not a number): the same refusal as that of device/mbx_device_electrostatics.cpp.
+                if(!std::isfinite(step[1]) || !(step[1]>0.0))
+                    throw std::runtime_error("full-CO2 GPU SCF broke down: the dipole matrix is not positive definite");
+                *residual=step[0];
                 if(graphReady) w.nativeCgGraph.poll();
                 ++*iterations;
                 if (*residual<tolerance) break;
@@ -566,6 +616,8 @@ extern "C" void mbx_full_co2(int nmol,const double* xyz,const double* q,const do
     dot(w,n,w.charge.p,device_phi,&s->ext);
     dot(w,dims,exact?w.physical.p:w.mu.p,w.field.p,&s->ei);
     finish_energy<<<1,1>>>(s,coulomb);
+    // (a kernel above that did not start leaves the energies of an earlier call in its buffers)
+    check(cudaGetLastError(),"launch CO2 electrostatic kernels");
     double result[3];
     check(cudaMemcpy(result,&s->ep,sizeof(result),cudaMemcpyDeviceToHost),"CO2 electrostatic energies");
     *eperm=result[0]; *eperm_ext=result[1]; *eind=result[2];

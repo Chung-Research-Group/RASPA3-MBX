@@ -565,7 +565,8 @@ TEST(mbx_delayed_acceptance, second_test_restores_the_ratio_of_the_sampled_energ
 
 // Every move leaves the running energy equal to the energy of the configuration computed from scratch, which is
 // the sampled energy: the classical terms MBX leaves in place and MBX. The classical force field proposes, so the
-// second test saw fewer moves than were tried.
+// second test saw fewer moves than were tried. A volume move is tested once, on the sampled energy: the classical
+// energy change of a whole box is no proposal for that of MBX.
 TEST(mbx_delayed_acceptance, running_energy_follows_the_moves)
 {
   System system = carbonDioxideBox(10, 22.0, exampleSettings());
@@ -586,6 +587,7 @@ TEST(mbx_delayed_acceptance, running_energy_follows_the_moves)
   std::size_t tried = 0;
   std::size_t accepted = 0;
   std::size_t deleted = 0;
+  std::size_t volumes = 0;
   for (std::size_t cycle = 0; cycle < 40; ++cycle)
   {
     accepted += add(MC_Moves::insertionMoveCBMC(random, system, 0).first);
@@ -606,11 +608,13 @@ TEST(mbx_delayed_acceptance, running_energy_follows_the_moves)
       deleted += accepted - before;
       tried += 2;
     }
-    accepted += add(MC_Moves::volumeMove(random, system));
-    tried += 3;
+    volumes += add(MC_Moves::volumeMove(random, system));
+    tried += 2;
   }
   EXPECT_GT(accepted, 0uz);
   EXPECT_GT(deleted, 0uz);
+  EXPECT_GT(volumes, 0uz);
+  EXPECT_EQ(system.mbxAcceptance[std::to_underlying(Move::Types::VolumeChange)], (std::array<std::size_t, 2>{}));
 
   std::size_t tested = 0;
   std::size_t passed = 0;
@@ -725,9 +729,11 @@ TEST(mbx_delayed_acceptance, switched_off_survives_a_checkpoint)
   Archive<std::ifstream> archive(stream);
   ASSERT_NO_THROW(archive >> restored);
   EXPECT_FALSE(restored.mbxDelayedAcceptance);
+  EXPECT_FALSE(restored.mbxVolumeDelayedAcceptance.has_value());
 
   // (version 3 holds every option, set or not)
   system.mbxDelayedAcceptance = true;
+  system.mbxVolumeDelayedAcceptance = true;
   system.mbxReuseFrameworkSiteFields = false;
   {
     std::ofstream output(path, std::ios::binary);
@@ -739,6 +745,7 @@ TEST(mbx_delayed_acceptance, switched_off_survives_a_checkpoint)
   Archive<std::ifstream> read(input);
   ASSERT_NO_THROW(read >> second);
   EXPECT_TRUE(second.mbxDelayedAcceptance);
+  EXPECT_EQ(second.mbxVolumeDelayedAcceptance, std::optional<bool>(true));
   EXPECT_EQ(second.mbxReuseFrameworkSiteFields, std::optional<bool>(false));
   EXPECT_FALSE(second.mbxBlockDuringEquilibration.has_value());
 }

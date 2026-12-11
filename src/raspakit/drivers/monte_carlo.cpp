@@ -1,7 +1,6 @@
 module;
 #include "../raspa27_profile.hpp"
 
-
 module monte_carlo;
 
 import std;
@@ -200,20 +199,24 @@ continueProductionStage:
   tearDown();
   if (runWindow.active())
   {
-    const auto runEnd=std::chrono::steady_clock::now();
-    const auto id=runWindow.firstSystem();
-    const double elapsed=std::chrono::duration<double>(runEnd-runStart).count();
-    mbxRunTotalPerformance=runWindow.finish(resumedRun ? "Total run (resumed process segment)" : "Total run", elapsed,
-        std::accumulate(runDiagnosticCycles.begin(),runDiagnosticCycles.end(),std::size_t{}),
-        std::accumulate(runDiagnosticSteps.begin(),runDiagnosticSteps.end(),std::size_t{}));
-    constexpr std::array<const char*,4> stages{"preinitialization","initialization","equilibration","production"};
-    for (std::size_t i=0;i<stages.size();++i)
-      mbxRunTotalPerformance["stage_counts"][stages[i]]={{"cycles",runDiagnosticCycles[i]},{"mc_steps",runDiagnosticSteps[i]}};
-    mbxRunTotalPerformance["boundaries"]="MonteCarlo::run after counter setup through native teardown and log flush; final diagnostics serialization excluded";
+    const auto runEnd = std::chrono::steady_clock::now();
+    const auto id = runWindow.firstSystem();
+    const double elapsed = std::chrono::duration<double>(runEnd - runStart).count();
+    mbxRunTotalPerformance =
+        runWindow.finish(resumedRun ? "Total run (resumed process segment)" : "Total run", elapsed,
+                         std::accumulate(runDiagnosticCycles.begin(), runDiagnosticCycles.end(), std::size_t{}),
+                         std::accumulate(runDiagnosticSteps.begin(), runDiagnosticSteps.end(), std::size_t{}));
+    constexpr std::array<const char*, 4> stages{"preinitialization", "initialization", "equilibration", "production"};
+    for (std::size_t i = 0; i < stages.size(); ++i)
+      mbxRunTotalPerformance["stage_counts"][stages[i]] = {{"cycles", runDiagnosticCycles[i]},
+                                                           {"mc_steps", runDiagnosticSteps[i]}};
+    mbxRunTotalPerformance["boundaries"] =
+        "MonteCarlo::run after counter setup through native teardown and log flush; final diagnostics serialization "
+        "excluded";
     if (outputToFiles)
     {
-      outputJsons.at(id)["output"]["MBXRunTotalPerformanceSummary"]=mbxRunTotalPerformance;
-      std::print(streams.at(id),"{}",MBXDiagnostics::format(mbxRunTotalPerformance,"[% of run wall]"));
+      outputJsons.at(id)["output"]["MBXRunTotalPerformanceSummary"] = mbxRunTotalPerformance;
+      std::print(streams.at(id), "{}", MBXDiagnostics::format(mbxRunTotalPerformance, "[% of run wall]"));
       std::flush(streams.at(id));
       std::ofstream json(outputJsonFileNames.at(id));
       json << outputJsons.at(id).dump(4);
@@ -221,7 +224,7 @@ continueProductionStage:
       if (!json) throw std::runtime_error("Unable to write final MBX run diagnostics");
     }
   }
-  measureRunCycles=false;
+  measureRunCycles = false;
 }
 
 void MonteCarlo::setup()
@@ -604,11 +607,14 @@ void MonteCarlo::performCycle()
   struct MBXWindowGuard
   {
     const System* owner{};
-    ~MBXWindowGuard() { if (owner) owner->endMBXTrialWindow(); }
+    ~MBXWindowGuard()
+    {
+      if (owner) owner->endMBXTrialWindow();
+    }
   } trialWindow;
   if ((production || equilibration) && systems.size() == 1 && systems.front().mbxMCAcceleration.localMonomerEnergy &&
-      selectedInBlocks == 0 && !mbxBlockClock.candidate &&
-      configuredGrandBlockLength(systems.front()) == 0 && systems.front().beginMBXTrialWindow())
+      selectedInBlocks == 0 && !mbxBlockClock.candidate && configuredGrandBlockLength(systems.front()) == 0 &&
+      systems.front().beginMBXTrialWindow())
     trialWindow.owner = &systems.front();
   for (std::size_t j = selectedInBlocks; j != numberOfStepsPerCycle; j++)
   {
@@ -720,14 +726,23 @@ void MonteCarlo::performCycle()
     std::size_t index;
     switch (simulationStage)
     {
-      case SimulationStage::PreInitialization: index=0; break;
-      case SimulationStage::Initialization: index=1; break;
-      case SimulationStage::Equilibration: index=2; break;
-      case SimulationStage::Production: index=3; break;
-      default: return;
+      case SimulationStage::PreInitialization:
+        index = 0;
+        break;
+      case SimulationStage::Initialization:
+        index = 1;
+        break;
+      case SimulationStage::Equilibration:
+        index = 2;
+        break;
+      case SimulationStage::Production:
+        index = 3;
+        break;
+      default:
+        return;
     }
     ++runDiagnosticCycles[index];
-    runDiagnosticSteps[index]+=numberOfStepsPerCycle+extraSelections;
+    runDiagnosticSteps[index] += numberOfStepsPerCycle + extraSelections;
   }
 }
 
@@ -1394,7 +1409,7 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
 
     t2 = std::chrono::steady_clock::now();
     meter.leaveCycle(t2);
-    if (raspa27_end_cycle) raspa27_end_cycle(std::chrono::duration_cast<std::chrono::nanoseconds>(t2-t1).count());
+    if (raspa27_end_cycle) raspa27_end_cycle(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
     switch (simulationStage)
     {
       case SimulationStage::Initialization:
@@ -1554,7 +1569,8 @@ void MonteCarlo::output()
       outputJsons[system_id]["output"].erase("MBXPerformanceSummary");
       outputJsons[system_id]["output"].erase("MBXRunTotalPerformanceSummary");
     }
-    if (!mbxPerformanceSummary.is_null() && system_id == mbxPerformanceSummary.at("system_indices").at(0).get<std::size_t>())
+    if (!mbxPerformanceSummary.is_null() &&
+        system_id == mbxPerformanceSummary.at("system_indices").at(0).get<std::size_t>())
     {
       outputJsons[system_id]["output"]["MBXPerformanceSummary"] = mbxPerformanceSummary;
       std::print(stream, "{}", formatMBXProductionSummary(mbxPerformanceSummary));

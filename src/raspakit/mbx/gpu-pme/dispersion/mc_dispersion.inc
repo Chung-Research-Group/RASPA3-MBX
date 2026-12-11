@@ -158,6 +158,9 @@ struct MeshDelta {
     };
 
     bool refused = false, verified = false, valid = false, used_since_base = false;
+    // The first configuration of a cell, until a second one comes: see energy().
+    bool seen = false, first_kept = false;
+    std::vector<double> first_xyz, first_parameters;
     int dimensions[3] = {0, 0, 0}, order = 0;
     double zero = 0.0;
     std::vector<double> kernel, potential;
@@ -246,10 +249,13 @@ struct MeshDelta {
         Site fresh;
         double w[3 * 16];
         solver.raspaSiteSplines(xyz, fresh.start.data(), w);
-        fresh.parameter = parameter;
+        fresh.parameter=parameter;
         fresh.potential = use_gpu ? 0.0 : interpolate(fresh.start.data(), w);
-        weights.reserve(weights.size() + 3 * size_t(order));
-        sites.reserve(sites.size() + 1);
+        // (room for both before either is added to; doubled when it runs out: a reserve of the size that is needed
+        // gives that size, and copied every site at every new one)
+        if (weights.capacity() < weights.size() + 3 * size_t(order))
+            weights.reserve(std::max(weights.size() + 3 * size_t(order), 2 * weights.capacity()));
+        if (sites.capacity() == sites.size()) sites.reserve(std::max<size_t>(64, 2 * sites.capacity()));
         identifiers.emplace(key(xyz, parameter), identifier);
         weights.insert(weights.end(), w, w + 3 * size_t(order));
         sites.push_back(fresh);
@@ -394,6 +400,7 @@ struct MeshDelta {
             verified = true;
             if (!(std::abs(energy - base_energy) <= 1.0e-9 * std::max(1.0, std::abs(base_energy)))) {
                 refused = true;
+                valid = false;
                 std::fprintf(stderr,
                              "[MBX dispersion] the energy of moved sites is not used: the mesh potential gives %.12g "
                              "for a reciprocal energy of %.12g\n", energy, base_energy);
@@ -494,6 +501,31 @@ struct MeshDelta {
             remembered_since = now;
             valid = used_since_base = false;
             backoff = whole_mesh_calls = 0;
+            seen = first_kept = false;
+        }
+        // The first energy in a cell is that of the whole mesh, and no base is made for it: the cell of a volume
+        // trial that is rejected is not seen again, and a base (a potential mesh, the kernel of the pairs, and
+        // once the check of the two) costs three transforms more than that energy. A second energy in the cell
+        // makes the base, at the first configuration: the one that was there before the trial that asks now.
+        if (!use_gpu && !seen) {
+            seen = first_kept = true;
+            const size_t count = parameters.nRows();
+            first_xyz.assign(coordinates[0], coordinates[0] + 3 * count);
+            first_parameters.assign(parameters[0], parameters[0] + count);
+            return whole(solver, parameters, coordinates);
+        }
+        if (first_kept) {
+            first_kept = false;
+            if (!valid) {
+                const Matrix first_p(first_parameters.data(), first_parameters.size(), 1);
+                const Matrix first_c(first_xyz.data(), first_parameters.size(), 3);
+                renew(solver, first_p, first_c);
+                used_since_base = false;
+            }
+            first_xyz.clear();
+            first_parameters.clear();
+            // (a base that its check refused is not one to take a difference from)
+            if (refused) return whole(solver, parameters, coordinates);
         }
         if (whole_mesh_calls) {
             --whole_mesh_calls;
@@ -515,7 +547,8 @@ struct MeshDelta {
             // (a base that was used: the configurations have sites in common again)
             if (valid) backoff = 0;
             used_since_base = false;
-            return renew(solver, parameters, coordinates);
+            const double renewed = renew(solver, parameters, coordinates);
+            return refused ? whole(solver, parameters, coordinates) : renewed;
         }
         avoidable += work;
         used_since_base = true;
@@ -546,7 +579,8 @@ struct MeshDelta {
             ++gpu_stats.whole;
             const double value=renew(solver,parameters,coordinates);
             valid=false;
-            return value;
+            // (the check of the first base can refuse it: its energy is then left to the sum below)
+            if(!refused) return value;
         }
         gpu_self_valid = false;
         if(use_gpu)++gpu_stats.fallbacks;
@@ -556,8 +590,8 @@ struct MeshDelta {
     }
 };
 
-// The transforms and the base of the two cells that were used last: a volume move that is rejected, and the two
-// boxes of a Gibbs ensemble, come back to a cell that is still here.
+// The transforms and the base of the four cells that were used last: a volume move that is rejected comes back to
+// a cell that is still here, and so do the two boxes of a Gibbs ensemble after a trial of both.
 struct SolverCache {
     using Solver = helpme::PMEInstance<double>;
     struct Entry {
@@ -570,7 +604,9 @@ struct SolverCache {
             const bool requested = gpu_mode != 0 && plan->raspaMeshAvailable() && plan->raspaMeshShape()[3] <= 16;
             if(delta.use_gpu!=requested){
                 delta.use_gpu = requested;
-                delta.valid = delta.used_since_base = false;
+                delta.valid = delta.used_since_base = delta.seen = delta.first_kept = false;
+                delta.first_xyz.clear();
+                delta.first_parameters.clear();
                 delta.refused=delta.verified=false;delta.backoff=delta.whole_mesh_calls=0;
             }
             // This self contribution uses the native site parameters and sign.
@@ -585,12 +621,13 @@ struct SolverCache {
             return result;
         }
     };
-    std::array<std::unique_ptr<Entry>, 2> entries;
+    std::array<std::unique_ptr<Entry>, 4> entries;
 
     Entry& acquire(Geometry current) {
         for (size_t i = 0; i < entries.size(); ++i) {
             if (!entries[i] || !(current == entries[i]->geometry)) continue;
-            if (i) std::swap(entries[0], entries[i]);
+            // (to the front, the ones before it one place back: the last is the one that was not used longest)
+            std::rotate(entries.begin(), entries.begin() + std::ptrdiff_t(i), entries.begin() + std::ptrdiff_t(i) + 1);
             if (statistics_enabled()) ++counts.hits;
             return *entries[0];
         }
@@ -603,7 +640,7 @@ struct SolverCache {
         fresh->plan->setLatticeVectors(cell[0], cell[1], cell[2], cell[3], cell[4], cell[5],
                                        Solver::LatticeType::XAligned);
         fresh->geometry = std::move(current);
-        entries[1] = std::move(entries[0]);
+        for (size_t i = entries.size() - 1; i > 0; --i) entries[i] = std::move(entries[i - 1]);
         entries[0] = std::move(fresh);
         if (statistics_enabled()) ++counts.builds;
         return *entries[0];

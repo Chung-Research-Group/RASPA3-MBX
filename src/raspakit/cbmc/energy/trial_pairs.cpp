@@ -1,8 +1,9 @@
 module;
-#include "../../raspa27_profile.hpp"
 #include "trial_pairs.h"
 
 #include <cstdio>
+
+#include "../../raspa27_profile.hpp"
 
 module cbmc_external_energy;
 
@@ -155,8 +156,16 @@ std::unique_ptr<Workspace> makeWorkspace()
   {
     const auto name = device == PairDevice::CUDA ? "cuda" : "opencl";
     if ((env && std::string_view(env) != name) || !deviceAvailable(device)) continue;
-    auto workspace = std::make_unique<Workspace>(device);
-    if (workspace->kernel) return workspace;
+    // A device that fails here (a broken driver, a kernel that does not compile) is not asked again by this
+    // thread: an exception out of the initialization of the 'thread_local' below would repeat it at every call.
+    try
+    {
+      auto workspace = std::make_unique<Workspace>(device);
+      if (workspace->kernel) return workspace;
+    }
+    catch (const std::exception&)
+    {
+    }
   }
   return {};
 }
@@ -177,21 +186,29 @@ extern "C" int raspa_device_cbmc_pairs_profiled(const Settings* s, const Site* f
                                                 Result* result, bool residentGuests, const void* acceptedOwner,
                                                 double* phaseSeconds) noexcept
 {
-  return raspa_device_cbmc_pairs_buffered(s, framework, nFramework, guests, nGuests, trials, candidates, perTrial,
-                                           pot, coeff, nCoeff, result, residentGuests, acceptedOwner, phaseSeconds, false);
+  return raspa_device_cbmc_pairs_buffered(s, framework, nFramework, guests, nGuests, trials, candidates, perTrial, pot,
+                                          coeff, nCoeff, result, residentGuests, acceptedOwner, phaseSeconds, false);
 }
 
 extern "C" int raspa_device_cbmc_pairs_buffered(const Settings* s, const Site* framework, int nFramework,
-                                               const Site* guests, int nGuests, const Site* trials, int candidates,
-                                               int perTrial, const Potential* pot, const double* coeff, int nCoeff,
-                                               Result* result, bool residentGuests, const void* acceptedOwner,
-                                               double* phaseSeconds, bool buffered) noexcept
+                                                const Site* guests, int nGuests, const Site* trials, int candidates,
+                                                int perTrial, const Potential* pot, const double* coeff, int nCoeff,
+                                                Result* result, bool residentGuests, const void* acceptedOwner,
+                                                double* phaseSeconds, bool buffered) noexcept
 {
   Raspa27Scope phase27("cbmc_GPU_setup_and_upload");
   if (!s || !result || candidates < 1 || candidates > 65535 || perTrial < 1 || perTrial > 3 || nFramework < 0 ||
       nGuests < 0 || nCoeff < 0 || s->types < 1 || s->types > 256 ||
       static_cast<long long>(nFramework) + nGuests > std::numeric_limits<int>::max() - 128)
     return 0;
+  if (nCoeff > 0)
+  {
+    // The kernel reads the interval floor((rr - rrMin) inverseSpacing) of four coefficients for rr below rrMax.
+    const double intervals = (s->rrMax - s->rrMin) * s->inverseSpacing;
+    if (!coeff || !(s->inverseSpacing > 0.0) || !(intervals >= 0.0) ||
+        !(4.0 * (std::floor(intervals) + 1.0) <= static_cast<double>(nCoeff)))
+      return 0;
+  }
   try
   {
     thread_local auto workspace = makeWorkspace();
@@ -253,7 +270,7 @@ extern "C" int raspa_device_cbmc_pairs_buffered(const Settings* s, const Site* f
       const std::size_t group = std::min<std::size_t>(32, ctx.maxGroupSize(w.reduceTiles));
       ctx.launch(w.reduceTiles, reduceArgs, (returned + group - 1) / group, group);
       mark(1);
-    phase27.next("cbmc_GPU_readback_and_wait");
+      phase27.next("cbmc_GPU_readback_and_wait");
       ctx.read(output, 0, returned * sizeof(Result), w.host.data());
       ctx.finish();
       std::copy(w.host.begin(), w.host.end(), result);

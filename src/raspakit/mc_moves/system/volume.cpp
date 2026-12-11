@@ -167,7 +167,9 @@ bool MC_Moves::volumeTrialBoxFitsCutOffs(const System& system, const SimulationB
 std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& system)
 {
   Move::Types move = Move::Types::VolumeChange;
-  MBXStageOneScope stageOne(&system, move, [&] { return system.usesMBX() && system.mbxDelayedAcceptance; });
+  const bool mbxDelayedAcceptance =
+      system.usesMBX() && system.mbxDelayedAcceptance && system.mbxVolumeDelayedAcceptance.value_or(false);
+  MBXStageOneScope stageOne(&system, move, [&] { return mbxDelayedAcceptance; });
   if (system.usesMBX() && (system.framework || system.hasExternalField))
     throw std::runtime_error("MBX volume moves require a framework-free box without an external field");
 
@@ -192,15 +194,6 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
   // a user-fixed cut-off must keep fitting the minimum-image convention of the trial box
   if (!volumeTrialBoxFitsCutOffs(system, newBox)) return std::nullopt;
 
-  // With MBX the classical force field proposes: the move is tested on its energy at the two volumes first, and
-  // MBX decides on the volume it accepts. The running energies hold the sampled energy, so the classical energy
-  // of the old volume is computed here.
-  const bool mbxDelayedAcceptance = system.usesMBX() && system.mbxDelayedAcceptance;
-  const double oldEnergy =
-      mbxDelayedAcceptance ? timed(system, move, Move::Timing::NonEwald,
-                                   [&] { return system.computeClassicalEnergies().potentialEnergy(); })
-                           : oldTotalEnergy.potentialEnergy();
-
   // The trial box is applied to the live system and its exact total energy computed; every non-accepting exit
   // restores the saved state.
   const SavedVolumeState saved = saveVolumeState(system);
@@ -216,9 +209,10 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
       if (std::uncaught_exceptions() > pending) restoreVolumeState(system, saved);
     }
   } const restoreOnException{system, saved};
-  // While the trial cell is live, a molecular move must never use the retained
-  // energy, guest coordinates or host cell from the old volume. On exceptions
-  // restoreOnException rolls back the box and the cycle guard drops the window.
+  const double oldEnergy = mbxDelayedAcceptance ? timed(system, move, Move::Timing::NonEwald, [&]
+                                                        { return system.computeClassicalEnergies().potentialEnergy(); })
+                                                : oldTotalEnergy.potentialEnergy();
+  // A molecular move may reuse only the accepted cell and coordinates.
   const bool hadWindow = system.endMBXTrialWindow();
   const auto finishTrial = [&](std::optional<RunningEnergy> difference)
   {
@@ -227,10 +221,9 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
   };
   std::array<double, 7> terms{};
   const auto logTerms = system.writeEnergyLog && system.usesMBX() ? std::span<double>(terms) : std::span<double>{};
-  const std::optional<RunningEnergy> trialEnergy = timed(system, move, Move::Timing::NonEwald, [&]
-  {
-    return applyTrialVolume(system, newBox, mbxDelayedAcceptance, logTerms);
-  });
+  const std::optional<RunningEnergy> trialEnergy =
+      timed(system, move, Move::Timing::NonEwald,
+            [&] { return applyTrialVolume(system, newBox, mbxDelayedAcceptance, logTerms); });
 
   if (!trialEnergy.has_value())
   {
@@ -257,8 +250,9 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
   bool accepted = stageOne.decision(random.uniform() < probability);
   if (accepted && mbxDelayedAcceptance)
   {
-    // the classical test accepted on exp(-beta dU_classical); this one makes the product exact for dU_sampled
-    newTotalEnergy = timed(system, move, Move::Timing::MBX, [&] { return system.computeMBXEnergies(nullptr, logTerms); });
+    // The first ratio already includes pressure work and the log-volume proposal Jacobian.
+    newTotalEnergy =
+        timed(system, move, Move::Timing::MBX, [&] { return system.computeMBXEnergies(nullptr, logTerms); });
     const double correction = MC_Moves::boundedExp(
         -system.beta * ((newTotalEnergy.potentialEnergy() - oldTotalEnergy.potentialEnergy()) - energyDifference));
     std::array<std::size_t, 2>& counts = system.mbxAcceptance[std::to_underlying(move)];

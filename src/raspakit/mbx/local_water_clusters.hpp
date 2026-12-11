@@ -84,6 +84,9 @@ inline bool supported(bblock::System& system) {
     const double r2 = system.Get2bCutoff(), r3 = system.Get3bCutoff();
     if (box.size() != 9 || !(r2 > 0 && r3 > 0) ||
         !system.Get2bIgnorePoly().empty() || !system.Get3bIgnorePoly().empty()) return false;
+    // (a water pair that the input gives to TTM-nrg has no MB-pol dimer term: as local_co2_clusters.hpp)
+    for (const auto& pair : system.GetTTMnrgPairs())
+        if (pair.first == "h2o" && pair.second == "h2o") return false;
     const double diameter = 2 * std::max(r2, r3);
     for (std::size_t i = 0; i < 9; ++i) {
         if (i % 4 == 0 ? !(box[i] > diameter) : box[i] != 0) return false;
@@ -196,6 +199,9 @@ struct Cache {
     // The accepted state remains usable after a rejected trial. Caches for the two terms
     // are separate because native MBX reimages coordinates at the start of each term.
     std::vector<Snapshot> states;
+    // The cell and cut-offs of the states: an energy of another cell or cut-off is not one of this system.
+    std::vector<double> stateBox;
+    std::array<double, 2> stateCutoffs{};
 
     double evaluate(bblock::System& system, std::size_t order, std::size_t& updates, std::size_t& rebuilds,
                     bool gpuTwoBody = false, GPURebuildCounters* gpuRebuild = nullptr) {
@@ -209,25 +215,41 @@ struct Cache {
         // coordinate-for-coordinate, including their native periodic images.
         systools::FixMonomerCoordinates(xyz, box, inverse, std::vector<std::size_t>(n, 3), first);
         const double cutoff = order == 2 ? system.Get2bCutoff() : system.Get3bCutoff();
+        const std::array<double, 2> cutoffs{system.Get2bCutoff(), system.Get3bCutoff()};
+        if (stateBox != box || stateCutoffs != cutoffs) {
+            states.clear();
+            stateBox = box;
+            stateCutoffs = cutoffs;
+        }
+        // A state that is this configuration, before any difference: the state in front can be a refused trial
+        // (an overlap) that differs in one molecule too, and whose difference is not usable.
         for (auto it = states.begin(); it != states.end(); ++it) {
+            if (it->xyz != xyz) continue;
+            system.SetPBC(box);
+            std::rotate(states.begin(), it, it + 1);
+            return states.front().energy;
+        }
+        // The states by depth: of a refused trial and the state it was made from, both one molecule away (a second
+        // trial of that molecule), the state. It then stays in front of the trials and is not the one dropped.
+        std::array<std::size_t, 3> byDepth{0, 1, 2};
+        std::stable_sort(byDepth.begin(), byDepth.begin() + static_cast<std::ptrdiff_t>(states.size()),
+                         [&](std::size_t a, std::size_t b) { return states[a].depth < states[b].depth; });
+        for (std::size_t candidate = 0; candidate < states.size(); ++candidate) {
+            const auto it = states.begin() + static_cast<std::ptrdiff_t>(byDepth[candidate]);
             if (it->xyz.size() != xyz.size()) continue;
             auto difference = std::mismatch(xyz.begin(), xyz.end(), it->xyz.begin()).first;
-            if (difference == xyz.end()) {
-                system.SetPBC(box);
-                std::rotate(states.begin(), it, it + 1);
-                return states.front().energy;
-            }
             if (it->depth >= 32) continue;
             const std::size_t moved = static_cast<std::size_t>(difference - xyz.begin()) / 9;
             const std::size_t end = 9 * (moved + 1);
             if (!std::equal(xyz.begin() + end, xyz.end(), it->xyz.begin() + end)) continue;
             const double before = incidentEnergy(it->xyz, moved, order, cutoff, box, inverse, gpuTwoBody);
             const double after = incidentEnergy(xyz, moved, order, cutoff, box, inverse, gpuTwoBody);
-            // Rebase when the estimated rounding of the outer subtraction and summation,
-            // amplified by the depth, exceeds 1e-8 kcal/mol (e.g. an overlap).
+            // No update from this state when the estimated rounding of the outer subtraction and summation,
+            // amplified by the depth, exceeds 1e-8 kcal/mol (e.g. an overlap, in this state or in the
+            // configuration). Another state can still do: the accepted one behind a refused overlap.
             const double roundoff = 16 * std::numeric_limits<double>::epsilon() * (it->depth + 1) *
                                     (std::abs(it->energy) + std::abs(before) + std::abs(after));
-            if (!(roundoff < 1e-8)) break;
+            if (!(roundoff < 1e-8)) continue;
             const double energy = it->energy + (after - before);
             const std::size_t depth = it->depth + 1;
             system.SetPBC(box);
@@ -270,6 +292,7 @@ class TrimerCache {
         std::vector<std::shared_ptr<const Row>> byCenter;
         std::vector<double> centerEnergy;
         double total{};
+        unsigned depth{};  // Updates since the full list of trimers.
         int gpuSlot = -1;
         std::size_t termCount{};
     };
@@ -416,7 +439,11 @@ public:
                 std::rotate(states_.begin(), it, it+1);
                 return states_.front().total;
             }
-            if (differences.size() <= maxChanges && (source == states_.end() || differences.size() < moved.size())) {
+            // (of two states as near, the one of the least depth: of a refused trial and the state it was made
+            // from, the state, which then is not the one that a third trial of that molecule drops)
+            if (differences.size() <= maxChanges &&
+                (source == states_.end() || differences.size() < moved.size() ||
+                 (differences.size() == moved.size() && it->depth < source->depth))) {
                 source = it;
                 moved = std::move(differences);
             }
@@ -431,6 +458,7 @@ public:
             const auto& parent = states_.front();
             next.byCenter = parent.byCenter;
             if (!gpuWaterTrimers) next.centerEnergy = parent.centerEnergy;
+            next.depth = parent.depth + 1;
             changed.resize(n, false);
             for (const auto id : moved) changed[id] = true;
             // A native trimer touches a moved water only if its center is itself

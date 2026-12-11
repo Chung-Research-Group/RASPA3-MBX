@@ -5,7 +5,11 @@ import mc_moves_move_types;
 
 export struct MBXProposalMeter
 {
-  struct Stage { std::size_t entered{}, drawn{}, passed{}, corrected{}, accepted{}; double seconds{}; };
+  struct Stage
+  {
+    std::size_t entered{}, drawn{}, passed{}, corrected{}, accepted{};
+    double seconds{};
+  };
   const void* system{};
   std::array<Stage, std::to_underlying(Move::Types::Count)> byMove{};
   std::array<Stage, 4> swapBranches{};  // conventional insert/delete, CBMC insert/delete
@@ -35,15 +39,20 @@ export class MBXStageOneScope
     if (branch) branch->seconds += duration;
     stage = nullptr;
   }
-public:
-  template<class Enabled>
+
+ public:
+  template <class Enabled>
   MBXStageOneScope(const void* system, Move::Types move, Enabled enabled, int swapBranch = -1)
   {
     if (auto* meter = mbxProposalMeterFor(system); meter && enabled())
     {
       stage = &meter->byMove[std::to_underlying(move)];
       ++stage->entered;
-      if (swapBranch >= 0) { branch = &meter->swapBranches.at(swapBranch); ++branch->entered; }
+      if (swapBranch >= 0)
+      {
+        branch = &meter->swapBranches.at(swapBranch);
+        ++branch->entered;
+      }
       start = std::chrono::steady_clock::now();
     }
   }
@@ -54,7 +63,11 @@ public:
     {
       ++stage->drawn;
       stage->passed += passed;
-      if (branch) { ++branch->drawn; branch->passed += passed; }
+      if (branch)
+      {
+        ++branch->drawn;
+        branch->passed += passed;
+      }
       if (passed) correction = stage;
       finish();
     }
@@ -64,8 +77,13 @@ public:
   {
     if (correction)
     {
-      ++correction->corrected; correction->accepted += accepted;
-      if (branch) { ++branch->corrected; branch->accepted += accepted; }
+      ++correction->corrected;
+      correction->accepted += accepted;
+      if (branch)
+      {
+        ++branch->corrected;
+        branch->accepted += accepted;
+      }
       correction = nullptr;
     }
     return accepted;

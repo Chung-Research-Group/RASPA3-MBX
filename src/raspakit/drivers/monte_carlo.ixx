@@ -150,7 +150,7 @@ export struct MonteCarlo
   std::size_t numberOfPreInitializationCycles;  ///< Number of pre-initialization cycles.
   std::size_t numberOfInitializationCycles;     ///< Number of initialization cycles.
   std::size_t numberOfEquilibrationCycles;      ///< Number of equilibration cycles.
-  std::size_t numberOfSteps;                    ///< Total number of steps performed.
+  std::size_t numberOfSteps{0};                 ///< Total number of steps performed.
 
   std::size_t printEvery;               ///< Frequency of printing status reports.
   /// Frequency of writing restart files. Not part of the binary restart: a driver read back from one has this
@@ -171,7 +171,7 @@ export struct MonteCarlo
   std::vector<std::ofstream> streams;            ///< Output streams for writing data.
   std::vector<std::string> outputJsonFileNames;  ///< Filenames for output JSON files.
   bool measureRunCycles{};  ///< Transient counters for this invocation; checkpoints keep their original layout.
-  std::array<std::size_t,4> runDiagnosticCycles{}, runDiagnosticSteps{};
+  std::array<std::size_t, 4> runDiagnosticCycles{}, runDiagnosticSteps{};
   nlohmann::json mbxRunTotalPerformance = nullptr;
   nlohmann::json mbxPerformanceSummary = nullptr;  ///< Completed cycles in this production process segment.
   std::vector<nlohmann::json> outputJsons;       ///< Output data in JSON format.

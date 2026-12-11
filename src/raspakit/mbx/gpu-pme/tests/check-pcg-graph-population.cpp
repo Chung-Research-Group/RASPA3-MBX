@@ -37,7 +37,8 @@ extern "C" void mbx_full_co2(int n, const double* xyz, const double* charge, con
         int steps{};
         double norm{};
         evaluate(counts[i], xyz, charge, pol, factor, box, inverse, hostPhi, hostField, grid, influence, order, cutoff,
-                 alpha, damping, gamma, coulomb, tolerance, limit, 1, &energy[0], &energy[1], &energy[2], &steps, &norm);
+                 alpha, damping, gamma, coulomb, tolerance, limit, 1, &energy[0], &energy[1], &energy[2], &steps,
+                 &norm);
         if (!std::isfinite(norm) || norm < 0.0 || norm >= tolerance)
           throw std::runtime_error("Population-sweep PCG residual failed");
         if (padded)

@@ -83,8 +83,8 @@ int main()
   close(r[0].frameworkCharge, -.8 * .6 * 17. * 1.5);
   for (std::size_t i = 0; i < 36; ++i) coef[4 * i + 3] = 2.;
   if (!raspa_device_cbmc_pairs_buffered(&s, host.data(), host.size(), guest.data(), guest.size(), trials.data(),
-                                       trials.size(), 1, p.data(), coef.data(), static_cast<int>(coef.size()),
-                                       r.data(), false, nullptr, nullptr, true))
+                                        trials.size(), 1, p.data(), coef.data(), static_cast<int>(coef.size()),
+                                        r.data(), false, nullptr, nullptr, true))
     throw std::runtime_error("buffered scoring of the modified public Ewald table failed");
   close(r[0].frameworkCharge, -.8 * .6 * 17. * 2.);
 
