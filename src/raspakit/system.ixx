@@ -211,8 +211,9 @@ export struct System
   bool mbxUseGPUPME{false};
   bool mbxGPUFlexibleWaterElectrostatics{false};  ///< Use the full water CUDA kernel for scalar energies only.
   bool mbxGPUFlexibleWaterPressureVirial{false};
-  std::optional<double> currentMBXIsotropicExcessPressure;  ///< Last sampled isotropic excess pressure when the scalar estimator is used.
-  bool mbxFlexibleWater{false};  ///< Sample the MB-pol one-body deformation energy of unconstrained bulk water.
+  std::optional<double>
+      currentMBXIsotropicExcessPressure;  ///< Last sampled isotropic excess pressure when the scalar estimator is used.
+  bool mbxFlexibleWater{false};        ///< Sample the MB-pol one-body deformation energy of unconstrained bulk water.
   bool mbxMinimizationCluster{false};  ///< Use the isolated native MBX Hamiltonian during fixed-cell minimization.
   // Trial and Hessian-displacement copies share the count of successful CUDA evaluations for this system.
   std::shared_ptr<std::atomic_size_t> mbxMinimizationGPUWaterTrimerCalls{};
@@ -2312,13 +2313,15 @@ export struct System
   // j) for the rate that moves coordinate i along the arm j: its antisymmetric part holds the torques on the
   // molecules, which the upper-triangular cell modes of the barostat have to see.
   [[nodiscard]] std::pair<EnergyStatus, double3x3> computeMolecularPressure(bool symmetrize = true);
-  /// Refresh the MC pressure sample, with a scalar virial when selected. Full tensor callers keep computeMolecularPressure().
+  /// Refresh the MC pressure sample, with a scalar virial when selected. Full tensor callers keep
+  /// computeMolecularPressure().
   void updateMolecularPressureForMC();
   [[nodiscard]] double flexibleWaterIsotropicMBXVirial(double logVolumeStep = 1.e-5) const;
+
  private:
   std::pair<EnergyStatus, double3x3> computeMolecularPressureImpl(bool symmetrize, double* scalarMBXVirial);
- public:
 
+ public:
   /// True when the force-based RDF is enabled and should sample on this cycle.
   [[nodiscard]] bool forceBasedRDFSampleDue(std::size_t currentCycle) const;
 

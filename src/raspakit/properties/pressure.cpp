@@ -29,9 +29,12 @@ std::string PropertyPressure::writeAveragesStatistics(bool tensor) const
       if (tensor)
       {
         double3x3 pressureTensor = 1e-5 * Units::PressureConversionFactor * average_pressure.first.totalPressureTensor;
-        double3x3 pressureTensorError = 1e-5 * Units::PressureConversionFactor * average_pressure.second.totalPressureTensor;
+        double3x3 pressureTensorError =
+            1e-5 * Units::PressureConversionFactor * average_pressure.second.totalPressureTensor;
         std::print(stream, "Average pressure tensor: \n");
-        std::print(stream, "------------------------------------------------------------------------------------------------------------------------\n");
+        std::print(stream,
+                   "---------------------------------------------------------------------------------------------------"
+                   "---------------------\n");
         std::print(stream, "{: .4e} {: .4e} {: .4e} +/- {:.4e} {:.4e} {:.4e} [bar]\n", pressureTensor.ax,
                    pressureTensor.bx, pressureTensor.cx, pressureTensorError.ax, pressureTensorError.bx,
                    pressureTensorError.cx);
@@ -87,7 +90,9 @@ std::string PropertyPressure::writeAveragesStatistics(bool tensor) const
         double3x3 pressureTensor = Units::PressureConversionFactor * average_pressure.first.totalPressureTensor;
         double3x3 pressureTensorError = Units::PressureConversionFactor * average_pressure.second.totalPressureTensor;
         std::print(stream, "Average pressure tensor: \n");
-        std::print(stream, "------------------------------------------------------------------------------------------------------------------------\n");
+        std::print(stream,
+                   "---------------------------------------------------------------------------------------------------"
+                   "---------------------\n");
         std::print(stream, "{: .4e} {: .4e} {: .4e} +/- {:.4e} {:.4e} {:.4e} [{}]\n", pressureTensor.ax,
                    pressureTensor.bx, pressureTensor.cx, pressureTensorError.ax, pressureTensorError.bx,
                    pressureTensorError.cx, Units::unitOfPressureString);

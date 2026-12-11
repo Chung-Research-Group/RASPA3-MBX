@@ -101,7 +101,8 @@ export struct MBXEngine
     /// the CUDA extension of mbx/gpu-pme (BUILD_MBX_GPU_PME); an evaluation with gradients stays on the CPU.
     bool gpuPME{false};
     bool flexibleWater{};
-    bool gpuFlexibleWaterElectrostatics{};  ///< Require a full CUDA scalar solve using current MBX water sites and charges.
+    bool gpuFlexibleWaterElectrostatics{};  ///< Require a full CUDA scalar solve using current MBX water sites and
+                                            ///< charges.
     std::optional<bool> localWaterClusters;
     bool gpuWaterTwoBody{};
     bool gpuWaterTwoBodyRebuilds{};
@@ -261,8 +262,8 @@ export struct MBXEngine
   /// virial is left as it is (a trajectory has no use for it, and it costs more of this model).
   Terms energyAndGradients(const std::string& settings, const Host& host, double bareHostEnergy,
                            const Configuration& configuration, std::span<double> gradients,
-                           std::array<double, 9>& virial, bool withoutMutualInduction = false,
-                           bool withVirial = true, bool includeOneBody = false);
+                           std::array<double, 9>& virial, bool withoutMutualInduction = false, bool withVirial = true,
+                           bool includeOneBody = false);
 
   /// Native MBX total (including 1B) and its Cartesian derivatives in kcal/mol and kcal/(mol Angstrom).
   /// For minimization of the molecular system without an external host or an MC surrogate.

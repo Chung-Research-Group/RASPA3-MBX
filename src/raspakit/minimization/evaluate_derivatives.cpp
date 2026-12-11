@@ -607,8 +607,7 @@ void evaluateMBXDerivatives(System& system, const MinimizationDofLayout& layout,
   {
     displacedGradient(column, h, plus);
     displacedGradient(column, -h, minus);
-    for (std::size_t row = 0; row < n; ++row)
-      results.hessian(row, column) = (plus[row] - minus[row]) / (2.0 * h);
+    for (std::size_t row = 0; row < n; ++row) results.hessian(row, column) = (plus[row] - minus[row]) / (2.0 * h);
   }
   // A rotational column differentiates the torque in the displaced lab-frame tangent. Its
   // antisymmetric Lie bracket cancels in this average, giving the exponential-coordinate Hessian.

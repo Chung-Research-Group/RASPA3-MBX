@@ -296,7 +296,8 @@ System::System(ForceField forcefield, std::optional<SimulationBox> box, bool has
   {
     if (!mbxFilePath || mbxFilePath->empty()) throw std::invalid_argument("UseMBX requires MBXSettingsFile");
     if (forMBXMinimization && mbxUseGPUPME)
-      throw std::invalid_argument("MBXUseGPUPME is a Monte Carlo electrostatics option and is unsupported in minimization");
+      throw std::invalid_argument(
+          "MBXUseGPUPME is a Monte Carlo electrostatics option and is unsupported in minimization");
     configureMBX(*mbxFilePath);
     if (forMBXMinimization)
       validateMBXMinimization();
@@ -1046,7 +1047,8 @@ void System::sampleProperties(std::size_t systemId, std::size_t currentBlock, st
   // molecules does not survive. It is sampled when the driver says it is current.
   if (excessPressureIsCurrent)
   {
-    averagePressure.addSample(currentBlock, currentIdealPressure, currentExcessPressureTensor, w, currentMBXIsotropicExcessPressure);
+    averagePressure.addSample(currentBlock, currentIdealPressure, currentExcessPressureTensor, w,
+                              currentMBXIsotropicExcessPressure);
   }
 
   for (std::size_t componentId{0}; Component& component : components)
@@ -1718,9 +1720,11 @@ void System::requireWithoutMBX(std::span<const System> systems, std::string_view
 {
   if (std::ranges::any_of(systems, [](const System& system) { return system.usesMBX(); }))
   {
-    throw std::runtime_error(std::format(
-        "[{}]: MBX systems are unsupported; UseMBX requires MonteCarlo, EnergyEvaluation, fixed-cell Minimization or single-box "
-        "MonteCarloTransitionMatrix\n", driver));
+    throw std::runtime_error(
+        std::format("[{}]: MBX systems are unsupported; UseMBX requires MonteCarlo, EnergyEvaluation, fixed-cell "
+                    "Minimization or single-box "
+                    "MonteCarloTransitionMatrix\n",
+                    driver));
   }
 }
 
@@ -1754,8 +1758,9 @@ void System::validateMBX() const
                                "prepares: it is unsupported with an installed MBX (MBX_ROOT)");
   }
   if (mbxFlexibleWater && mbxUseGPUPME != mbxGPUFlexibleWaterElectrostatics)
-    throw std::invalid_argument("Use MBXGPUFlexibleWaterElectrostatics to select scalar GPU electrostatics "
-                                "for flexible MB-pol water; MBXUseGPUPME must agree when supplied.");
+    throw std::invalid_argument(
+        "Use MBXGPUFlexibleWaterElectrostatics to select scalar GPU electrostatics "
+        "for flexible MB-pol water; MBXUseGPUPME must agree when supplied.");
   if (mbxGPUFlexibleWaterElectrostatics)
   {
     if (!mbxFlexibleWater || !mbxUseGPUPME)
@@ -1766,21 +1771,22 @@ void System::validateMBX() const
   }
   if (mbxFlexibleWater && (framework || hasExternalField || tmmc.doTMMC || !mbxMutualInduction ||
                            mbxCBMCBlockLength.value_or(0) > 0 || mbxBlockGuestEwald.value_or(false)))
-    throw std::invalid_argument("MBXFlexibleWater requires bulk water with mutual induction and fixed-N, "
-                                "unblocked sampling.");
+    throw std::invalid_argument(
+        "MBXFlexibleWater requires bulk water with mutual induction and fixed-N, "
+        "unblocked sampling.");
   for (std::size_t i = 0; i < std::to_underlying(Move::Types::Count); ++i)
   {
     const auto move = static_cast<Move::Types>(i);
     if (mbxFlexibleWater)
     {
-      if (move == Move::Types::Translation || move == Move::Types::Rotation ||
-          move == Move::Types::BeadDisplacement || move == Move::Types::VolumeChange)
+      if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::BeadDisplacement ||
+          move == Move::Types::VolumeChange)
         continue;
     }
     else if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::Swap ||
-        move == Move::Types::SwapCBMC || move == Move::Types::ReinsertionCBMC || move == Move::Types::Widom ||
-        move == Move::Types::HybridMC ||
-        (move == Move::Types::VolumeChange && !tmmc.doTMMC && !framework && !hasExternalField))
+             move == Move::Types::SwapCBMC || move == Move::Types::ReinsertionCBMC || move == Move::Types::Widom ||
+             move == Move::Types::HybridMC ||
+             (move == Move::Types::VolumeChange && !tmmc.doTMMC && !framework && !hasExternalField))
       continue;
     if (mc_moves_probabilities.getProbability(move) > 0.0 ||
         std::ranges::any_of(components,
@@ -1796,26 +1802,29 @@ void System::validateMBXMinimization() const
   if (!mbxAvailable()) throw std::runtime_error("MBX minimization requires RASPA built with -DBUILD_MBX=ON");
   if (Units::unitSystem == Units::System::ReducedUnits)
     throw std::invalid_argument("MBX minimization requires physical RASPA units");
-  if (framework || hasExternalField || forceField.computePolarization || !crossLinks.empty() ||
-      !polymerLinks.empty() || !reactions.list.empty())
-    throw std::invalid_argument("MBX minimization uses the full native MBX molecular potential and requires a box "
-                                "without a framework, external field, classical polarization, cross-links or reactions");
+  if (framework || hasExternalField || forceField.computePolarization || !crossLinks.empty() || !polymerLinks.empty() ||
+      !reactions.list.empty())
+    throw std::invalid_argument(
+        "MBX minimization uses the full native MBX molecular potential and requires a box "
+        "without a framework, external field, classical polarization, cross-links or reactions");
   if (!mbxMutualInduction || mbxCBMCBlockLength.value_or(0) || mbxUseGPUPME)
-    throw std::invalid_argument("MBX minimization uses native energy and gradients with full mutual induction; "
-                                "the MC block and GPU PME modes are unsupported");
+    throw std::invalid_argument(
+        "MBX minimization uses native energy and gradients with full mutual induction; "
+        "the MC block and GPU PME modes are unsupported");
   if (mbxCacheFrameworkField.value_or(false) || mbxReuseStateEnergy.value_or(false) ||
       mbxReuseFrameworkSiteFields.value_or(false) || mbxBlockGuestEwald.value_or(false) ||
       mbxBlockDuringEquilibration.value_or(false) || mbxDelayedAcceptanceInput.value_or(false) ||
       mbxMCAcceleration.gpuCO2ESP || computeZeroLoadingHeatOfAdsorption)
-    throw std::invalid_argument("MC proposal, scalar cache and surrogate options cannot be used for native MBX minimization");
+    throw std::invalid_argument(
+        "MC proposal, scalar cache and surrogate options cannot be used for native MBX minimization");
   for (const auto& [name, enabled] : mbxMCAcceleration.requested)
-    if (enabled)
-      throw std::invalid_argument(std::format("MBX minimization does not use the MC option '{}'", name));
+    if (enabled) throw std::invalid_argument(std::format("MBX minimization does not use the MC option '{}'", name));
   if (mbxMinimizationCluster)
   {
     const auto config = parseMBXSettings(mbxSettings, mbxSettingsFilePath).at("MBX");
     if (config.contains("box") && (!config.at("box").is_array() || !config.at("box").empty()))
-      throw std::invalid_argument("MBXMinimizationBoundary Cluster requires an empty or omitted 'MBX.box' in MBXSettingsFile");
+      throw std::invalid_argument(
+          "MBXMinimizationBoundary Cluster requires an empty or omitted 'MBX.box' in MBXSettingsFile");
   }
   validateMBXComponentDefinitions(true);
 }
@@ -1823,19 +1832,21 @@ void System::validateMBXMinimization() const
 void System::validateMBXComponentDefinitions(bool allowFlexible) const
 {
   if (!usesMBX()) return;
-  if (mbxFlexibleWater &&
-      (components.size() != 1 || components.front().name != "h2o" || components.front().rigid))
+  if (mbxFlexibleWater && (components.size() != 1 || components.front().name != "h2o" || components.front().rigid))
     throw std::invalid_argument("MBXFlexibleWater requires one flexible h2o component in MBX order O,H,H.");
   for (const Component& component : components)
   {
     if (component.hasFractionalMolecule || component.fixedLambdaBin)
       throw std::runtime_error("MBX requires integer molecules");
     if (!component.rigid && !mbxFlexibleWater && !allowFlexible)
-      throw std::runtime_error(std::format("[System MBX validation]: flexible component '{}' requires "
-                                           "MBXFlexibleWater and the h2o model.", component.name));
+      throw std::runtime_error(
+          std::format("[System MBX validation]: flexible component '{}' requires "
+                      "MBXFlexibleWater and the h2o model.",
+                      component.name));
     if (mbxFlexibleWater && component.displaceableBeads().size() != 3)
-      throw std::invalid_argument("MBXFlexibleWater requires three displaceable sites without rigid fragments "
-                                  "or fixed intramolecular coordinates.");
+      throw std::invalid_argument(
+          "MBXFlexibleWater requires three displaceable sites without rigid fragments "
+          "or fixed intramolecular coordinates.");
 
     std::array<std::size_t, 3> expectedAtomicNumbers{};
     if (component.name == "co2" || component.name == "co2cm590")
@@ -1879,8 +1890,9 @@ void System::validateMBXMonteCarloConfiguration(bool transitionMatrixDriver) con
   validateMBX();
   if (mbxFlexibleWater &&
       components.front().mc_moves_probabilities.getProbability(Move::Types::BeadDisplacement) == 0.0)
-    throw std::invalid_argument("MC with MBXFlexibleWater requires a positive BeadDisplacementProbability "
-                                "to sample both O-H lengths and the H-O-H angle.");
+    throw std::invalid_argument(
+        "MC with MBXFlexibleWater requires a positive BeadDisplacementProbability "
+        "to sample both O-H lengths and the H-O-H angle.");
   if (tmmc.doTMMC != transitionMatrixDriver)
     throw std::runtime_error("MBX TMMC requires the MonteCarloTransitionMatrix driver");
 }
@@ -2005,13 +2017,14 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   {
     const char* trace = std::getenv("RASPA_MBX_TRACE_FLEX_TRIALS");
     if (trace && std::string_view(trace) == "1")
-      std::println(std::cerr, "FLEX_TRIAL {} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g} "
-                              "{:.17g} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g}",
+      std::println(std::cerr,
+                   "FLEX_TRIAL {} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g} "
+                   "{:.17g} {:.17g} {:.17g} {:.17g} {:.17g} {:.17g}",
                    *replacedMolecule, result.potentialEnergy() * Units::EnergyToKCalPerMol,
                    (*terms)[MBXEngine::PermanentElectrostatics], (*terms)[MBXEngine::InducedElectrostatics],
-                   trial[0].position.x, trial[0].position.y, trial[0].position.z,
-                   trial[1].position.x, trial[1].position.y, trial[1].position.z,
-                   trial[2].position.x, trial[2].position.y, trial[2].position.z);
+                   trial[0].position.x, trial[0].position.y, trial[0].position.z, trial[1].position.x,
+                   trial[1].position.y, trial[1].position.z, trial[2].position.x, trial[2].position.y,
+                   trial[2].position.z);
   }
   return result;
 }
@@ -2323,7 +2336,8 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
 double System::flexibleWaterIsotropicMBXVirial(double logVolumeStep) const
 {
   if (!usesMBX() || !mbxFlexibleWater || !mbxMutualInduction || framework || hasExternalField)
-    throw std::invalid_argument("An isotropic GPU molecular virial requires fully polarizable bulk flexible MB-pol water.");
+    throw std::invalid_argument(
+        "An isotropic GPU molecular virial requires fully polarizable bulk flexible MB-pol water.");
   if (!(logVolumeStep > 0.0) || !std::isfinite(logVolumeStep))
     throw std::invalid_argument("The logarithmic volume step must be positive and finite.");
   if (moleculeData.empty()) return 0.0;
@@ -2348,9 +2362,10 @@ double System::flexibleWaterIsotropicMBXVirial(double logVolumeStep) const
 
   const auto unstrainedSettings = parseMBXSettings(mbxSettings, mbxSettingsFilePath);
   const auto& mesh = unstrainedSettings.at("MBX");
-  const auto densities = mesh.contains("grid_density_elec") && mesh.contains("grid_density_disp")
-      ? std::array{mesh.at("grid_density_elec").get<double>(), mesh.at("grid_density_disp").get<double>()}
-      : MBXEngine::pmeGridDensities(mbxSettings);
+  const auto densities =
+      mesh.contains("grid_density_elec") && mesh.contains("grid_density_disp")
+          ? std::array{mesh.at("grid_density_elec").get<double>(), mesh.at("grid_density_disp").get<double>()}
+          : MBXEngine::pmeGridDensities(mbxSettings);
   const auto endpoint = [&](double logVolumeRatio)
   {
     const double scale = std::exp(logVolumeRatio / 3.0);
@@ -2413,9 +2428,9 @@ RunningEnergy System::mbxGradients(std::span<const Atom> moleculeAtoms, std::spa
   const MBXEngine::Configuration configuration = mbxConfiguration(moleculeAtoms);
   std::vector<double> gradients(configuration.xyz.size());
   std::array<double, 9> virial{};
-  const MBXEngine::Terms terms = mbx.energyAndGradients(mbxSettings, mbxHost(), mbxFrameworkPermanentEnergy,
-                                                        configuration, gradients, virial, !mbxMutualInduction,
-                                                        strainDerivative != nullptr, mbxFlexibleWater);
+  const MBXEngine::Terms terms =
+      mbx.energyAndGradients(mbxSettings, mbxHost(), mbxFrameworkPermanentEnergy, configuration, gradients, virial,
+                             !mbxMutualInduction, strainDerivative != nullptr, mbxFlexibleWater);
   for (std::size_t i = 0; i < moleculeDynamics.size(); ++i)
   {
     moleculeDynamics[i].gradient +=
@@ -2441,7 +2456,8 @@ double System::mbxMinimizationEnergyGradient()
   const double total = mbx.fullEnergyAndGradients(mbxSettings, mbxHost(), configuration, gradient,
                                                   mbxMinimizationCluster, mbxMinimizationGPUWaterTrimerCalls.get());
   for (std::size_t i = 0; i < dynamics.size(); ++i)
-    dynamics[i].gradient = Units::KCalPerMolToEnergy * double3(gradient[3 * i], gradient[3 * i + 1], gradient[3 * i + 2]);
+    dynamics[i].gradient =
+        Units::KCalPerMolToEnergy * double3(gradient[3 * i], gradient[3 * i + 1], gradient[3 * i + 2]);
   return total * Units::KCalPerMolToEnergy;
 }
 
@@ -3259,10 +3275,11 @@ std::pair<EnergyStatus, double3x3> System::computeMolecularPressureImpl(bool sym
       *scalarMBXVirial = flexibleWaterIsotropicMBXVirial();
       status.mbxEnergy = EnergyDuDlambda(mbxEnergy(), 0.0);
     }
-    else status.mbxEnergy =
-        pressureIsReported && (mbxMutualInduction || MBXEngine::gradientsWithoutMutualInduction())
-            ? EnergyDuDlambda(mbxGradients(moleculeAtoms, pressureDynamics, &pressureInfo.second).mbxEnergy, 0.0)
-            : EnergyDuDlambda(mbxEnergy(), 0.0);
+    else
+      status.mbxEnergy =
+          pressureIsReported && (mbxMutualInduction || MBXEngine::gradientsWithoutMutualInduction())
+              ? EnergyDuDlambda(mbxGradients(moleculeAtoms, pressureDynamics, &pressureInfo.second).mbxEnergy, 0.0)
+              : EnergyDuDlambda(mbxEnergy(), 0.0);
   }
   pressureInfo.first.sumTotal();
 
@@ -3925,7 +3942,7 @@ std::string System::writeMBXStatus() const
       "Bare-framework permanent electrostatics removed from MBX: {: .6e} [{}]\n\n",
       mbxSettingsFilePath, settingOverrides,
       mbxGPUFlexibleWaterElectrostatics ? "CUDA (flexible-water permanent and induced energies; native CPU forces)"
-                                       : (mbxUseGPUPME ? "CUDA (supported reciprocal terms)" : "CPU"),
+                                        : (mbxUseGPUPME ? "CUDA (supported reciprocal terms)" : "CPU"),
       energyTermsDestination, widomEnergyTermsDestination, computeZeroLoadingHeatOfAdsorption ? "enabled" : "disabled",
       mbxDelayedAcceptance ? (mbxVolumeDelayedAcceptance.value_or(false)
                                   ? "delayed for molecular and isotropic volume moves"
@@ -3935,9 +3952,9 @@ std::string System::writeMBXStatus() const
                          : "direct polarization only (MBXMutualInduction false): the dipoles follow the field of "
                            "the permanent charges, without mutual induction. NOT the full MBX potential",
       mbxFlexibleWater ? "Flexible water: MB-pol one-body deformation energy included\n" : "",
-      mbxPressureEstimator() + ".",
-      runningEnergies.mbxEnergy * Units::EnergyToKelvin, Units::displayedUnitOfEnergyString,
-      frameworkPermanentInternal * Units::EnergyToKelvin, Units::displayedUnitOfEnergyString);
+      mbxPressureEstimator() + ".", runningEnergies.mbxEnergy * Units::EnergyToKelvin,
+      Units::displayedUnitOfEnergyString, frameworkPermanentInternal * Units::EnergyToKelvin,
+      Units::displayedUnitOfEnergyString);
 }
 
 namespace
@@ -4869,8 +4886,10 @@ Archive<std::ifstream>& System::readArchive(Archive<std::ifstream>& archive, Sys
     throw std::invalid_argument("An isolated MBX cluster checkpoint requires the minimization driver");
   if (versionNumber >= 3)
   {
-    if (forMinimization) s.validateMBXMinimization();
-    else s.validateMBX();
+    if (forMinimization)
+      s.validateMBXMinimization();
+    else
+      s.validateMBX();
   }
   s.forceField.mbxGPUCBMCTrialGeometry = s.mbxMCAcceleration.mbxGPUCBMCTrialGeometry;
   s.forceField.gpuFrameworkPairDifference = s.mbxMCAcceleration.gpuFrameworkPairDifference;

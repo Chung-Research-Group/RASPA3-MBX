@@ -900,11 +900,14 @@ std::string System::writeProductionStatusReportMC(const std::string& statusLine,
       {
         if (!mbxGPUFlexibleWaterPressureVirial)
         {
-          double3x3 pressureTensor = 1e-5 * Units::PressureConversionFactor * average_pressure.first.totalPressureTensor;
+          double3x3 pressureTensor =
+              1e-5 * Units::PressureConversionFactor * average_pressure.first.totalPressureTensor;
           double3x3 pressureTensorError =
               1e-5 * Units::PressureConversionFactor * average_pressure.second.totalPressureTensor;
           std::print(stream, "Average pressure tensor: \n");
-          std::print(stream, "------------------------------------------------------------------------------------------------------------------------\n");
+          std::print(stream,
+                     "-------------------------------------------------------------------------------------------------"
+                     "-----------------------\n");
           std::print(stream, "{: .4e} {: .4e} {: .4e} +/- {:.4e} {:.4e} {:.4e} [bar]\n", pressureTensor.ax,
                      pressureTensor.bx, pressureTensor.cx, pressureTensorError.ax, pressureTensorError.bx,
                      pressureTensorError.cx);
@@ -933,7 +936,9 @@ std::string System::writeProductionStatusReportMC(const std::string& statusLine,
           double3x3 pressureTensor = average_pressure.first.totalPressureTensor;
           double3x3 pressureTensorError = average_pressure.second.totalPressureTensor;
           std::print(stream, "Average pressure tensor: \n");
-          std::print(stream, "------------------------------------------------------------------------------------------------------------------------\n");
+          std::print(stream,
+                     "-------------------------------------------------------------------------------------------------"
+                     "-----------------------\n");
           std::print(stream, "{: .4e} {: .4e} {: .4e} +/- {:.4e} {:.4e} {:.4e} [{}]\n", pressureTensor.ax,
                      pressureTensor.bx, pressureTensor.cx, pressureTensorError.ax, pressureTensorError.bx,
                      pressureTensorError.cx, Units::unitOfPressureString);
@@ -1230,10 +1235,13 @@ std::string System::writeProductionStatusReportMD(std::size_t currentCycle, std:
   if (!mbxGPUFlexibleWaterPressureVirial)
   {
     double3x3 pressureTensor = 1e-5 * Units::PressureConversionFactor * average_pressure.first.totalPressureTensor;
-    double3x3 pressureTensorError = 1e-5 * Units::PressureConversionFactor * average_pressure.second.totalPressureTensor;
+    double3x3 pressureTensorError =
+        1e-5 * Units::PressureConversionFactor * average_pressure.second.totalPressureTensor;
 
     std::print(stream, "Average pressure tensor: \n");
-    std::print(stream, "------------------------------------------------------------------------------------------------------------------------\n");
+    std::print(stream,
+               "-------------------------------------------------------------------------------------------------------"
+               "-----------------\n");
     std::print(stream, "{: .4e} {: .4e} {: .4e} +/- {:.4e} {:.4e} {:.4e} [bar]\n", pressureTensor.ax, pressureTensor.bx,
                pressureTensor.cx, pressureTensorError.ax, pressureTensorError.bx, pressureTensorError.cx);
     std::print(stream, "{: .4e} {: .4e} {: .4e} +/- {:.4e} {:.4e} {:.4e} [bar]\n", pressureTensor.ay, pressureTensor.by,

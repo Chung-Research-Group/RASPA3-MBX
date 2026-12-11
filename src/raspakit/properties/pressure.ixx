@@ -70,7 +70,7 @@ export struct PressureData
 
 export inline PressureData operator+(const PressureData &a, const PressureData &b)
 {
-  PressureData m{}; 
+  PressureData m{};
 
   m.hasExcessTensor = a.hasExcessTensor && b.hasExcessTensor;
   m.totalPressureTensor = a.totalPressureTensor + b.totalPressureTensor;

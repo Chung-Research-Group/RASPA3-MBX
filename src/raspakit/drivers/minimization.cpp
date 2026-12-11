@@ -97,9 +97,8 @@ bool useNegativeModeEscape(BakerStep& step, std::span<const double> gradient, co
   return true;
 }
 
-
 double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, const MinimizationOptions& options,
-                          BakerStep& step, std::span<const double> gradient, double energy, bool saddleEscape)
+                           BakerStep& step, std::span<const double> gradient, double energy, bool saddleEscape)
 {
   System trial = system;
   const std::size_t n = gradient.size();
@@ -122,19 +121,19 @@ double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, 
       std::ranges::transform(step.displacement, displacement.begin(), [alpha](double d) { return alpha * d; });
       applyGeneralizedDisplacement(trial, layout, displacement);
       evaluateDerivatives(trial, layout, capabilities, candidate);
-      const bool downhill = candidate.energy < energy - roundoff &&
-                            candidate.energy <= energy + 1.0e-4 * alpha * slope;
+      const bool downhill = candidate.energy < energy - roundoff && candidate.energy <= energy + 1.0e-4 * alpha * slope;
       // Near a minimum the final Newton step can change the energy by less than a double's resolution.
       // Accept that step only if it brings both gradient measures inside the specified tolerances.
-      const bool gradientConverged = !step.negativeModes && std::abs(candidate.energy - energy) <= roundoff &&
+      const bool gradientConverged =
+          !step.negativeModes && std::abs(candidate.energy - energy) <= roundoff &&
           std::ranges::all_of(trialGradient, [&](double g) { return std::abs(g) < options.maxGradientTolerance; }) &&
           std::inner_product(trialGradient.begin(), trialGradient.end(), trialGradient.begin(), 0.0) <
               static_cast<double>(n) * options.rmsGradientTolerance * options.rmsGradientTolerance;
       if (downhill || gradientConverged)
       {
         applyGeneralizedDisplacement(system, layout, displacement);
-        step.stepNorm = std::sqrt(std::inner_product(displacement.begin(), displacement.end(),
-                                                     displacement.begin(), 0.0));
+        step.stepNorm =
+            std::sqrt(std::inner_product(displacement.begin(), displacement.end(), displacement.begin(), 0.0));
         return alpha;
       }
     }
@@ -149,8 +148,8 @@ double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, 
                            [&](double g) { return -options.maximumStepLength * (g / norm); });
     if (double alpha = search(false); alpha > 0.0) return alpha;
   }
-  throw std::runtime_error(std::format("MBX minimization could not resolve a downhill step; E={:.17g}, max gradient={:.6g}",
-                                       energy, step.maxGradient));
+  throw std::runtime_error(std::format(
+      "MBX minimization could not resolve a downhill step; E={:.17g}, max gradient={:.6g}", energy, step.maxGradient));
 }
 
 // Build a symmetry-aware default phonon band path (HPKOT high-symmetry points and recommended path) for the
@@ -485,10 +484,12 @@ void Minimization::setup()
     {
       system.validateMBXMinimization();
       if (numberOfPreInitializationCycles || numberOfInitializationCycles || numberOfEquilibrationCycles)
-        throw std::invalid_argument("MBX minimization starts from the input geometry; MC preparation cycles must be zero");
+        throw std::invalid_argument(
+            "MBX minimization starts from the input geometry; MC preparation cycles must be zero");
       if (options.computeElasticConstants || options.computePhononDispersion || options.computePhononDensityOfStates ||
           !makeCellMinimizationLayout(system.cellMinimizationType, system.monoclinicAngleType).empty())
-        throw std::invalid_argument("MBX minimization supports fixed-cell coordinates and Gamma-point normal modes only");
+        throw std::invalid_argument(
+            "MBX minimization supports fixed-cell coordinates and Gamma-point normal modes only");
       if (outputToFiles && !resumedFromBinaryRestart)
         std::print(streams[systemIndex],
                    "{}\nMBX fixed-cell Baker minimization ({}): analytic gradients, central-difference Hessian\n"
@@ -943,8 +944,8 @@ void Minimization::runPhase()
       if (!step.converged && iteration + 1 < options.maximumNumberOfSteps)
       {
         if (system.usesMBX())
-          acceptedScale = applyMBXDescentStep(system, layout, options, step, gradient, derivatives.energy,
-                                              negativeModeEscape);
+          acceptedScale =
+              applyMBXDescentStep(system, layout, options, step, gradient, derivatives.energy, negativeModeEscape);
         else
           applyGeneralizedDisplacement(system, layout, step.displacement);
       }
@@ -1176,10 +1177,11 @@ void Minimization::output()
     {
       // Refresh real-atom gradients also when the result came from a binary checkpoint.
       const double energy = system.mbxMinimizationEnergyGradient();
-      std::print(json, ",\n  \"mbx\": {{\"boundary\": \"{}\", \"initialEnergyKcalPerMol\": {:.17g}, "
-                       "\"energyKcalPerMol\": {:.17g}, \"gradientsKcalPerMolAngstrom\": [",
-                 system.mbxMinimizationCluster ? "Cluster" : "Periodic", Units::EnergyToKCalPerMol * result.initialEnergy,
-                 Units::EnergyToKCalPerMol * energy);
+      std::print(json,
+                 ",\n  \"mbx\": {{\"boundary\": \"{}\", \"initialEnergyKcalPerMol\": {:.17g}, "
+                 "\"energyKcalPerMol\": {:.17g}, \"gradientsKcalPerMolAngstrom\": [",
+                 system.mbxMinimizationCluster ? "Cluster" : "Periodic",
+                 Units::EnergyToKCalPerMol * result.initialEnergy, Units::EnergyToKCalPerMol * energy);
       const auto dynamics = system.spanOfMoleculeDynamics();
       for (std::size_t i = 0; i < dynamics.size(); ++i)
       {

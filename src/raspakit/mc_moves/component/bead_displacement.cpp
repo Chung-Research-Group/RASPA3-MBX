@@ -138,10 +138,12 @@ std::optional<RunningEnergy> MC_Moves::beadDisplacementMove(RandomNumber &random
   const RunningEnergy shortRange = *externalFieldMolecule + *frameworkMolecule;
   const double classicalDifference = energyDifference.potentialEnergy();
   if (singleMBXTest)
-    energyDifference = timed(system, component, move, Move::Timing::MBX, [&] {
-      return system.mbxTrialDifference(selectedComponent, selectedMolecule, trialAtoms, shortRange,
-                                       system.writeEnergyLog ? &terms : nullptr);
-    });
+    energyDifference = timed(system, component, move, Move::Timing::MBX,
+                             [&]
+                             {
+                               return system.mbxTrialDifference(selectedComponent, selectedMolecule, trialAtoms,
+                                                                shortRange, system.writeEnergyLog ? &terms : nullptr);
+                             });
   double acceptanceProbability = MC_Moves::boundedExp(-system.beta * energyDifference.potentialEnergy());
   if (stageOne.decision(random.uniform() < acceptanceProbability) &&
       stageOne.secondDecision(system.acceptMBX(random, move, selectedComponent, selectedMolecule, trialAtoms,

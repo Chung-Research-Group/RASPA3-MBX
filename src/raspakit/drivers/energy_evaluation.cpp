@@ -120,23 +120,26 @@ void EnergyEvaluation::run()
     {
       systemOutput["mbxRawEnergyTerms [kcal/mol]"] = rawMBXTerms(mbxTerms, system.mbxDirectPolarization());
       systemOutput["mbxMutualInduction"] = system.mbxMutualInduction;
-      if (system.mbxFlexibleWater && (system.mbxGPUFlexibleWaterPressureVirial ||
-                                      std::getenv("RASPA_MBX_TRACE_FLEX_VIRIAL") != nullptr))
+      if (system.mbxFlexibleWater &&
+          (system.mbxGPUFlexibleWaterPressureVirial || std::getenv("RASPA_MBX_TRACE_FLEX_VIRIAL") != nullptr))
       {
         system.updateMolecularPressureForMC();
-        const double excess = system.currentMBXIsotropicExcessPressure.value_or(system.currentExcessPressureTensor.trace() / 3.0);
+        const double excess =
+            system.currentMBXIsotropicExcessPressure.value_or(system.currentExcessPressureTensor.trace() / 3.0);
         systemOutput["flexibleWaterExcessPressure [bar]"] = excess * Units::PressureConversionFactor * 1.e-5;
         systemOutput["pressureEstimator"] = system.mbxPressureEstimator();
         if (system.mbxGPUFlexibleWaterPressureVirial && std::getenv("RASPA_MBX_TRACE_FLEX_VIRIAL") != nullptr)
-          systemOutput["flexibleWaterExcessPressure halfStep [bar]"] =
-              system.flexibleWaterIsotropicMBXVirial(5.e-6) / system.simulationBox.volume * Units::PressureConversionFactor * 1.e-5;
+          systemOutput["flexibleWaterExcessPressure halfStep [bar]"] = system.flexibleWaterIsotropicMBXVirial(5.e-6) /
+                                                                       system.simulationBox.volume *
+                                                                       Units::PressureConversionFactor * 1.e-5;
       }
       systemOutput["MBXFlexibleWater"] = system.mbxFlexibleWater;
       if (system.mbxFlexibleWater)
         systemOutput["MBXGPUFlexibleWaterElectrostatics"] = system.mbxGPUFlexibleWaterElectrostatics;
-      systemOutput["mbxEnergyConvention"] = system.mbxFlexibleWater
-          ? "The MB-pol total includes the intramolecular one-body deformation energy."
-          : "The raw MBX one-body (1B) term is reported here but excluded from the RASPA-MBX total energy.";
+      systemOutput["mbxEnergyConvention"] =
+          system.mbxFlexibleWater
+              ? "The MB-pol total includes the intramolecular one-body deformation energy."
+              : "The raw MBX one-body (1B) term is reported here but excluded from the RASPA-MBX total energy.";
     }
 
     output["systems"].push_back(std::move(systemOutput));
