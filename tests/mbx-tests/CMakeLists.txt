@@ -115,6 +115,8 @@ if(Python3_Interpreter_FOUND)
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_equilibration_blocks.py" $<TARGET_FILE:raspa3>)
     add_test(NAME MBX.BulkAndMixture
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_bulk_mixture.py" $<TARGET_FILE:raspa3>)
+    add_test(NAME MBX.FlexibleWater
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_flexible_water.py" $<TARGET_FILE:raspa3>)
     add_test(NAME MBX.DefaultReuseAndPMESettings
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_default_reuse_and_pme_settings.py" $<TARGET_FILE:raspa3>)
     if(RASPA_MBX_DEVICE_ELECTROSTATICS)
@@ -139,6 +141,22 @@ if(Python3_Interpreter_FOUND)
         include(CheckLibraryExists)
         check_library_exists("${MBX_GPU_PME_LIBRARY}" mbx_gpu_pme_set_molecular_pcg "" RASPA_TEST_MBX_MOLECULAR_PCG)
         check_library_exists("${MBX_GPU_PME_LIBRARY}" mbx_gpu_set_co2_esp "" RASPA_TEST_MBX_CO2_ESP)
+        check_library_exists("${MBX_GPU_PME_LIBRARY}" mbx_gpu_full_scf_counters "" RASPA_TEST_MBX_FULL_SCF_COUNTERS)
+        check_library_exists("${MBX_GPU_PME_LIBRARY}" mbx_gpu_water_set_native_cg "" RASPA_TEST_MBX_WATER_NATIVE_CG)
+        if(RASPA_TEST_MBX_FULL_SCF_COUNTERS AND RASPA_TEST_MBX_WATER_NATIVE_CG)
+          add_test(NAME MBX.FlexibleWaterGPU COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/verify_flexible_water.py" $<TARGET_FILE:raspa3> --gpu --library "${MBX_LIBRARY}")
+          if(RASPA_TEST_MBX_MOLECULAR_PCG)
+            add_test(NAME MBX.FlexibleWaterMolecularPCG COMMAND "${Python3_EXECUTABLE}" -B
+              "${CMAKE_CURRENT_SOURCE_DIR}/verify_flexible_water.py" $<TARGET_FILE:raspa3>
+              --gpu --molecular-pcg --library "${MBX_LIBRARY}")
+          endif()
+          check_library_exists("${MBX_GPU_PME_LIBRARY}" raspa_gpu_local_dispersion_base "" RASPA_TEST_MBX_FULL_WATER_DISPERSION)
+          if(RASPA_TEST_MBX_FULL_WATER_DISPERSION)
+            add_test(NAME MBX.FlexibleWaterGPUPressure COMMAND "${Python3_EXECUTABLE}" -B
+              "${CMAKE_CURRENT_SOURCE_DIR}/verify_flexible_water_pressure.py" $<TARGET_FILE:raspa3>)
+          endif()
+        endif()
         if(framework_gpu_api AND RASPA_TEST_MBX_CO2_ESP AND RASPA_TEST_MBX_MOLECULAR_PCG)
           add_test(NAME MBX.CO2ESPCheckpoint COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/verify_co2_esp.py" $<TARGET_FILE:raspa3>)

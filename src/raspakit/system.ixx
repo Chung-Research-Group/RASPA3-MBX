@@ -141,9 +141,10 @@ export struct System
          bool computeZeroLoadingHeatOfAdsorption = false, std::optional<bool> mbxCacheFrameworkField = {},
          std::optional<bool> mbxReuseStateEnergy = {}, std::optional<std::size_t> mbxCBMCBlockLength = {},
          std::optional<bool> mbxReuseFrameworkSiteFields = {}, std::optional<bool> mbxBlockDuringEquilibration = {},
-         bool useGPUPME = false, MBXSettingOverrides mbxSettingOverrides = {});
+         bool useGPUPME = false, MBXSettingOverrides mbxSettingOverrides = {}, bool flexibleWater = false,
+         bool gpuFlexibleWaterElectrostatics = false);
 
-  std::uint64_t versionNumber{19};
+  std::uint64_t versionNumber{23};
 
   // Settings are captured when the input is read and carried in binary checkpoints.
   std::string mbxSettings{};
@@ -162,6 +163,7 @@ export struct System
     bool localWaterClusters{};
     bool gpuWaterTwoBody{};
     bool gpuWaterTwoBodyRebuilds{};
+    bool hasArchivedWaterDimerOptions{};  ///< Direct water 2B switches are present from System archive v23.
     bool waterTrimerCache{};
     bool localCO2Clusters{};
     bool acceptedDimerCache{};
@@ -207,6 +209,10 @@ export struct System
   };
   MBXMCAcceleration mbxMCAcceleration{};
   bool mbxUseGPUPME{false};
+  bool mbxGPUFlexibleWaterElectrostatics{false};  ///< Use the full water CUDA kernel for scalar energies only.
+  bool mbxGPUFlexibleWaterPressureVirial{false};
+  std::optional<double> currentMBXIsotropicExcessPressure;  ///< Last sampled isotropic excess pressure when the scalar estimator is used.
+  bool mbxFlexibleWater{false};  ///< Sample the MB-pol one-body deformation energy of unconstrained bulk water.
   bool mbxLegacyExecutionModes{false};  // Read a pre-v4 System without a stored device or dipole solver.
   // The MBX PME settings of the input. The binary archive does not store them, because mbxSettings contains
   // their values.
@@ -2298,6 +2304,12 @@ export struct System
   // j) for the rate that moves coordinate i along the arm j: its antisymmetric part holds the torques on the
   // molecules, which the upper-triangular cell modes of the barostat have to see.
   [[nodiscard]] std::pair<EnergyStatus, double3x3> computeMolecularPressure(bool symmetrize = true);
+  /// Refresh the MC pressure sample, with a scalar virial when selected. Full tensor callers keep computeMolecularPressure().
+  void updateMolecularPressureForMC();
+  [[nodiscard]] double flexibleWaterIsotropicMBXVirial(double logVolumeStep = 1.e-5) const;
+ private:
+  std::pair<EnergyStatus, double3x3> computeMolecularPressureImpl(bool symmetrize, double* scalarMBXVirial);
+ public:
 
   /// True when the force-based RDF is enabled and should sample on this cycle.
   [[nodiscard]] bool forceBasedRDFSampleDue(std::size_t currentCycle) const;
