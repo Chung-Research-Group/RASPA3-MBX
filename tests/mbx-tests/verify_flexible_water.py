@@ -95,6 +95,7 @@ def run(binary, case, coordinates, simulation_type, gpu=False, pcg=False, settin
     deck.update(NumberOfEquilibrationCycles=0, NumberOfProductionCycles=40, WriteRestartEvery=40)
     deck["Components"][0].update(TranslationProbability=0.0, RotationProbability=0.0)
     if simulation_type == "MonteCarlo":
+        deck["WriteBinaryRestartEvery"] = 25
         deck["Systems"][0].update(PrintEnergyTerms=True, MBXWriteProductionFrames=True)
     write(case / "start.json", {"h2o": coordinates})
     write(case / "simulation.json", deck)
@@ -121,6 +122,51 @@ def run(binary, case, coordinates, simulation_type, gpu=False, pcg=False, settin
         return read(case / "output/energy_evaluation.json")["systems"][0]
     (path,) = (case / "output").glob("output_*.json")
     return read(path)["output"]
+
+
+def check_restart_options(binary, root, gpu, pcg):
+    chain = root / "chain"
+    env = dict(os.environ, OMP_NUM_THREADS="1", RASPA_MBX_STEPS_PER_CYCLE="1",
+               MBX_GPU_ELECTROSTATICS=str(int(gpu)), RASPA_MBX_CACHE_STATS="1")
+
+    def replay(name, options, error=None, resume=True):
+        case = root / name
+        case.mkdir()
+        for file in ("start.json", "mbx.json", "h2o.json", "force_field.json"):
+            shutil.copyfile(chain / file, case / file)
+        deck = read(chain / "simulation.json")
+        if resume:
+            shutil.copyfile(chain / "restart_data.bin", case / "input.bin")
+            deck.update(RestartFromBinaryFile=True, BinaryRestartFileName="input.bin")
+        options_in = deck["Systems"][0]
+        for key in ("MBXGPUFlexibleWaterElectrostatics", "MBXUseGPUPME", "MBXGPUInductionMolecularPCG"):
+            options_in.pop(key, None)
+        options_in.update(options)
+        write(case / "simulation.json", deck)
+        result = subprocess.run([str(binary)], cwd=case, env=dict(env, RASPA_DIR=str(case)), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        if error:
+            assert result.returncode and error in result.stdout, result.stdout[-1800:]
+            return
+        assert result.returncode == 0, result.stdout[-1800:]
+        expected = next((chain / "output").glob("restart*.json"))
+        actual = next((case / "output").glob("restart*.json"))
+        assert read(actual) == read(expected), name
+        def moves(folder):
+            return read(next((folder / "output").glob("output_*.json")))["output"]["MCMoveStatistics"]
+        assert moves(chain) == moves(case), name
+        if pcg:
+            assert re.search(r"MBX_GPU_MOLECULAR_PCG calls=[1-9]\d* iterations=[1-9]\d*", result.stdout), name
+
+    # Repeat only the PME switch. The electrostatics and molecular solver are inherited.
+    replay("restart-device", {"mbxusegpupme": gpu, "mbxgpuwaterdampingtable": False,
+                              "MBXGPUINDUCTIONPOLLINTERVAL": 0})
+    replay("restart-wrong-device", {"MBXUseGPUPME": not gpu}, "MBXUseGPUPME differs")
+    replay("restart-trimer-cache", {"mbxgpuwatertrimers": True}, "require MBXWaterTrimerCache on restart.")
+    for index, (key, value) in enumerate((("MBXGPUWaterDampingTable", True), ("mbxgpuwaterdampingtable", True),
+                                          ("mbxgpuinductionpollinterval", 2))):
+        replay(f"unsupported-{index}", {key: value}, "is unsupported with MBXFlexibleWater.", resume=False)
+    replay("fresh-missing-mode", {"MBXUseGPUPME": True}, "Use MBXGPUFlexibleWaterElectrostatics", resume=False)
 
 
 def water(center, length, angle):
@@ -279,6 +325,8 @@ def exercise(binary, library, root, gpu=False, pcg=False):
         else:
             raise AssertionError("The flexible molecular-PCG request silently fell back to CPU")
         result["cpuAndPCGTrialDecisionsMatch"] = True
+    check_restart_options(binary, root, gpu, pcg)
+    result["restartDeviceAndOptionChecksPassed"] = True
     write(root / "verification.json", result)
     print(json.dumps(result, indent=2))
 

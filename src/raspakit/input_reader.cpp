@@ -4125,37 +4125,44 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       if (flexibleWater && !useMBXCalculator) throw std::invalid_argument("MBXFlexibleWater requires UseMBX");
       const auto flexibleElectrostatics = cacheOption("MBXGPUFlexibleWaterElectrostatics");
       const bool gpuFlexibleWater = flexibleElectrostatics.value_or(false);
-      const bool useGPUPME = cacheOption("MBXUseGPUPME").value_or(gpuFlexibleWater);
+      const auto requestedGPUPME = cacheOption("MBXUseGPUPME");
+      const bool useGPUPME = requestedGPUPME.value_or(gpuFlexibleWater);
+      // A binary checkpoint supplies the flexible electrostatics mode. Construct the temporary input system
+      // on CPU if this key is absent. Check an explicit PME choice against the restored mode in runSimulation.
+      const bool inheritFlexibleDevice = restartFromBinary && flexibleWater && !flexibleElectrostatics.has_value();
+      const bool inputSystemGPUPME = useGPUPME && !inheritFlexibleDevice;
       if (gpuFlexibleWater && (!flexibleWater || !useGPUPME))
         throw std::invalid_argument("MBXGPUFlexibleWaterElectrostatics requires MBXFlexibleWater and GPU PME.");
       // These kernels take actual O,H,H coordinates and can run independently of the PME device.
-      const auto flexibleTermGPUOption = [](std::string_view key)
-      {
-        constexpr std::string_view keys[] = {"MBXGPUWaterTwoBody",
-                                             "MBXGPUWaterTwoBodyRebuilds",
-                                             "MBXGPUWaterTrimers",
-                                             "MBXGPUAcceptedDimerCache",
-                                             "MBXGPUDimerList",
-                                             "MBXGPUIncrementalDimerSum",
-                                             "MBXDimerSkipHostPairRecords",
-                                             "MBXGPUCompactDimerList",
-                                             "MBXGPUFusedDimerRows",
-                                             "MBXWaterTrimerIncidentList",
-                                             "MBXGPUWaterTrimerParallelPIP",
-                                             "MBXGPUPackedTermResults",
-                                             "MBXGPULocalRealSpaceDispersion",
-                                             "MBXGPUReciprocalDispersion",
-                                             "MBXGPUFlexibleWaterPressureVirial"};
-        return std::ranges::find(keys, key) != std::end(keys);
-      };
+      static const std::set<std::string, InsensitiveCompare> flexibleTermGPUOptions{
+          "MBXGPUWaterTwoBody",
+          "MBXGPUWaterTwoBodyRebuilds",
+          "MBXGPUWaterTrimers",
+          "MBXGPUAcceptedDimerCache",
+          "MBXGPUDimerList",
+          "MBXGPUIncrementalDimerSum",
+          "MBXDimerSkipHostPairRecords",
+          "MBXGPUCompactDimerList",
+          "MBXGPUFusedDimerRows",
+          "MBXWaterTrimerIncidentList",
+          "MBXGPUWaterTrimerParallelPIP",
+          "MBXGPUPackedTermResults",
+          "MBXGPULocalRealSpaceDispersion",
+          "MBXGPUReciprocalDispersion",
+          "MBXGPUFlexibleWaterPressureVirial"};
       if (flexibleWater)
       {
         for (const auto& [key, option] : value.items())
-          if (key.starts_with("MBXGPU") && key != "MBXGPUFlexibleWaterElectrostatics" &&
-              key != "MBXGPUInductionMolecularPCG" && !flexibleTermGPUOption(key) &&
-              ((option.is_boolean() && option.get<bool>()) ||
-               (key == "MBXGPUInductionPollInterval" && option.is_number_integer() && option != 0)))
+        {
+          if (!caseInSensStringCompare(key.substr(0, 6), "MBXGPU") || flexibleTermGPUOptions.contains(key) ||
+              caseInSensStringCompare(key, "MBXGPUFlexibleWaterElectrostatics") ||
+              caseInSensStringCompare(key, "MBXGPUInductionMolecularPCG"))
+            continue;
+          if ((option.is_boolean() && option.get<bool>()) ||
+              (caseInSensStringCompare(key, "MBXGPUInductionPollInterval") && option.is_number_integer() &&
+               option != 0))
             throw std::invalid_argument(key + " is unsupported with MBXFlexibleWater.");
+        }
       }
       const bool gpuMinimizationWaterTrimer = cacheOption("MBXMinimizationGPUWaterTrimer").value_or(false);
       if (gpuMinimizationWaterTrimer && (!useMBXCalculator || simulationType != SimulationType::Minimization ||
@@ -4939,7 +4946,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
               jsonFrameworkComponents, jsonComponents[systemId], jsonRestartFilePositions[systemId],
               jsonCreateNumberOfMolecules[systemId], jsonNumberOfBlocks, mc_moves_probabilities, useMBXCalculator,
               mbxFilePath, writeEnergyLog, computeZeroLoadingHeatOfAdsorption, cacheFrameworkField, reuseStateEnergy,
-              cbmcBlockLength, reuseFrameworkSiteFields, blockDuringEquilibration, useGPUPME, settingOverrides,
+              cbmcBlockLength, reuseFrameworkSiteFields, blockDuringEquilibration, inputSystemGPUPME, settingOverrides,
               flexibleWater, gpuFlexibleWater, simulationType == SimulationType::Minimization);
         }
         // refused like every other input error (an exit ended the Python interpreter that read the input)
@@ -5012,8 +5019,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                    jsonComponents[systemId], jsonRestartFilePositions[systemId], jsonCreateNumberOfMolecules[systemId],
                    jsonNumberOfBlocks, mc_moves_probabilities, useMBXCalculator, mbxFilePath, writeEnergyLog,
                    computeZeroLoadingHeatOfAdsorption, cacheFrameworkField, reuseStateEnergy, cbmcBlockLength,
-                   reuseFrameworkSiteFields, blockDuringEquilibration, useGPUPME, settingOverrides, flexibleWater,
-                   gpuFlexibleWater, simulationType == SimulationType::Minimization);
+                   reuseFrameworkSiteFields, blockDuringEquilibration, inputSystemGPUPME, settingOverrides,
+                   flexibleWater, gpuFlexibleWater, simulationType == SimulationType::Minimization);
       }
       else
       {
@@ -5039,7 +5046,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       }
       if (flexibleElectrostatics)
         execution.requested.emplace("MBXGPUFlexibleWaterElectrostatics", *flexibleElectrostatics);
-      if (const auto device = cacheOption("MBXUseGPUPME")) execution.requested.emplace("MBXUseGPUPME", *device);
+      if (requestedGPUPME) execution.requested.emplace("MBXUseGPUPME", *requestedGPUPME);
       const bool ordinaryMC = useMBXCalculator && simulationType == SimulationType::MonteCarlo;
       const bool rigidGuest = ordinaryMC && current.components.size() == 1 && current.components.front().rigid;
       const bool bulkWater = rigidGuest && !current.framework && current.components.front().name == "h2o";
@@ -5060,7 +5067,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
           const bool inheritPCGDevice = restartFromBinary && std::string_view(key) == "MBXGPUInductionMolecularPCG" &&
                                         !value.contains("MBXUseGPUPME");
           if (*selected && (!useMBXCalculator || (needsGPU && !useGPUPME && !inheritPCGDevice &&
-                                                  !(flexibleBulkWater && flexibleTermGPUOption(key)))))
+                                                  !(flexibleBulkWater && flexibleTermGPUOptions.contains(key)))))
             throw std::invalid_argument(std::format("{} requires {}", key, needsGPU ? "MBXUseGPUPME" : "UseMBX"));
           return *selected;
         }
@@ -5243,9 +5250,6 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
         throw std::invalid_argument("MBXWaterTrimerCache requires single-component bulk water");
       if (execution.localCO2Clusters && !frameworkCO2Model)
         throw std::invalid_argument("MBXLocalCO2Clusters requires single-component rigid CO2 in a rigid framework");
-      // A binary continuation may inherit both the solver and the flexible device from its archive.
-      const bool inheritFlexibleDevice =
-          restartFromBinary && !value.contains("MBXGPUFlexibleWaterElectrostatics") && !value.contains("MBXUseGPUPME");
       if (execution.gpuInductionMolecularPCG &&
           (!(frameworkCO2 || bulkWater || (flexibleBulkWater && (gpuFlexibleWater || inheritFlexibleDevice))) ||
            !mutualInduction.value_or(true)))
