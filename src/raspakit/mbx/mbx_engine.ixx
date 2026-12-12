@@ -147,13 +147,22 @@ export struct MBXEngine
     bool gpuInductionBlockCache{};
     bool gpuWaterElectrostaticNeighborList{};
     bool gpuOptimizedPMEInterpolation{};
+    bool gpuWaterPMEFirst{};
+    bool gpuWaterPolarizableSitesOnly{};
+    bool gpuWaterConcurrentPIP{};
+    bool gpuWaterPCGFusion{};
+    bool gpuWaterDimerWarps{};
+    bool gpuWaterIncrementalField{};
+    bool gpuWaterESP{};
     bool gpuInductionBatchedChecks{};
     std::optional<bool> gpuCO2SplineReuse;
     // Ephemeral key for warm starts. Neither pointers nor dipoles are part of a restart.
     const double* acceptedWaterXYZ{};
+    // Only pressure probes constrain ESP mesh selection to the unstrained cell.
+    const double* espMeshCell{};
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
-    using LocalEnergyModes = std::array<bool, 47>;
+    using LocalEnergyModes = std::array<bool, 54>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -199,6 +208,13 @@ export struct MBXEngine
                         gpuInductionBlockCache,
                         gpuWaterElectrostaticNeighborList,
                         gpuOptimizedPMEInterpolation,
+                        gpuWaterPMEFirst,
+                        gpuWaterPolarizableSitesOnly,
+                        gpuWaterConcurrentPIP,
+                        gpuWaterPCGFusion,
+                        gpuWaterDimerWarps,
+                        gpuWaterIncrementalField,
+                        gpuWaterESP,
                         gpuInductionBatchedChecks,
                         gpuFlexibleWaterElectrostatics,
                         flexibleWater,

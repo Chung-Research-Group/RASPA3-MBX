@@ -1,5 +1,6 @@
 #pragma once
 #include "influence_layout.cuh"
+#include "water_esp.cuh"
 #include <cuda_runtime.h>
 #include <cufft.h>
 #include <cmath>
@@ -12,6 +13,7 @@
 // MBX supplies its own reciprocal influence factors for this cell and FFT grid.
 namespace water_reciprocal {
 constexpr int Order = 6;
+static_assert(Order == water_esp::windowSize);
 constexpr int Threads = 64;
 struct Axis {
     int indices[Order];
@@ -62,7 +64,8 @@ __global__ void make_axes(int sites, Grid g, const double* xyz, Axis* axes) {
     }
     axes[k] = row;
 }
-__global__ void assign(Grid g, const Axis* axes, const double* charge, const double* mu, double* grid) {
+template<class Scalar>
+__global__ void assign(Grid g, const Axis* axes, const double* charge, const double* mu, Scalar* grid) {
     int site = blockIdx.x;
     const Axis* ax = axes+3*site;
     const double q = charge ? charge[site] : 0.0;
@@ -74,7 +77,7 @@ __global__ void assign(Grid g, const Axis* axes, const double* charge, const dou
         double v=q*a*b*c;
         if (mu) v += mx*ax[0].gradient[x]*b*c + my*a*ax[1].gradient[y]*c + mz*a*b*ax[2].gradient[z];
         int index=(ax[2].indices[z]*g.n[1]+ax[1].indices[y])*g.n[0]+ax[0].indices[x];
-        atomicAdd(grid+index, v);
+        atomicAdd(grid+index, Scalar(v));
     }
 }
 __global__ void multiply(Grid g, const double* influence, cufftDoubleComplex* data, int count) {
@@ -89,8 +92,8 @@ __global__ void multiply(Grid g, const double* influence, cufftDoubleComplex* da
     }
     data[k].x*=v; data[k].y*=v;
 }
-template<bool warpReduce>
-__global__ void interpolate(Grid g,const Axis* axes,const double* grid,double* phi,double* field) {
+template<bool warpReduce,class Scalar>
+__global__ void interpolate(Grid g,const Axis* axes,const Scalar* grid,double* phi,double* field) {
     int site=blockIdx.x, lane=threadIdx.x;
     const Axis* ax=axes+3*site;
     double v=0, ex=0, ey=0, ez=0;
@@ -145,6 +148,22 @@ __global__ void interpolate(Grid g,const Axis* axes,const double* grid,double* p
 }
 #include "water_reciprocal_derivatives.cuh"
 
+__global__ void espAxes(int sites,Grid g,const double* xyz,Axis* axes) {
+    const int k=blockIdx.x*blockDim.x+threadIdx.x;
+    if(k>=3*sites)return;
+    const int d=k%3, dim=g.n[d];
+    const double s=xyz[k]/g.length[d];
+    const double p=(s-floor(s))*dim;
+    const int start=int(floor(p))-Order/2+1;
+    Axis a;
+    for(int j=0;j<Order;++j) {
+        const double u=(p-(start+j))*(2./Order);
+        a.indices[j]=(start+j+dim)%dim;
+        a.value[j]=water_esp::windowShape(u*u);
+        a.gradient[j]=water_esp::windowPrimeOverX(u*u)*u*(2.*dim/Order)/g.length[d];
+    }
+    axes[k]=a;
+}
 class Operator {
 public:
     Operator()=default;
@@ -152,11 +171,11 @@ public:
     Operator& operator=(const Operator&)=delete;
     ~Operator(){ release(); }
     void prepare(int nsites,const double* d_xyz_aos,const double cell[3],const int mesh[3],
-                 int order,double alpha,const double* host_influence_yxz) {
+                 int order,double alpha,const double* host_influence_yxz,bool useESP=false) {
         if (order!=Order || !nsites || !host_influence_yxz)
             throw std::invalid_argument("Full GPU electrostatics requires a six-point PME spline and native influence");
         const bool requestedLayout = mbx_gpu_get_influence_layout();
-        bool changed = requestedLayout != layoutEnabled || !influenceReady || alpha!=kappa;
+        bool changed = requestedLayout != layoutEnabled || !influenceReady || alpha!=kappa || useESP!=prolate;
         for (int d=0;d<3;++d) {
             if (mesh[d]<order || cell[d]<=0) throw std::invalid_argument("Invalid water PME grid");
             changed |= g.n[d]!=mesh[d] || g.length[d]!=cell[d];
@@ -174,6 +193,7 @@ public:
             influenceReady = false;
             for(int d=0;d<3;++d) {g.n[d]=mesh[d]; g.length[d]=cell[d];}
             kappa=alpha;
+            prolate=useESP;
             if (resize) {
                 real_count=g.n[0]*g.n[1]*g.n[2];
                 freq_count=(g.n[0]/2+1)*g.n[1]*g.n[2];
@@ -213,7 +233,8 @@ public:
             cuda_ok(cudaMalloc(&axes,nsites*3*sizeof(Axis)),"water PME spline allocation");
             sites=nsites;
         }
-        make_axes<<<(3*sites+127)/128,128>>>(sites,g,d_xyz_aos,axes);
+        if(useESP) espAxes<<<(3*sites+127)/128,128>>>(sites,g,d_xyz_aos,axes);
+        else make_axes<<<(3*sites+127)/128,128>>>(sites,g,d_xyz_aos,axes);
         cuda_ok(cudaGetLastError(),"water PME site geometry");
     }
     unsigned long long graphGeneration{};
@@ -229,13 +250,15 @@ public:
         cuda_ok(cudaMemsetAsync(real,0,real_count*sizeof(double),stream),"water PME zero");
         assign<<<sites,Threads,0,stream>>>(g,axes,d_charge,d_mu,real);
         cuda_ok(cudaGetLastError(),"water PME spread");
-        fft_ok(cufftExecD2Z(forward,real,freq),"water PME forward FFT");
-        if (layoutEnabled)
-            mbx_influence_layout::multiply<<<(freq_count+127)/128,128,0,stream>>>(influence,freq,freq_count);
-        else
-        multiply<<<(freq_count+127)/128,128,0,stream>>>(g,influence,freq,freq_count);
-        cuda_ok(cudaGetLastError(),"water PME influence");
-        fft_ok(cufftExecZ2D(backward,freq,real),"water PME inverse FFT");
+        {
+            fft_ok(cufftExecD2Z(forward,real,freq),"water PME forward FFT");
+            if (layoutEnabled)
+                mbx_influence_layout::multiply<<<(freq_count+127)/128,128,0,stream>>>(influence,freq,freq_count);
+            else
+            multiply<<<(freq_count+127)/128,128,0,stream>>>(g,influence,freq,freq_count);
+            cuda_ok(cudaGetLastError(),"water PME influence");
+            fft_ok(cufftExecZ2D(backward,freq,real),"water PME inverse FFT");
+        }
         if(fastGather) interpolate<true><<<sites,Threads,0,stream>>>(g,axes,real,d_phi,d_field);
         else interpolate<false><<<sites,Threads,0,stream>>>(g,axes,real,d_phi,d_field);
         cuda_ok(cudaGetLastError(),"water PME interpolate");
@@ -245,7 +268,7 @@ public:
     // Caller owns all device arrays and initializes the nine virial entries.
     void derivatives(const double* q, const double* mu, double* phi, double* grad,
                      double* virial, double alpha) {
-        if (!influenceReady || !sites || !(alpha>0) || alpha!=kappa ||
+        if (prolate || !influenceReady || !sites || !(alpha>0) || alpha!=kappa ||
             !q || !mu || !phi || !grad || !virial)
             throw std::invalid_argument("Water PME derivatives require prepared splines, matching alpha and device arrays");
         setPlanStream(nullptr);
@@ -279,6 +302,7 @@ private:
         axes=nullptr; sites=0;
     }
     bool layoutEnabled = false;
+    bool prolate = false;
     bool influenceReady = false;
     Grid g{};
     int sites=0,real_count=0,freq_count=0;

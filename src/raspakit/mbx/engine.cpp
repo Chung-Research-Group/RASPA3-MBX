@@ -228,24 +228,46 @@ struct WaterSolveScope
 {
   WaterSolveRequest request;
   const WaterSolveRequest* saved{};
+  unsigned previousModes{};
+  bool modesActive{};
   bool active{};
   WaterSolveScope(const MBXEngine::Options& o, const MBXEngine::Configuration& next, const MBXEngine* owner)
       : request{o.gpuInductionWarmStart, o.gpuInductionDeviceConvergence, o.gpuInductionBlockCache,
                 o.gpuWaterElectrostaticNeighborList, o.gpuOptimizedPMEInterpolation, next.xyz.data(),
-                o.acceptedWaterXYZ, next.xyz.size(), owner}
+                o.acceptedWaterXYZ, next.xyz.size(), owner, o.espMeshCell}
   {
-    if (o.withoutInduction || o.guestEwaldPermanent) return;
+    if ((o.withoutInduction && !o.gpuWaterESP) || o.guestEwaldPermanent) return;
     active = request.warm || request.deviceChecks || request.cacheBlocks || request.neighbors || request.fastInterpolation;
+    const unsigned requested =
+        (o.gpuWaterPMEFirst ? WaterPMEFirst : 0u) |
+        (o.gpuWaterPolarizableSitesOnly ? WaterPolarizableSitesOnly : 0u) |
+        (o.gpuWaterConcurrentPIP ? WaterConcurrentPIP : 0u) |
+        (o.gpuWaterPCGFusion ? WaterPCGFusion : 0u) |
+        (o.gpuWaterDimerWarps ? WaterDimerWarps : 0u) |
+        (o.gpuWaterIncrementalField ? WaterIncrementalField : 0u) |
+        (o.gpuWaterESP ? WaterESP : 0u);
+    if (requested && (!waterPathCapabilities || (waterPathCapabilities() & requested) != requested))
+      throw std::invalid_argument("The selected water path requires a matching CUDA companion");
+    const unsigned modes = requested;
+    active = active || modes != 0;
     if (active)
     {
+      if (modes && !exchangeWaterAcceleration)
+        throw std::invalid_argument("The CUDA library lacks flexible-water solver extensions");
       if (!exchangeWaterRequest || !o.gpuFlexibleWaterElectrostatics || !o.gpuInductionMolecularPCG ||
           (request.deviceChecks && o.gpuInductionPollInterval))
         throw std::invalid_argument("Flexible water PCG options require the matching full CUDA water solver.");
       saved = exchangeWaterRequest(&request);
+      if (exchangeWaterAcceleration)
+      {
+        previousModes = exchangeWaterAcceleration(modes);
+        modesActive = true;
+      }
     }
   }
   ~WaterSolveScope()
   {
+    if (modesActive) exchangeWaterAcceleration(previousModes);
     if (active) exchangeWaterRequest(saved);
   }
   WaterSolveScope(const WaterSolveScope&) = delete;
@@ -1441,6 +1463,13 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
   Raspa27Scope p27_mbx_engine("mbx_engine");
   const EvaluationMeasurement measure(*this);
   validateDimerSearch(options, options.gpuPME || options.flexibleWater);
+#ifdef BUILD_MBX_GPU_PME
+  if (options.gpuWaterESP && !(options.flexibleWater && options.gpuPME && options.gpuFlexibleWaterElectrostatics &&
+                               options.gpuInductionMolecularPCG && waterESPEvaluations))
+    throw std::invalid_argument("Water ESP requires flexible MB-pol and the CUDA molecular PCG solver.");
+#else
+  if (options.gpuWaterESP) throw std::invalid_argument("Water ESP requires a CUDA build.");
+#endif
   if (options.flexibleWater && options.gpuLocalRealDispersion &&
       !(raspa_mbx_gpu_dispersion_base_available && raspa_mbx_gpu_dispersion_base_available()))
     throw std::invalid_argument(
@@ -1649,6 +1678,9 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     const bool guess = mutual && options.gpuInductionGeometryGuess;
     const auto overlapBefore = overlap ? overlapCalls() : 0;
     const auto guessBefore = guess ? guessCalls() : 0;
+    if (options.gpuWaterESP && (!waterESPEvaluations || options.guestEwaldPermanent))
+      throw std::invalid_argument("Full water ESP requires a compatible CUDA library and MBX permanent electrostatics");
+    const auto waterESPBefore = options.gpuWaterESP ? waterESPEvaluations() : 0;
     const WaterSolveScope waterScope(options, configuration, this);
 #endif
     const bool requireWaterSolve = options.gpuFlexibleWaterElectrostatics && !options.withoutInduction;
@@ -1664,6 +1696,8 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     if (hostMode == Slot::HostMode::Field)
       hostContribution = 2.0 * slot.system.GetPermanentElectrostaticEnergyExternalFieldContribution();
 #ifdef BUILD_MBX_GPU_PME
+    if (options.gpuWaterESP && waterESPEvaluations() - waterESPBefore != 1)
+      throw std::runtime_error("Water ESP was requested but did not run exactly once. No PME fallback allowed.");
     if (requireESP && (espEvaluations() - espBefore != 1 || statistics.gpuFrameworkCalls == frameworkBefore))
       throw std::runtime_error(
           "MBXGPUCO2ESP requires a successful CUDA framework field and exactly one ESP evaluation.");

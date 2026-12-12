@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 import math
+import re
 from pathlib import Path
 
 UNIT = 1.6605402e-27 * 100**2 * 6.0221419947e23 / 4184.0
@@ -12,6 +13,13 @@ SWITCHES = (
     "MBXGPUInductionBlockCache",
     "MBXGPUWaterElectrostaticNeighborList",
     "MBXGPUOptimizedPMEInterpolation",
+    "MBXGPUWaterPMEFirst",
+    "MBXGPUWaterPolarizableSitesOnly",
+    "MBXGPUWaterConcurrentPIP",
+    "MBXGPUWaterPCGFusion",
+    "MBXGPUWaterDimerWarps",
+    "MBXGPUWaterIncrementalField",
+    "MBXGPUWaterESP",
 )
 
 
@@ -32,6 +40,13 @@ def load_run(root):
         raise ValueError("No uncached evaluations")
     if stats["gpu_and_cache"]["gpu_pme_calls"] != stats["evaluations"]["uncached_exact_scalar"]:
         raise ValueError("Missing GPU PME evaluations")
+    if deck["Systems"][0].get("MBXGPUWaterESP"):
+        log = (root / "run.log").read_text(errors="replace")
+        counters = re.findall(r"MBX_WATER_ESP full=(\d+) direct=(\d+) pressure=(\d+) mesh=(\S+)", log)
+        if not counters or any(row[3] != "20x20x20" for row in counters):
+            raise ValueError("Expected W512 ESP mesh in run.log. Set RASPA_MBX_CACHE_STATS=1")
+        if sum(int(row[0]) for row in counters) < stats["evaluations"]["uncached_exact_scalar"]:
+            raise ValueError("Missing full ESP energy evaluations")
     for flag in SWITCHES:
         value = deck["Systems"][0].pop(flag, False)
         if report["MBXMCExecution"].get(flag, False) != value:
@@ -61,7 +76,7 @@ def max_error(x, y):
     return max(errors)
 
 
-def compare(reference, trial, atol, require_trace=False):
+def compare(reference, trial, atol, require_trace=False, trial_atol=None):
     for filename in ("start.json", "mbx.json", "force_field.json", "h2o.json"):
         if read(reference / filename) != read(trial / filename):
             raise ValueError("Different inputs " + filename)
@@ -79,11 +94,13 @@ def compare(reference, trial, atol, require_trace=False):
     if terms.keys() != terms2.keys():
         raise ValueError("Different MBX term sets")
     errors["final"] = max_error(list(terms.values()), [terms2[k] for k in terms])
-    if require_trace or trace or trace2:
+    if trial_atol is not None or require_trace or trace or trace2:
         if not trace or [(x[0], x[4:]) for x in trace] != [(x[0], x[4:]) for x in trace2]:
             raise ValueError("Missing or mismatched molecular trial trace")
         for i, key in enumerate(("delta", "permanent", "induction"), 1):
             errors["trial_" + key] = max_error([x[i] for x in trace], [x[i] for x in trace2])
+    if trial_atol is not None and errors["trial_delta"] > trial_atol:
+        raise ValueError(f"Trial energy differences above {trial_atol} kcal/mol: {errors['trial_delta']}")
     if max(errors.values()) > atol:
         raise ValueError(f"Energy differences above {atol} kcal/mol: {errors}")
     return {"max_absolute_errors_kcal_mol": errors, "accepted_log_rows": len(events), "molecular_trials": len(trace)}
@@ -95,7 +112,10 @@ if __name__ == "__main__":
     parser.add_argument("trial", type=Path)
     parser.add_argument("--atol", type=float, default=1.0e-11, help="absolute tolerance in kcal/mol per box")
     parser.add_argument("--require-trace", action="store_true")
+    parser.add_argument("--trial-atol", type=float, help="additional bound on matched molecular trial delta U (kcal/mol)")
     args = parser.parse_args()
     if not math.isfinite(args.atol) or args.atol < 0:
         parser.error("invalid energy tolerance")
-    print(json.dumps(compare(args.reference, args.trial, args.atol, args.require_trace), indent=2))
+    if args.trial_atol is not None and (not math.isfinite(args.trial_atol) or args.trial_atol < 0):
+        parser.error("invalid trial tolerance")
+    print(json.dumps(compare(args.reference, args.trial, args.atol, args.require_trace, args.trial_atol), indent=2))
