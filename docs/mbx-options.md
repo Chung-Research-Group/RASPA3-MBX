@@ -28,13 +28,43 @@ Enable the full scalar CUDA path with `MBX_GPU_ELECTROSTATICS=1`. For framework 
 | Declared system | Eligible execution |
 |---|---|
 | Bulk water, fixed population up to 512 | Water CUDA kernels, including 3B and molecular PCG. Flexible water can request ESP. |
-| Rigid framework with `co2` or `co2cm590` | Guest and framework kernels. Standard CO₂ supports molecular PCG. The cm590 variant keeps native CG. |
+| Rigid framework with `co2` or `co2cm590` | Guest and framework kernels. Standard CO₂ supports molecular PCG. The cm590 variant defaults to native CG and allows explicit molecular PCG with PME. |
 | Other rigid single species | Native MBX with eligible GPU reciprocal terms. A bounded 2B/3B cache uses native MBX 1.4.0 scalar polynomials for eligible built-in models. |
 | Mixtures | Native MBX cross terms and eligible reciprocal acceleration, even if a species is temporarily absent. |
 
-The model must be supplied by MBX. The native cache checks its first nonempty sum against full MBX (absolute tolerance `1e-8` kcal/mol), keys terms by all participating coordinates, and resets on cell or model changes. For validation, set `MBX_VERIFY_NATIVE_CLUSTERS=1` to compare every eligible sum. Unsupported local terms use the native calculation. Unsupported explicit ESP or molecular PCG requests fail at startup.
+The model must be supplied by MBX. The native cache checks its first nonempty sum against full MBX (absolute tolerance `1e-8` kcal/mol), keys terms by all participating coordinates, and resets on cell or model changes. For validation, set `MBX_VERIFY_NATIVE_CLUSTERS=1` to compare every eligible sum. Unsupported local terms use the native calculation. Unsupported ESP and incompatible solver requests are rejected.
 
 Inspect `output.MBXMCExecution` for `MBXAccelerationPlan`, `MBXAutomaticOptions`, and `MBXNativeClusterTotals` (2B followed by 3B). Check actual device counters in `MBXPerformanceSummary`. Use `prepare_gpu_npt.py DEST --preset esp --auto` in the flexible W512 example to generate a compact input.
+
+### Molecular PCG and mixed species
+
+Use the following additions to the CUDA example above for a mixture of built-in MBX models. Rebuild the companion and MBX together. All options belong to the same system.
+
+```json
+{
+  "MBXMixtureClusterCache": true,
+  "MBXGPUGeneratedPIPs": true,
+  "MBXGPUGeneratedPIPGradients": true,
+  "MBXPolarizationSolver": "MolecularPCG",
+  "MBXGPUMixedDipoleField": true
+}
+```
+
+| Option | Default | Scope |
+|---|---|---|
+| `MBXMixtureClusterCache` | off | Reuse a scalar dimer or trimer only at matching model IDs, atom counts, cell and imaged coordinates. |
+| `MBXGPUGeneratedPIPs` | off | Batch uncached clusters by ordered model tuple. A native MBX evaluator handles unsupported tuples. |
+| `MBXGPUGeneratedPIPGradients` | off | Evaluate short-range derivatives and cluster virials in native MBX gradient calls. Other derivatives keep their usual paths. |
+| `MBXMolecularPCG` | off | Select molecular block Jacobi on the native MBX operator. The solver choice above sets this for generic systems. |
+| `MBXGPUMixedDipoleField` | on with generic PCG and GPU PME | Apply intermolecular real-space dipole tensors on CUDA. Switch off to retain CPU real space with GPU PME. |
+
+PCG uses MBX electrostatic sites, including virtual sites, and requires `dipole_method` set to `cg`. Permanent real-space fields, intramolecular fields, the block factorization and a final residual check use the CPU. A failed factorization, a monomer with more than 64 sites or a failed residual check returns the solve to native CG. Check `mixed_pcg_calls`, `mixed_pcg_fallbacks` and `mixed_pcg_gpu_matvecs` in `MBXNativeClusterTotals`. Solver agreement depends on the squared residual target. For numerical comparisons set the same `dipole_tolerance` in both `mbx.json` files, for example `1e-26`. The input tolerance is never changed automatically.
+
+For a single `co2cm590` component in a rigid framework, add only `"MBXPolarizationSolver": "MolecularPCG"` to the automatic PME example above. Inspect `MBXGPUInductionMolecularPCG` for this dedicated path. Leave the solver at `Auto` to use native CG. ESP with this component requires native CG.
+
+The generated code evaluates only fitted MBX tuples. For example, Li⁺–H₂O–H₂O has a fitted trimer, whereas H₂O–CO₂ has a fitted dimer and no corresponding mixed trimer in this release. Native MBX still handles the long-range and many-body polarization of the mixture. Check `generated_2b_3b` and `generated_gradient_calls` for actual usage. The existing single-species kernels retain priority. GPU trial scoring checks the force field for each component and can run alongside CPU trial scoring for another component.
+
+New mixed backends save System archive v27. The reader accepts prior v24/v26 checkpoints. Use a coordinate restart to change the solver or polynomial backend. The optional generic solver and generated-polynomial hooks use ELF weak symbols. See [build and regression checks](../src/raspakit/mbx/gpu-pme/generated/README.md).
 
 ### Classical CBMC force field
 
@@ -111,7 +141,7 @@ The seven water options from `MBXGPUWaterPMEFirst` through `MBXGPUWaterESP` requ
 
 **Flexible water.** The [matched W512 inputs](../examples/raspa3_mbx/10_flexible_water512/README.md#matched-water-electrostatics) select PME or ESP. Water ESP uses a fixed 20 × 20 × 20 mesh, splitting parameter 16.5, window width 6 and window parameter 14.5. It changes the numerical electrostatic energy, including the operator in the polarization solve. Dispersion retains its own PME grid. The settings were tested near a 25 Å box length with a 9 Å real-space cutoff. Each orthorhombic cell length must satisfy `16.5 L < 20 π r_c`. Check energy differences before applying this grid to a different system.
 
-Water ESP also requires `MBXGPUFlexibleWaterPressureVirial`. The isotropic pressure calculation uses the same ESP settings in both strained cells. The run stops if the GPU operator or pressure calculation is unavailable. Analytic ESP forces are unsupported. Rebuild the CUDA companion together with RASPA3. Use coordinates to switch operators or to restart from experimental v25 archives. ESP checkpoints use v26 and retain the selected operator. PME continues to write v24.
+Water ESP also requires `MBXGPUFlexibleWaterPressureVirial`. The isotropic pressure calculation uses the same ESP settings in both strained cells. The run stops if the GPU operator or pressure calculation is unavailable. Analytic ESP forces are unsupported. Rebuild the CUDA companion together with RASPA3. Use coordinates to switch operators or to restart from experimental v25 archives. ESP checkpoints use v26 and retain the selected operator. PME without the new mixture options continues to write v24.
 
 **Rigid CO₂.** Build the standalone [CUDA companion](../src/raspakit/mbx/gpu-pme/README.md) with ESP support. The option is available in Monte Carlo for a single rigid MBX `co2` or `co2cm590` component. It uses the same Coulomb split for guest electrostatics, the framework field and mutual induction. Enable `UseMBX`, `MBXUseGPUPME`, `MBXCacheFrameworkField`, `MBXMutualInduction` and the solver for the selected model (molecular PCG for standard `co2`, native CG for `co2cm590`), and set `MBX_GPU_ELECTROSTATICS=1` and `MBX_GPU_FRAMEWORK_FIELD=1`. Change the operator when starting from coordinates. Read v16 binary checkpoints with the branch that wrote them because the laboratory and upstream v16 layouts differ. ESP forces and virials are unavailable. [ESP method](https://doi.org/10.1038/s41467-026-73232-8)
 
