@@ -36,6 +36,32 @@ The model must be supplied by MBX. The native cache checks its first nonempty su
 
 Inspect `output.MBXMCExecution` for `MBXAccelerationPlan`, `MBXAutomaticOptions`, and `MBXNativeClusterTotals` (2B followed by 3B). Check actual device counters in `MBXPerformanceSummary`. Use `prepare_gpu_npt.py DEST --preset esp --auto` in the flexible W512 example to generate a compact input.
 
+### Classical CBMC force field
+
+In `Auto` or `Strict` mode, RASPA checks the declared sites and the classical force field at startup, including when the pore is empty. Supply an element, mass, charge (including zero for an uncharged site when electrostatics is enabled), and pair parameters for each new guest type. The component can override the charge at individual sites.
+
+For example, this entry in `force_field.json` under `PseudoAtoms` sets the carbon charge and Lennard-Jones parameters together. The two parameters are ε/kB in K and σ in Å.
+
+```json
+{
+  "name": "Cco2", "element": "C", "mass": 12.0, "charge": 0.7,
+  "selfInteraction": {"type": "lennard-jones", "parameters": [27.0, 2.8]}
+}
+```
+
+Use either the inline entry or a separate `SelfInteractions` entry for a given type. Types can use different input styles. Supply guest–guest and framework–guest pairs through mixing or `BinaryInteractions`. To disable a pair explicitly, set its `type` to `none` and `parameters` to `[]`. Missing required pairs and duplicate inline/table definitions stop the run. Changing framework–guest parameters can change the target energy. The MBX monomer in the component definition still selects the many-body potential.
+
+GPU trial scoring uses the site composition and pair table independently of the MBX polarization solver. Automatic selection currently covers a single rigid guest species with one to three recognized atomic sites, at most 256 types, and Lennard-Jones, Morse or disabled pairs. It requires truncated or shifted interactions, Ewald electrostatics if charged, and cutoffs inside the minimum-image range. External fields, interpolation grids on the guest sites, flexible frameworks and classical polarization preclude automatic selection. Other compatible CPU paths remain available.
+
+| System option | Operation selected on CUDA |
+|---|---|
+| `MBXGPUCBMCTrialEnergies` | Evaluate trial energies for CBMC moves. |
+| `MBXGPUCBMCBufferedTransfers` | Reuse transfer buffers for GPU trial scoring. |
+| `MBXGPUCBMCReusePacking` | Reuse the packed trial environment while valid. |
+| `MBXGPUFrameworkPairDifference` | Evaluate framework–guest pair differences for rigid frameworks. |
+
+Set individual keys to `false` to opt out. Trial geometry generation is separate. For `co2cm590`, automatic selection keeps native CG. With `RASPA_MBX_CACHE_STATS=1`, check `RASPA_GPU_CBMC_TRIALS` in the run log for executed trials and fallbacks.
+
 ## Selecting the potential
 
 Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]` entry of `simulation.json`. The path is relative to `simulation.json`. Defaults below apply to a fresh run with no environment overrides.

@@ -98,6 +98,61 @@ struct MBXPlan
     }
   }
 
+  // A missing pair and a deliberately disabled pair both become Type::None.
+  // Check the original declarations once for every CBMC guest, even at N=0.
+  static bool usesCBMC(const Component& c)
+  {
+    for (auto m : {Move::Types::SwapCBMC, Move::Types::ReinsertionCBMC, Move::Types::PartialReinsertionCBMC,
+                   Move::Types::SwapMultiTrialCBMC, Move::Types::ReinsertionMultiTrialCBMC,
+                   Move::Types::GibbsSwapCBMC, Move::Types::PairSwapCBMC, Move::Types::GroupSwapCBMC})
+      if (c.mc_moves_probabilities.getProbability(m) > 0) return true;
+    return false;
+  }
+
+  static void checkProposalParameters(const System& system, const Component& c)
+  {
+    const auto& ff = system.forceField;
+    if (ff.useCharge && c.missingChargeType)
+      throw std::invalid_argument("CBMC requires a charge on " + ff.pseudoAtoms.at(*c.missingChargeType).name +
+                                  " in force_field.json or the component, including explicit zero");
+    if (ff.declaredVDW.empty()) return;  // Programmatically constructed table.
+    const auto n = ff.numberOfPseudoAtoms;
+    std::set<std::size_t> sources, partners;
+    for (const auto& site : c.atoms) sources.insert(site.type);
+    if (!ff.omitInterInteractions)
+      for (const auto& other : system.components)
+        for (const auto& site : other.atoms) partners.insert(site.type);
+    for (const auto& site : system.spanOfFrameworkAtoms()) partners.insert(site.type);
+    for (auto i : sources)
+      for (auto j : partners)
+        if (!ff.declaredVDW.at(i * n + j))
+          throw std::invalid_argument("Missing CBMC pair " + ff.pseudoAtoms.at(i).name + " / " +
+            ff.pseudoAtoms.at(j).name + " in force_field.json. Provide self interactions and mixing, "
+            "or explicit BinaryInteractions (type none and parameters [] to disable a pair).");
+  }
+
+  void selectTrials(auto& input, const System& system)
+  {
+    for (const auto& component : system.components)
+      if (usesCBMC(component)) checkProposalParameters(system, component);
+    if (!gpu || system.components.size() != 1 || system.hasExternalField ||
+        (system.framework && !system.framework->rigid)) return;
+    const auto& c = system.components.front();
+    const auto& ff = system.forceField;
+    if (!CBMC::rigidTrialGPUCompatible(ff, c, system.simulationBox)) return;
+    for (const auto& site : c.atoms)
+      if (site.type < system.interpolationGrids.size() && system.interpolationGrids[site.type]) return;
+    if (system.framework) set(input,"MBXGPUFrameworkPairDifference",true);
+    if (!usesCBMC(c)) return;
+    if (CBMC::rigidCO2Composition(ff,c)) set(input,"MBXParallelCO2CBMC",true);
+    set(input,"MBXGPUCBMCTrialEnergies",true);
+    if (flag(input,"MBXGPUCBMCTrialEnergies"))
+    {
+      set(input,"MBXGPUCBMCBufferedTransfers",true);
+      set(input,"MBXGPUCBMCReusePacking",true);
+    }
+  }
+
   void resolve(auto& input, System& system)
   {
     if (!enabled) return;
@@ -147,6 +202,8 @@ struct MBXPlan
       for (auto k : {"MBXLocalWaterClusters", "MBXLocalCO2Clusters", "MBXWaterTrimerCache"})
         set(input,k,false);
     }
+    // Classical trial scoring does not depend on the MBX induction solver.
+    selectTrials(input, system);
     if (!exactGPU) return;
     const auto enable = [&](std::initializer_list<const char*> keys)
     {
@@ -177,11 +234,6 @@ struct MBXPlan
         if (flag(input,"MBXGPUWaterPairTensorReuse")) enable({"MBXGPUWaterPermanentPairReuse"});
         if (flag(input,"MBXGPUWaterPermanentPairReuse")) enable({"MBXGPUWaterIncrementalField"});
       }
-    }
-    if (cap.co2)
-    {
-      enable({"MBXParallelCO2CBMC","MBXGPUCBMCTrialEnergies","MBXGPUFrameworkPairDifference"});
-      if (flag(input,"MBXGPUCBMCTrialEnergies")) enable({"MBXGPUCBMCBufferedTransfers","MBXGPUCBMCReusePacking"});
     }
     if (!local) return;
     enable({"MBXLocalMonomerEnergy","MBXGPUAcceptedDimerCache","MBXGPULocalRealSpaceDispersion"});

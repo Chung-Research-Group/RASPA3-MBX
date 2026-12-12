@@ -13,6 +13,8 @@ import stringutils;
 import json;
 import system;
 import mbx_engine;
+import cbmc_external_energy;
+import interpolation_energy_grid;
 import atom;
 import pseudo_atom;
 import framework;
