@@ -54,6 +54,7 @@ static constexpr auto raspa_run_packed_terms = static_cast<void (*)(void (*)(voi
 extern "C" __attribute__((weak)) void mbx_gpu_full_scf_counters(unsigned long long*, unsigned long long*) noexcept;
 #endif
 #include "gpu-pme/solver_switches.h"
+#include "gpu-pme/water_solve_request.h"
 #if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
 extern "C" __attribute__((weak)) int mbx_gpu_pme_set_pcg_graph(int) noexcept;
 extern "C" __attribute__((weak)) int mbx_gpu_pme_set_pcg_poll_interval(int) noexcept;
@@ -221,6 +222,36 @@ constexpr auto molecularPCGCalls = static_cast<unsigned long long (*)() noexcept
 constexpr auto setMolecularPCG = &mbx_gpu_pme_set_molecular_pcg;
 constexpr auto molecularPCGCalls = &mbx_gpu_pme_molecular_pcg_calls;
 #endif
+// Keep the extra water modes local to a scalar MC request. A companion
+// without this entry point remains valid with all five modes disabled.
+struct WaterSolveScope
+{
+  WaterSolveRequest request;
+  const WaterSolveRequest* saved{};
+  bool active{};
+  WaterSolveScope(const MBXEngine::Options& o, const MBXEngine::Configuration& next, const MBXEngine* owner)
+      : request{o.gpuInductionWarmStart, o.gpuInductionDeviceConvergence, o.gpuInductionBlockCache,
+                o.gpuWaterElectrostaticNeighborList, o.gpuOptimizedPMEInterpolation, next.xyz.data(),
+                o.acceptedWaterXYZ, next.xyz.size(), owner}
+  {
+    if (o.withoutInduction || o.guestEwaldPermanent) return;
+    active = request.warm || request.deviceChecks || request.cacheBlocks || request.neighbors || request.fastInterpolation;
+    if (active)
+    {
+      if (!exchangeWaterRequest || !o.gpuFlexibleWaterElectrostatics || !o.gpuInductionMolecularPCG ||
+          (request.deviceChecks && o.gpuInductionPollInterval))
+        throw std::invalid_argument("Flexible water PCG options require the matching full CUDA water solver.");
+      saved = exchangeWaterRequest(&request);
+    }
+  }
+  ~WaterSolveScope()
+  {
+    if (active) exchangeWaterRequest(saved);
+  }
+  WaterSolveScope(const WaterSolveScope&) = delete;
+  WaterSolveScope& operator=(const WaterSolveScope&) = delete;
+};
+
 // The CUDA extension is switched on for the process; an evaluation sets it and puts it back.
 struct GuestPMEScope
 {
@@ -1618,6 +1649,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     const bool guess = mutual && options.gpuInductionGeometryGuess;
     const auto overlapBefore = overlap ? overlapCalls() : 0;
     const auto guessBefore = guess ? guessCalls() : 0;
+    const WaterSolveScope waterScope(options, configuration, this);
 #endif
     const bool requireWaterSolve = options.gpuFlexibleWaterElectrostatics && !options.withoutInduction;
     const auto waterSolvesBefore = requireWaterSolve ? fullWaterSolveCount() : 0;

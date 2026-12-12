@@ -206,6 +206,11 @@ export struct System
     bool gpuWaterPermanentPairReuse{};
     bool waterOneBodyDA{};
     bool waterCBMCSharedNeighbors{};
+    bool gpuInductionWarmStart{};
+    bool gpuInductionDeviceConvergence{};
+    bool gpuInductionBlockCache{};
+    bool gpuWaterElectrostaticNeighborList{};
+    bool gpuOptimizedPMEInterpolation{};
     bool gpuInductionBatchedChecks{};
     bool gpuCO2SplineReuse{};
     std::map<std::string, bool> requested;

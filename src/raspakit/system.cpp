@@ -2314,6 +2314,11 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
                                    .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                                    .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
                                    .gpuWaterPermanentPairReuse = mbxMCAcceleration.gpuWaterPermanentPairReuse,
+                                   .gpuInductionWarmStart = mbxMCAcceleration.gpuInductionWarmStart,
+                                   .gpuInductionDeviceConvergence = mbxMCAcceleration.gpuInductionDeviceConvergence,
+                                   .gpuInductionBlockCache = mbxMCAcceleration.gpuInductionBlockCache,
+                                   .gpuWaterElectrostaticNeighborList = mbxMCAcceleration.gpuWaterElectrostaticNeighborList,
+                                   .gpuOptimizedPMEInterpolation = mbxMCAcceleration.gpuOptimizedPMEInterpolation,
                                    .gpuInductionBatchedChecks = mbxMCAcceleration.gpuInductionBatchedChecks,
                                    .gpuCO2SplineReuse = mbxMCAcceleration.gpuCO2SplineReuse};
   MBXGuestEwaldGap result;
@@ -2385,6 +2390,11 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
                              .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                              .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
                              .gpuWaterPermanentPairReuse = mbxMCAcceleration.gpuWaterPermanentPairReuse,
+                             .gpuInductionWarmStart = mbxMCAcceleration.gpuInductionWarmStart,
+                             .gpuInductionDeviceConvergence = mbxMCAcceleration.gpuInductionDeviceConvergence,
+                             .gpuInductionBlockCache = mbxMCAcceleration.gpuInductionBlockCache,
+                             .gpuWaterElectrostaticNeighborList = mbxMCAcceleration.gpuWaterElectrostaticNeighborList,
+                             .gpuOptimizedPMEInterpolation = mbxMCAcceleration.gpuOptimizedPMEInterpolation,
                              .gpuInductionBatchedChecks = mbxMCAcceleration.gpuInductionBatchedChecks,
                              .gpuCO2SplineReuse = mbxMCAcceleration.gpuCO2SplineReuse};
   std::optional<MBXEngine::Host> freshHost;
@@ -2394,6 +2404,14 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
       prepared
           ? *prepared
           : freshConfiguration.emplace(mbxConfiguration(spanOfMoleculeAtoms(), component, replacedMolecule, trial));
+  // The pinned configuration may already contain the trial. Read the retained
+  // atoms to disambiguate rejection, memo hits and interleaved energy requests.
+  std::optional<MBXEngine::Configuration> acceptedWater;
+  if (options.gpuInductionWarmStart && replacedMolecule && trial.size() == 3 && !options.withoutInduction)
+  {
+    acceptedWater.emplace(mbxConfiguration(spanOfMoleculeAtoms()));
+    if (acceptedWater->xyz.size() == next.xyz.size()) options.acceptedWaterXYZ = acceptedWater->xyz.data();
+  }
   if (mbxBlockGuestEwaldActive && !directPolarizationOnly)
   {
     // The rigid template determines the MB-pol charges, including when the live molecule coordinates have not changed.

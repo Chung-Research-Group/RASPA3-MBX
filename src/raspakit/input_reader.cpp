@@ -4157,6 +4157,11 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
           if (!caseInSensStringCompare(key.substr(0, 6), "MBXGPU") || flexibleTermGPUOptions.contains(key) ||
               caseInSensStringCompare(key, "MBXGPUFlexibleWaterElectrostatics") ||
               caseInSensStringCompare(key, "MBXGPUInductionMolecularPCG") ||
+              caseInSensStringCompare(key, "MBXGPUInductionWarmStart") ||
+              caseInSensStringCompare(key, "MBXGPUInductionDeviceConvergence") ||
+              caseInSensStringCompare(key, "MBXGPUInductionBlockCache") ||
+              caseInSensStringCompare(key, "MBXGPUWaterElectrostaticNeighborList") ||
+              caseInSensStringCompare(key, "MBXGPUOptimizedPMEInterpolation") ||
               caseInSensStringCompare(key, "MBXGPUInductionGeometryGuess") ||
               caseInSensStringCompare(key, "MBXGPUWaterPairTensorReuse") ||
               caseInSensStringCompare(key, "MBXGPUWaterPermanentPairReuse") ||
@@ -5197,6 +5202,11 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       execution.gpuCO2Trimers = executionOption("MBXGPUCO2Trimers", nullptr, false, true);
       execution.gpuInductionStreamOverlap =
           executionOption("MBXGPUInductionStreamOverlap", nullptr, false, requireExplicitDevice);
+      execution.gpuInductionWarmStart = executionOption("MBXGPUInductionWarmStart", nullptr, false, true);
+      execution.gpuInductionDeviceConvergence = executionOption("MBXGPUInductionDeviceConvergence", nullptr, false, true);
+      execution.gpuInductionBlockCache = executionOption("MBXGPUInductionBlockCache", nullptr, false, true);
+      execution.gpuWaterElectrostaticNeighborList = executionOption("MBXGPUWaterElectrostaticNeighborList", nullptr, false, true);
+      execution.gpuOptimizedPMEInterpolation = executionOption("MBXGPUOptimizedPMEInterpolation", nullptr, false, true);
       execution.gpuInductionGeometryGuess =
           executionOption("MBXGPUInductionGeometryGuess", nullptr, false, requireExplicitDevice);
       execution.gpuWaterDampingTable = executionOption("MBXGPUWaterDampingTable", nullptr, false, true);
@@ -5274,6 +5284,16 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       if (execution.gpuInductionStreamOverlap && (!(inductionModel || frameworkCO2Model) || !mutualInduction.value_or(true)))
         throw std::invalid_argument(
             "MBXGPUInductionStreamOverlap requires mutual induction in bulk water or framework CO2");
+      if ((execution.gpuInductionWarmStart ||
+           execution.gpuInductionDeviceConvergence ||
+           execution.gpuInductionBlockCache ||
+           execution.gpuWaterElectrostaticNeighborList ||
+           execution.gpuOptimizedPMEInterpolation) &&
+          (!flexibleSolver || !mutualInduction.value_or(true) ||
+           (!restartFromBinary && (!useGPUPME || !execution.gpuInductionMolecularPCG))))
+        throw std::invalid_argument("Water PCG optimizations require flexible bulk water MC with full GPU molecular PCG");
+      if (execution.gpuInductionDeviceConvergence && execution.gpuInductionPollInterval)
+        throw std::invalid_argument("Device convergence requires MBXGPUInductionPollInterval = 0");
       if (execution.gpuInductionGeometryGuess && (!(ordinaryMC && waterTermModel) || !mutualInduction.value_or(true) ||
                                                   (!restartFromBinary && !execution.gpuInductionMolecularPCG)))
         throw std::invalid_argument(
@@ -8434,6 +8454,11 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "MBXGPUCompactDimerList",
     "MBXGPUInductionMolecularPCG",
     "MBXGPUInductionStreamOverlap",
+    "MBXGPUInductionWarmStart",
+    "MBXGPUInductionDeviceConvergence",
+    "MBXGPUInductionBlockCache",
+    "MBXGPUWaterElectrostaticNeighborList",
+    "MBXGPUOptimizedPMEInterpolation",
     "MBXGPUInductionGeometryGuess",
     "MBXGPUInductionGraph",
     "MBXGPUCO2ESP",

@@ -89,6 +89,7 @@ __global__ void multiply(Grid g, const double* influence, cufftDoubleComplex* da
     }
     data[k].x*=v; data[k].y*=v;
 }
+template<bool warpReduce>
 __global__ void interpolate(Grid g,const Axis* axes,const double* grid,double* phi,double* field) {
     int site=blockIdx.x, lane=threadIdx.x;
     const Axis* ax=axes+3*site;
@@ -103,6 +104,32 @@ __global__ void interpolate(Grid g,const Axis* axes,const double* grid,double* p
             ey-=u*a*ax[1].gradient[y]*c;
             ez-=u*a*b*ax[2].gradient[z];
         }
+    }
+    if constexpr (warpReduce) {
+        // Preserve the 64-lane binary tree of the reference kernel. Only
+        // the first reduction step needs inter-warp communication.
+        static_assert(Threads==64);
+        __shared__ double upper[4][32];
+        if (lane>=32) {
+            upper[0][lane-32]=v; upper[1][lane-32]=ex;
+            upper[2][lane-32]=ey; upper[3][lane-32]=ez;
+        }
+        __syncthreads();
+        if (lane<32) {
+            v+=upper[0][lane]; ex+=upper[1][lane];
+            ey+=upper[2][lane]; ez+=upper[3][lane];
+            for(int stride=16;stride;stride/=2) {
+                v+=__shfl_down_sync(0xffffffffu,v,stride);
+                ex+=__shfl_down_sync(0xffffffffu,ex,stride);
+                ey+=__shfl_down_sync(0xffffffffu,ey,stride);
+                ez+=__shfl_down_sync(0xffffffffu,ez,stride);
+            }
+            if(!lane) {
+                if(phi) phi[site]=v;
+                if(field) {field[3*site]=ex;field[3*site+1]=ey;field[3*site+2]=ez;}
+            }
+        }
+        return;
     }
     __shared__ double sums[4][Threads];
     sums[0][lane]=v; sums[1][lane]=ex; sums[2][lane]=ey; sums[3][lane]=ez;
@@ -190,6 +217,10 @@ public:
         cuda_ok(cudaGetLastError(),"water PME site geometry");
     }
     unsigned long long graphGeneration{};
+    bool fastGather{};
+    void selectGather(bool fast) {
+        if(fastGather!=fast) {fastGather=fast; ++graphGeneration;}
+    }
     void setPlanStream(cudaStream_t stream) {
         fft_ok(cufftSetStream(forward,stream),"set PCG forward plan stream");
         fft_ok(cufftSetStream(backward,stream),"set PCG inverse plan stream");
@@ -205,7 +236,8 @@ public:
         multiply<<<(freq_count+127)/128,128,0,stream>>>(g,influence,freq,freq_count);
         cuda_ok(cudaGetLastError(),"water PME influence");
         fft_ok(cufftExecZ2D(backward,freq,real),"water PME inverse FFT");
-        interpolate<<<sites,Threads,0,stream>>>(g,axes,real,d_phi,d_field);
+        if(fastGather) interpolate<true><<<sites,Threads,0,stream>>>(g,axes,real,d_phi,d_field);
+        else interpolate<false><<<sites,Threads,0,stream>>>(g,axes,real,d_phi,d_field);
         cuda_ok(cudaGetLastError(),"water PME interpolate");
     }
 

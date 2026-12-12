@@ -1944,6 +1944,8 @@ reported separately at the end of the simulation.
     The two solvers can yield different energies at finite tolerance. A binary restart retains
     its solver. Use a coordinate snapshot when changing solvers.
 
+The [five optional water optimizations](../mbx-options.md) apply to scalar flexible-water MC energies with `MBXGPUFlexibleWaterElectrostatics`, `MBXGPUInductionMolecularPCG`, and mutual induction. Specify these execution options in `Systems[]` on each run, including binary restarts. Each defaults to `false`. The solver retains the full periodic residual check. Dipole and neighbor caches are rebuilt after a restart.
+
 See the [GPU mutual induction inputs](../mbx-cbmc-block.md#gpu-mutual-induction) for the optional overlapping CUDA streams (`MBXGPUInductionStreamOverlap`) and the molecular initial guess for water (`MBXGPUInductionGeometryGuess`). Both default to `false`.
 
 -   `"MBXSettingsFile" : string`\

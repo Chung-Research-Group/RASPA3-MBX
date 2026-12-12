@@ -54,7 +54,8 @@ struct Statistics {
 inline thread_local Statistics statistics;
 
 template<int Sites,class Pair>
-__global__ void prepare(int n, const Pair* pairs, const int* counts, const double* pol, double* inverse) {
+__global__ void prepare(int n, const Pair* pairs, const int* counts, const double* pol, double* inverse, const unsigned char* same) {
+    if (same && same[blockIdx.x]) return;
     constexpr int dim=3*Sites;
     __shared__ double lower[dim][dim];
     __shared__ bool good;
@@ -197,16 +198,16 @@ static __global__ void direction(int dims,const Scalars* s,const double* z,doubl
 
 // M depends only on the current intramolecular geometry and polarizabilities.
 template<int Sites,class Work>
-void factorMolecules(Work& w,int n) {
+void factorMolecules(Work& w,int n,const unsigned char* same=nullptr) {
     w.pcg.reserve(3*n,3*Sites);
-    prepare<Sites><<<n/Sites,threads>>>(n,w.pairs.p,w.neighbor_count.p,w.pol.p,w.pcg.inverse.p);
+    prepare<Sites><<<n/Sites,threads>>>(n,w.pairs.p,w.neighbor_count.p,w.pol.p,w.pcg.inverse.p,same);
 }
 
 // At entry mu contains b = sqrt(alpha) E_perm. The saved factor also supplies
 // the preconditioner for the ensuing solve at this same configuration.
 template<int Sites,class Work>
-void molecularGuess(Work& w,int n) {
-    factorMolecules<Sites>(w,n);
+void molecularGuess(Work& w,int n,const unsigned char* same=nullptr) {
+    factorMolecules<Sites>(w,n,same);
     const int blocks=(n/Sites+threads/32-1)/(threads/32);
     apply<Sites><<<blocks,threads>>>(n/Sites,w.pcg.inverse.p,w.mu.p,w.pcg.z.p);
     full_electrostatics::checkCuda(cudaMemcpy(w.mu.p,w.pcg.z.p,3*n*sizeof(double),cudaMemcpyDeviceToDevice),
@@ -215,7 +216,7 @@ void molecularGuess(Work& w,int n) {
 
 template<int Sites,class Work,class Matvec,class Dot,class Residual>
 void solve(Work& w,int n,double tolerance,double self,int maxiter,Matvec matvec,Dot dot,Residual buildResidual,
-           bool batch,int* iterations,double* residual,bool factorReady=false) {
+           bool batch,int* iterations,double* residual,bool factorReady=false, bool deviceChecks=false) {
     const int dims=3*n, nmol=n/Sites, blocks=(dims+threads-1)/threads;
     Workspace& ws=w.pcg;
     if (!factorReady) factorMolecules<Sites>(w,n);
@@ -269,7 +270,11 @@ void solve(Work& w,int n,double tolerance,double self,int maxiter,Matvec matvec,
         Progress state{};
         while(scheduled<remaining) {
             const bool pair=polling ? polling==2 : (batch && scheduled);
-            const int count=(pair && remaining-scheduled>=2) ? 2 : 1;
+            // Convergence is tested on the device each iteration. The update,
+            // direction and finish kernels freeze the first converged iterate.
+            // Only the readback is delayed. Never exceed the iteration budget.
+            const int group=deviceChecks ? (scheduled ? 2 : 11) : (pair ? 2 : 1);
+            const int count=int(std::min<long long>(group,remaining-scheduled));
             for(int i=0;i<count;++i) {
                 if(graphReady){
                     w.iterationGraph.launch(split);

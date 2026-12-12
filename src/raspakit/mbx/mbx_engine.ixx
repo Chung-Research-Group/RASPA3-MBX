@@ -142,11 +142,18 @@ export struct MBXEngine
     bool localMonomerEnergy{};
     bool gpuWaterPairTensorReuse{};
     bool gpuWaterPermanentPairReuse{};
+    bool gpuInductionWarmStart{};
+    bool gpuInductionDeviceConvergence{};
+    bool gpuInductionBlockCache{};
+    bool gpuWaterElectrostaticNeighborList{};
+    bool gpuOptimizedPMEInterpolation{};
     bool gpuInductionBatchedChecks{};
     std::optional<bool> gpuCO2SplineReuse;
+    // Ephemeral key for warm starts. Neither pointers nor dipoles are part of a restart.
+    const double* acceptedWaterXYZ{};
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
-    using LocalEnergyModes = std::array<bool, 42>;
+    using LocalEnergyModes = std::array<bool, 47>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -187,6 +194,11 @@ export struct MBXEngine
                         localMonomerEnergy,
                         gpuWaterPairTensorReuse,
                         gpuWaterPermanentPairReuse,
+                        gpuInductionWarmStart,
+                        gpuInductionDeviceConvergence,
+                        gpuInductionBlockCache,
+                        gpuWaterElectrostaticNeighborList,
+                        gpuOptimizedPMEInterpolation,
                         gpuInductionBatchedChecks,
                         gpuFlexibleWaterElectrostatics,
                         flexibleWater,
