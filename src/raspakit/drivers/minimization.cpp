@@ -69,6 +69,32 @@ void clipCellStep(BakerStep& step, const MinimizationDofLayout& layout, const Ce
       std::sqrt(std::inner_product(step.displacement.begin(), step.displacement.end(), step.displacement.begin(), 0.0));
 }
 
+// A trial geometry of a line search can make the MBX evaluation fail: overlapping sites, a non-finite term, a
+// breakdown of the dipole solver, or a strained cell narrower than twice a cutoff. Such a trial is rejected like
+// an uphill one, and the step is shortened. Errors of the input or of the memory are not a property of the trial.
+template <class Evaluate>
+bool rejectedMBXTrial(Evaluate&& evaluate, std::string& reason)
+{
+  try
+  {
+    evaluate();
+    return false;
+  }
+  catch (const std::invalid_argument&)
+  {
+    throw;
+  }
+  catch (const std::bad_alloc&)
+  {
+    throw;
+  }
+  catch (const std::exception& e)
+  {
+    reason = e.what();
+    return true;
+  }
+}
+
 #include "mbx_lbfgs.inc"
 
 bool useNegativeModeEscape(BakerStep& step, std::span<const double> gradient, const MinimizationOptions& options)
@@ -109,6 +135,7 @@ double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, 
   DerivativeResults candidate{.gradient = trialGradient, .hessian = unusedHessian};
   const DerivativeCapabilities capabilities{.energy = true, .gradient = true};
   const double roundoff = 32.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(energy));
+  std::string rejection;
 
   auto search = [&](bool negativeMode) -> double
   {
@@ -122,7 +149,11 @@ double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, 
       trial.groupData = system.groupData;
       std::ranges::transform(step.displacement, displacement.begin(), [alpha](double d) { return alpha * d; });
       applyGeneralizedDisplacement(trial, layout, displacement);
-      evaluateDerivatives(trial, layout, capabilities, candidate);
+      if (rejectedMBXTrial([&] { evaluateDerivatives(trial, layout, capabilities, candidate); }, rejection))
+        continue;
+      if (!isFiniteValue(candidate.energy) ||
+          !std::ranges::all_of(trialGradient, [](double g) { return isFiniteValue(g); }))
+        continue;
       const bool downhill = candidate.energy < energy - roundoff && candidate.energy <= energy + 1.0e-4 * alpha * slope;
       // Near a minimum the final Newton step can change the energy by less than a double's resolution.
       // Accept that step only if it brings both gradient measures inside the specified tolerances.
@@ -151,7 +182,8 @@ double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, 
     if (double alpha = search(false); alpha > 0.0) return alpha;
   }
   throw std::runtime_error(std::format(
-      "MBX minimization could not resolve a downhill step; E={:.17g}, max gradient={:.6g}", energy, step.maxGradient));
+      "MBX minimization could not resolve a downhill step; E={:.17g}, max gradient={:.6g}{}{}", energy,
+      step.maxGradient, rejection.empty() ? "" : "; last rejected trial: ", rejection));
 }
 
 // Build a symmetry-aware default phonon band path (HPKOT high-symmetry points and recommended path) for the

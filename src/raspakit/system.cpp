@@ -1769,6 +1769,14 @@ void System::validateMBX() const
     if (!full || std::string_view(full) != "1")
       throw std::invalid_argument("Set MBX_GPU_ELECTROSTATICS=1 when using MBXGPUFlexibleWaterElectrostatics.");
   }
+  // The strained energies of the GPU pressure estimator use full CUDA water electrostatics even with CPU trial
+  // energies: refuse here what the first pressure sample of the production would refuse.
+  if (mbxGPUFlexibleWaterPressureVirial)
+  {
+    const char* full = std::getenv("MBX_GPU_ELECTROSTATICS");
+    if (!full || std::string_view(full) != "1")
+      throw std::invalid_argument("Set MBX_GPU_ELECTROSTATICS=1 when using MBXGPUFlexibleWaterPressureVirial.");
+  }
   if (mbxFlexibleWater && (framework || hasExternalField || tmmc.doTMMC || !mbxMutualInduction ||
                            mbxCBMCBlockLength.value_or(0) > 0 || mbxBlockGuestEwald.value_or(false)))
     throw std::invalid_argument(
@@ -2387,9 +2395,19 @@ std::optional<double> System::flexibleWaterIsotropicMBXVirial(double logVolumeSt
     return 0.0;
   }
   const auto original = mbxHost();
+  // The CUDA water electrostatics take an orthorhombic cell and at most 512 waters. Otherwise the native analytic
+  // central-cell virial of the same Hamiltonian is used, as at a mesh or cutoff boundary.
   for (const std::size_t j : {1uz, 2uz, 3uz, 5uz, 6uz, 7uz})
     if (!(std::abs(original.cell[j]) <= 1.e-10))
-      throw std::invalid_argument("The flexible GPU isotropic virial requires an orthorhombic cell.");
+    {
+      backend = "native_non_orthorhombic";
+      return std::nullopt;
+    }
+  if (moleculeData.size() > 512)
+  {
+    backend = "native_molecule_limit";
+    return std::nullopt;
+  }
 
   // Each strained evaluation scales molecular centers, keeping the two OH lengths and HOH angle fixed.
   // Its independent engine owns its own exact energy, dimer and trimer caches.

@@ -92,6 +92,7 @@ class MBXLBFGS
     GeneralizedHessian unused;
     DerivativeResults trialResults{.gradient = acceptedGradient, .hessian = unused};
     std::vector<double> displacement(gradient.size());
+    std::string rejection;
     // Try the preconditioned steepest-descent direction if the secant approximation gives no admissible step.
     for (;;)
     {
@@ -101,16 +102,16 @@ class MBXLBFGS
         System trial = system;
         std::ranges::transform(direction.displacement, displacement.begin(), [alpha](double d) { return alpha * d; });
         applyGeneralizedDisplacement(trial, layout, displacement);
-        if (!cell.empty())
-        {
-          try { trial.checkMinimumImageCutOffs(); }
-          catch (const std::runtime_error& e)
-          {
-            if (!std::string_view(e.what()).starts_with("[System]: the perpendicular widths")) throw;
-            continue;
-          }
-        }
-        evaluateDerivatives(trial, layout, {.energy = true, .gradient = true}, trialResults);
+        // A cell narrower than twice a cutoff, also at the strained cells of a numerical shear derivative, or an
+        // MBX evaluation that fails at this geometry, rejects the trial: the step is halved.
+        if (rejectedMBXTrial(
+                [&]
+                {
+                  if (!cell.empty()) trial.checkMinimumImageCutOffs();
+                  evaluateDerivatives(trial, layout, {.energy = true, .gradient = true}, trialResults);
+                },
+                rejection))
+          continue;
         if (!isFiniteValue(trialResults.energy) ||
             !std::ranges::all_of(acceptedGradient, [](double g) { return isFiniteValue(g); })) continue;
         const double change = trialResults.energy - energy;
@@ -142,7 +143,8 @@ class MBXLBFGS
       direction = step(gradient, options);
       clipCellStep(direction, layout, cell, options.maximumCellStepLength);
     }
-    throw std::runtime_error(std::format("MBX L-BFGS line search failed at E={:.17g}, max gradient={:.6g}",
-                                         energy, direction.maxGradient));
+    throw std::runtime_error(std::format("MBX L-BFGS line search failed at E={:.17g}, max gradient={:.6g}{}{}",
+                                         energy, direction.maxGradient,
+                                         rejection.empty() ? "" : "; last rejected trial: ", rejection));
   }
 };
