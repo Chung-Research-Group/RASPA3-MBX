@@ -22,8 +22,15 @@ constexpr bool nativeOnly(raspa_mbx::ModelTraits model, std::size_t count, bool 
 static_assert(nativeOnly({}, 2, false));  // mixture
 static_assert(nativeOnly(modelTraits("ch4"), 1, true));
 static_assert(nativeOnly(modelTraits("h2o"), 0, false));
-static_assert(nativeOnly(modelTraits("h2o"), 513, false));
-static_assert(nativeOnly(modelTraits("h2o"), 1, true));
+static_assert(electrostaticsCapabilities(modelTraits("h2o"), 513, false).water);
+static_assert(electrostaticsCapabilities(modelTraits("h2o"), 2048, false).defaultPCG());
+static_assert(nativeOnly(modelTraits("h2o"), (INT_MAX - 128) / 12, false));
+constexpr auto adsorbed = electrostaticsCapabilities(modelTraits("h2o"), 513, true);
+static_assert(adsorbed.water && adsorbed.frameworkWater && adsorbed.molecularPCG && !adsorbed.defaultPCG());
+static_assert(!adsorbed.supportsESP(true) && !adsorbed.supportsESP(false));
+static_assert(!water.frameworkWater && electrostaticsCapabilities(modelTraits("h2o"), 1, true).frameworkWater);
+static_assert(nativeOnly(modelTraits("h2o"), 0, true));
+static_assert(nativeOnly({true, false, false, 3, 3}, 2, true));
 static_assert(nativeOnly(modelTraits("co2"), 1, false));
 static_assert(nativeOnly(modelTraits("co2cm590"), (INT_MAX - 128) / 12, true));
 static_assert(nativeOnly({true, false, false, 3, 3}, 1, false));

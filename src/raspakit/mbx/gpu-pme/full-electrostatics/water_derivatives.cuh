@@ -85,7 +85,7 @@ extern "C" int raspa_gpu_water_electrostatic_derivatives(
     double tolerance, int maxiter, int pcg, double* phi, double* gradient, double* virial, double* stats) {
     using namespace water_full;
     try {
-        if (nmol < 1 || nmol > 512 || !phi || !gradient || !virial || !stats) return 1;
+        if (!validPopulation(nmol) || !phi || !gradient || !virial || !stats) return 1;
         const int n = nmol*4;
         if (!mbx_full_water_reserve_pairs(n)) return 2;
         auto& d = full_electrostatics::workspace<DerivativeBuffers>();

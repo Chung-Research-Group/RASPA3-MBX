@@ -33,7 +33,9 @@ struct MBXPlan
     if (!(input.contains("MBXAcceleration") || input.contains("MBXDevice") ||
           input.contains("MBXElectrostatics") || input.contains("MBXPolarizationSolver") ||
           input.contains("MBXLocalUpdates") || input.contains("MBXCache"))) return;
-    if (!mc) throw std::invalid_argument("MBX acceleration settings require UseMBX and MonteCarlo");
+    if (!mc)
+      throw std::invalid_argument(
+          "MBX acceleration settings require UseMBX and MonteCarlo or single-box MonteCarloTransitionMatrix");
     const auto choice = [&](const char* name, std::initializer_list<std::string_view> choices)
     {
       if (!input.contains(name)) return std::string(*choices.begin());
@@ -109,7 +111,7 @@ struct MBXPlan
     return false;
   }
 
-  static void checkProposalParameters(const System& system, const Component& c)
+  static void checkProposalParameters(const System& system, const Component& c, bool requireHostCharges)
   {
     const auto& ff = system.forceField;
     // A non-regrown guest still contributes to the trial's real-space Coulomb energy.
@@ -124,6 +126,11 @@ struct MBXPlan
     if (ff.omitInterInteractions) requireCharge(c);
     else
       for (const auto& partner : system.components) requireCharge(partner);
+    if (requireHostCharges && ff.useCharge && !ff.declaredCharge.empty())
+      for (const auto& site : system.spanOfFrameworkAtoms())
+        if (!ff.declaredCharge.at(site.type))
+          throw std::invalid_argument("CBMC requires a charge on " + ff.pseudoAtoms.at(site.type).name +
+                                      " in force_field.json, including explicit zero (framework, trial " + c.name + ")");
     if (ff.declaredVDW.empty()) return;  // Programmatically constructed table.
     const auto n = ff.numberOfPseudoAtoms;
     std::set<std::size_t> sources, partners;
@@ -142,8 +149,6 @@ struct MBXPlan
 
   void selectTrials(auto& input, const System& system)
   {
-    for (const auto& component : system.components)
-      if (usesCBMC(component)) checkProposalParameters(system, component);
     if (!gpu || system.hasExternalField || (system.framework && !system.framework->rigid)) return;
     // Enable the backend for the system if any trial can use it. The scoring path
     // rechecks each actual component and box, also after an NPT volume change.
@@ -168,8 +173,14 @@ struct MBXPlan
     }
   }
 
-  void resolve(auto& input, System& system)
+  void resolve(auto& input, System& system, bool tmmc, CIFReader::UseChargesFrom charges)
   {
+    // TMMC collects transition probabilities even for rejected trials. Check
+    // the proposal force field also when individual options bypass Auto.
+    if (enabled || tmmc)
+      for (const auto& component : system.components)
+        if (usesCBMC(component))
+          checkProposalParameters(system, component, tmmc && charges == CIFReader::UseChargesFrom::PseudoAtoms);
     if (!enabled) return;
     const bool single = system.components.size() == 1;
     const bool framework = system.framework.has_value();
@@ -180,11 +191,16 @@ struct MBXPlan
     const auto cap = raspa_mbx::electrostaticsCapabilities(model, n, framework);
     const bool compatible = single && (!framework || (system.framework->rigid && flag(input,"MBXCacheFrameworkField"))) &&
                             (system.components.front().rigid || flexible) && flag(input, "MBXMutualInduction", true);
-    // Never switch from the dedicated kernel to a different operator as
-    // populations change, including the 512 -> 513 water boundary.
-    const bool variableWater = cap.water && system.components.front().swappable;
-    const bool exactGPU = !flag(input, "MBXMolecularPCG") && full && compatible && !variableWater && (cap.water || cap.carbonDioxide()) &&
-                          MBXEngine::supportsClusterDefault(system.mbxSettings, system.mbxHost(), framework, cap.cm590);
+    // The automatic bulk preset uses fixed-population caches. Only the
+    // framework preset selects the insertion/deletion cache policy.
+    const bool frameworkWater = framework && model.water;
+    const bool variableBulkWater = cap.water && !framework && (tmmc || system.components.front().swappable);
+    // The water kernel also accepts the same site fields from the CPU cache.
+    const bool solverGPU = full || (frameworkWater && gpu && environment("MBX_GPU_ELECTROSTATICS"));
+    const bool exactGPU = !flag(input, "MBXMolecularPCG") && solverGPU && compatible && !variableBulkWater &&
+                          (cap.water || cap.carbonDioxide()) &&
+                          MBXEngine::supportsClusterDefault(system.mbxSettings, system.mbxHost(), framework,
+                                                            cap.cm590, frameworkWater);
     if (flexible && gpu && !exactGPU)
     {
       if (requireDevice) throw std::invalid_argument("This flexible water configuration has no full CUDA implementation");
@@ -217,7 +233,7 @@ struct MBXPlan
     }
     nativeClusters = local && single && !model.known() && system.components.front().rigid;
     route = !gpu ? "Native MBX" : !exactGPU ? "Native MBX + eligible reciprocal PME" :
-            (cap.water ? "Water CUDA" : "Framework guest CUDA");
+            frameworkWater ? "Water in framework CUDA" : cap.water ? "Water CUDA" : "Framework guest CUDA";
     if (exactGPU) route += esp ? " ESP" : " PME";
     if (flag(input, "MBXMolecularPCG")) route += " + molecular PCG";
     if (!local)
@@ -233,13 +249,13 @@ struct MBXPlan
       for (auto key : keys) set(input, key, true);
     };
     set(input,"MBXGPUInductionMolecularPCG",pcg);
-    if (pcg || cap.cm590)
+    if (!frameworkWater && (pcg || cap.cm590))
     {
       enable({"MBXGPUInductionStreamOverlap", "MBXGPUInductionGraph"});
       if (pcg && !flexible) set(input,"MBXGPUInductionPollInterval",2);
       if (framework && flag(input,"MBXGPUInductionGraph")) enable({"MBXGPUInductionGraphReuse"});
     }
-    if (cap.water && pcg)
+    if (cap.water && !frameworkWater && pcg)
     {
       if (!flexible || !input.contains("MBXGPUInductionPollInterval") || input.at("MBXGPUInductionPollInterval") == 0)
         enable({"MBXGPUInductionBatchedChecks"});
@@ -259,7 +275,13 @@ struct MBXPlan
       }
     }
     if (!local) return;
-    enable({"MBXLocalMonomerEnergy","MBXGPUAcceptedDimerCache","MBXGPULocalRealSpaceDispersion"});
+    if (frameworkWater)
+    {
+      if (flag(input,"MBXMixtureClusterCache") || flag(input,"MBXGPUGeneratedPIPs")) return;
+      enable({"MBXGPUAcceptedDimerCache"});
+    }
+    else
+      enable({"MBXLocalMonomerEnergy","MBXGPUAcceptedDimerCache","MBXGPULocalRealSpaceDispersion"});
     if (flag(input,"MBXGPUAcceptedDimerCache"))
     {
       enable({"MBXGPUDimerList"});

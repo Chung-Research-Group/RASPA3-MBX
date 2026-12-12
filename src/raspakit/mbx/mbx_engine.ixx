@@ -285,7 +285,7 @@ export struct MBXEngine
 
   /// Check the full CUDA electrostatics route, built-in force field, and periodic cell for the MC cache defaults.
   static bool supportsClusterDefault(const std::string& settings, const Host& host, bool framework,
-                                     bool nativeCG = false);
+                                     bool nativeCG = false, bool frameworkWater = false);
   static bool supportsReciprocalDispersion() noexcept;
 
   /// The energy terms of 'configuration' in 'host'. 'bareHostEnergy' is the electrostatic energy of the host

@@ -3,6 +3,7 @@
 #define MBX_GPU_PME_COMPANION
 #include "../water_solve_request.h"
 #include "../guest_pme_cuda.h"
+#include "../framework_field_cuda.h"
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <algorithm>
@@ -65,6 +66,11 @@ extern "C" unsigned mbx_exchange_water_acceleration(unsigned modes) noexcept {
 thread_local bool nativeCGInitialGuess = false;
 thread_local double* saveChargePotential = nullptr;
 constexpr int threads = 128;
+// Four electrostatic sites per water, each with three components. The
+// largest launch rounds that component count up to a whole block.
+constexpr bool validPopulation(int nmol) {
+    return nmol > 0 && nmol <= (INT_MAX-threads)/12;
+}
 constexpr double invsqrtpi = 0.56418958354775628695;
 
 void check(cudaError_t status, const char* context) {
@@ -78,7 +84,7 @@ void check(cudaError_t status, const char* context) {
 using full_electrostatics::Buffer;
 
 struct TensorPair { double3 r; double radial, iso; int source; };
-struct Steps { double r2, next_r2, pap, ep, ei; induction_checks::State convergence; };
+struct Steps { double r2, next_r2, pap, ep, ei, ext; induction_checks::State convergence; };
 
 // The four periodic indices are distinguished even when H1 and H2 match.
 struct DampingTable {
@@ -160,6 +166,7 @@ struct Work {
     induction_streams::Workspace inductionStreams{"water"};
     molecular_pcg::Workspace pcg;
     Buffer<double> xyz, charge, pol, factor, phi, field, physical, rec_field, mu, residual, p, ap, partial;
+    Buffer<double> host_phi, host_field;
     full_electrostatics::SiteParameters parameters;
     Buffer<TensorPair> pairs;
     PairCache tensorMemo;
@@ -225,11 +232,29 @@ __device__ double block_sum(double val, double* shared) {
     return val;
 }
 
+struct FrameworkCell {
+    double box[9], inv[9];
+    const double* phi;
+    const double3* field;
+};
+
+// MBX stores the three lattice vectors consecutively. The cutoff below half
+// each face separation makes this fractional-image selection unique in range.
+__device__ double3 image(double x, double y, double z, const FrameworkCell& cell) {
+    const double* h=cell.box;
+    const double* a=cell.inv;
+    double u=a[0]*x+a[3]*y+a[6]*z;
+    double v=a[1]*x+a[4]*y+a[7]*z;
+    double w=a[2]*x+a[5]*y+a[8]*z;
+    u-=floor(u+0.5); v-=floor(v+0.5); w-=floor(w+0.5);
+    return make_double3(h[0]*u+h[3]*v+h[6]*w,h[1]*u+h[4]*v+h[7]*w,h[2]*u+h[5]*v+h[8]*w);
+}
+
 // One block per receiving site. Ordered tiles compact the dipole tensors on the
 // GPU so all later SCF matvecs visit the same neighboring sites in the same order.
-template<bool reuseTensors, bool useTable, bool reusePermanent, bool esp>
+template<bool reuseTensors, bool useTable, bool reusePermanent, bool esp, class Geometry>
 __global__ void real_permanent(int n, const double3* xyz, const double* q,
-                  const double* factor, double3 lengths, double cutoff2, double alpha,
+                  const double* factor, Geometry cell, double cutoff2, double alpha,
                   double acc, double gamma34, bool exact, double* phi, double3* field,
                   TensorPair* tensors, int* nrows, double2* memo, const unsigned char* same, const double2* dampingTable,
                   double2* permanent, unsigned* neighbors, const unsigned char* stationary, double4* realPart,
@@ -238,12 +263,13 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
     const double3 ri=xyz[i];
     // Rows with no changed source in either sphere retain the previous
     // tensor list, neighbor mask, and per-site permanent contribution.
-    if(rows.size>=0) {
+    constexpr bool framework = std::is_same_v<Geometry,FrameworkCell>;
+    if constexpr (!framework) if(rows.size>=0) {
         bool changed=false;
         if(tid<rows.size) {
             const int j=rows.dirty[tid];
-            changed = i==j || touches(ri,xyz[j],lengths,cutoff2)
-                     || touches(ri,rows.previous[j],lengths,cutoff2);
+            changed = i==j || touches(ri,xyz[j],cell,cutoff2)
+                     || touches(ri,rows.previous[j],cell,cutoff2);
         }
         if(!__syncthreads_or(changed)) {
             if(!tid) addReal(i,rows.values[i],phi,field,realPart);
@@ -262,12 +288,15 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
         // decision. Keep the original order in both the compacted tensor rows
         // and the FP64 reduction. Unchanged neighbors still use the NEW q[j].
         const int words=(n+31)/32;
-        const int word=i*words+j/32;
+        const size_t word=size_t(i)*words+j/32;
         const bool retained=neighbors && j<n && stationary[i] && stationary[j];
         const bool neighbor=retained && (neighbors[word] & (1u<<(j%32)));
         if(j<n && i!=j && (!retained || neighbor)) {
             const double3 rj=xyz[j];
-            r=make_double3(image(ri.x-rj.x,lengths.x),image(ri.y-rj.y,lengths.y),image(ri.z-rj.z,lengths.z));
+            if constexpr (framework)
+                r=image(ri.x-rj.x,ri.y-rj.y,ri.z-rj.z,cell);
+            else
+                r=make_double3(image(ri.x-rj.x,cell.x),image(ri.y-rj.y,cell.y),image(ri.z-rj.z,cell.z));
             r2=r.x*r.x+r.y*r.y+r.z*r.z;
             // A coincident intermolecular pair has no defined native electrostatic energy.
             // Propagate the singularity through the energy reduction.
@@ -398,7 +427,13 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
     sumphi=block_sum(sumphi,scratch); x=block_sum(x,scratch); y=block_sum(y,scratch); z=block_sum(z,scratch);
     if(!tid) {
         const double value=sumphi-(esp ? water_esp::chargeSelf/sqrt(cutoff2) : 2*invsqrtpi*alpha)*q[i];
-        const double4 record=make_double4(x,y,z,value);
+        double4 record=make_double4(x,y,z,value);
+        if constexpr (framework) {
+            // The static host drives polarization at all four MB-pol sites.
+            // It is not a source in the mutual dipole matrix-vector products.
+            const double3 host=cell.field[i];
+            record=make_double4(x+host.x,y+host.y,z+host.z,value+cell.phi[i]);
+        }
         if(rows.values) rows.values[i]=record;
         addReal(i,record,phi,field,realPart);
         if(exact) nrows[i]=used;
@@ -492,9 +527,10 @@ void dot(Work& w,int n,const double* a,const double* b,double* out,cudaStream_t 
         dot_partial<<<blocks,threads,0,stream>>>(n,a,b,w.partial.p);
     finish_dot<<<1,threads,0,stream>>>(blocks,w.partial.p,out);
 }
-__global__ void finish_energy(Steps* s,double coulomb) {
+__global__ void finish_energy(Steps* s,double coulomb,bool framework) {
     s->ep*=0.5*coulomb;
     s->ei*=-0.5*coulomb;
+    if(framework) s->ext*=0.5*coulomb;
 }
 #include "water_combined_dot.cuh"
 void matvec(Work& w,int n,double self,const double* v,cudaStream_t mainStream=nullptr) {
@@ -531,22 +567,38 @@ extern "C" int mbx_gpu_water_set_native_cg(int enabled) noexcept {
 }
 
 extern "C" bool mbx_full_water_reserve_pairs(int sites) {
+    if (sites % 4 || !water_full::validPopulation(sites / 4)) return false;
     return full_electrostatics::workspace<water_full::Work>().pairs.tryReservePairs(sites);
 }
 
-extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const double* pol,
-    const double* polfac,const double* box,const int* mesh,const double* influence,int order,double cutoff,
+static void solveWater(bool withFramework,int nmol,const double* xyz,const double* q,const double* pol,
+    const double* polfac,const double* box,const double* inverse,const double* host_phi,const double* host_field,
+    const int* mesh,const double* influence,int order,double cutoff,
     double alpha,double acc,double gamma34,double coulomb,double tolerance,int maxiter,int exact,
-    double* eperm,double* eind,int* iterations,double* residual) {
+    double* eperm,double* eperm_ext,double* eind,int* iterations,double* residual) {
     using namespace water_full;
     if(!xyz || !q || !pol || !polfac || !box || !mesh || !influence || !eperm || !eind || !iterations || !residual)
-        throw std::invalid_argument("missing bulk-water GPU data");
-    if(nmol<=0 || nmol>512 || !(alpha>0) || !(cutoff>0) || !(acc>0) || !(tolerance>0) || maxiter<=0 ||
-       !(box[0]>2*cutoff && box[4]>2*cutoff && box[8]>2*cutoff))
-        throw std::invalid_argument("unsupported bulk-water GPU parameters");
-    // (written so that a value that is not a number is refused as well)
-    for(int k:{1,2,3,5,6,7}) if(!(std::abs(box[k])<=1.e-10))
-        throw std::invalid_argument("water GPU solver requires an orthorhombic cell");
+        throw std::invalid_argument("missing water GPU data");
+    if(!validPopulation(nmol) || !(alpha>0) || !(cutoff>0) || !(acc>0) || !(tolerance>0) || maxiter<=0)
+        throw std::invalid_argument("unsupported water GPU parameters");
+    auto* framework=withFramework && !host_phi && !host_field ? mbx_gpu_framework_field_active() : nullptr;
+    FrameworkCell cell{};
+    if(withFramework) {
+        if(!inverse || !eperm_ext || (!framework && (!host_phi || !host_field)))
+            throw std::invalid_argument("missing water framework potential or field");
+        std::copy_n(box,9,cell.box);
+        std::copy_n(inverse,9,cell.inv);
+        for(int k=0;k<3;++k) {
+            const double inverse_height=std::sqrt(inverse[k]*inverse[k]+inverse[k+3]*inverse[k+3]+inverse[k+6]*inverse[k+6]);
+            if(!(inverse_height>0 && 2*cutoff*inverse_height<1))
+                throw std::invalid_argument("water real-space cutoff reaches half a cell face separation");
+        }
+    } else {
+        if(!(box[0]>2*cutoff && box[4]>2*cutoff && box[8]>2*cutoff))
+            throw std::invalid_argument("unsupported bulk-water GPU parameters");
+        for(int k:{1,2,3,5,6,7}) if(!(std::abs(box[k])<=1.e-10))
+            throw std::invalid_argument("bulk-water GPU solver requires an orthorhombic cell");
+    }
     // (a coordinate that is not a number has no mesh point: its index would be outside the mesh)
     for(long k=0;k<3L*4*nmol;++k) if(!std::isfinite(xyz[k]))
         throw std::invalid_argument("nonfinite water site coordinate");
@@ -554,11 +606,11 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     const double lengths[]={box[0],box[4],box[8]};
     Work& w = full_electrostatics::workspace<Work>();
     w.reserve(n,exact!=0);
-    const auto* req=exact ? activeRequest : nullptr;
+    const auto* req=exact && !withFramework ? activeRequest : nullptr;
     if(req && (!mbx_gpu::molecularPCG || req->count!=size_t(nmol)*9 || !req->next))
         throw std::invalid_argument("Invalid flexible-water PCG request");
     // Include the direct-only decomposition printed after the MC run.
-    const bool esp=activeRequest && (accelerationModes & WaterESP);
+    const bool esp=!withFramework && activeRequest && (accelerationModes & WaterESP);
     const unsigned paths=req ? accelerationModes : (esp ? WaterESP : 0u);
     // A negative cache key distinguishes the ESP operator even at equal mesh dimensions.
     const double splitKey=esp ? -1./cutoff : alpha;
@@ -585,7 +637,19 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     if(esp) {
         w.espGrid.prepare(n,w.xyz.p,lengths,cutoff,w.reciprocal);
         mesh=w.espGrid.dims;
-    } else w.reciprocal.prepare(n,w.xyz.p,lengths,mesh,order,alpha,influence);
+    } else w.reciprocal.prepare(n,w.xyz.p,lengths,mesh,order,alpha,influence,false,inverse);
+    if(withFramework) {
+        const double* field=nullptr;
+        if(framework) {
+            mbx_gpu_framework_field_sample(framework,n,w.xyz.p,box,mesh,order,alpha,cutoff,&cell.phi,&field);
+        } else {
+            w.host_phi.upload(host_phi,n);
+            w.host_field.upload(host_field,dims);
+            cell.phi=w.host_phi.p;
+            field=w.host_field.p;
+        }
+        cell.field=reinterpret_cast<const double3*>(field);
+    }
     auto reciprocalPermanent = [&] {
         w.reciprocal.apply(w.charge.p,nullptr,w.phi.p,w.field.p);
         if (saveChargePotential)
@@ -594,9 +658,9 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     };
     reciprocalPermanent();
     bool reusePermanent = mbx_gpu::reuseWaterPermanent;
-    const bool reuseTensors = exact && mbx_gpu::reuseWaterPairTensors &&
+    const bool reuseTensors = !withFramework && exact && mbx_gpu::reuseWaterPairTensors &&
         w.tensorMemo.prepare(n,xyz,polfac,lengths,cutoff,splitKey,acc,gamma34,reusePermanent);
-    const bool useTable = mbx_gpu_get_water_damping_table() &&
+    const bool useTable = !withFramework && mbx_gpu_get_water_damping_table() &&
         prepareDampingTable(w.dampingTable, polfac, n, w.factor.p);
     CleanRows rows;
     const bool reuseField=(paths & WaterIncrementalField) && reuseTensors && reusePermanent;
@@ -623,12 +687,19 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
         else if (reuseTensors) launch(std::true_type{}, std::false_type{});
         else launch(std::false_type{}, std::false_type{});
     };
-    realPermanent(nullptr,nullptr);
+    if(withFramework) {
+        // Bulk cache keys store only three box lengths. Use live lattice
+        // vectors and fresh tensor rows when the cell can be triclinic.
+        real_permanent<false,false,false,false><<<n,threads>>>(
+            n,(double3*)w.xyz.p,w.charge.p,w.factor.p,cell,cutoff*cutoff,alpha,acc,gamma34,exact!=0,
+            w.phi.p,(double3*)w.field.p,w.pairs.p,w.neighbor_count.p,
+            nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,rows,false);
+    } else realPermanent(nullptr,nullptr);
     if(reuseField)
         check(cudaMemcpyAsync(w.fields.previous.p,w.xyz.p,sizeof(double)*dims,cudaMemcpyDeviceToDevice),
               "record previous real field sources");
     initial_mu<<<blocks,threads>>>(dims,w.pol.p,w.field.p,exact!=0,
-                                   nativeCGInitialGuess && !mbx_gpu::inductionGeometryGuess,w.mu.p);
+                                   (nativeCGInitialGuess || withFramework) && !mbx_gpu::inductionGeometryGuess,w.mu.p);
     Steps* s=w.steps.p;
     *iterations=0; *residual=0;
     if(exact) {
@@ -692,13 +763,18 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     }
     dot(w,n,w.charge.p,w.phi.p,&s->ep);
     dot(w,dims,exact?w.physical.p:w.mu.p,w.field.p,&s->ei);
-    finish_energy<<<1,1>>>(s,coulomb);
+    // MBX counts the first half of q * phi_host in ep. Report the other
+    // half separately, independent of the induced dipole energy.
+    if(withFramework) dot(w,n,w.charge.p,cell.phi,&s->ext);
+    finish_energy<<<1,1>>>(s,coulomb,withFramework);
     // (a kernel above that did not start leaves the energies of an earlier call in its buffers)
     check(cudaGetLastError(),"launch water electrostatic kernels");
-    double result[2];
-    check(cudaMemcpy(result,&s->ep,sizeof(result),cudaMemcpyDeviceToHost),"water electrostatic energies");
+    static_assert(offsetof(Steps,ext)==offsetof(Steps,ep)+2*sizeof(double));
+    double result[3];
+    check(cudaMemcpy(result,&s->ep,(withFramework ? 3 : 2)*sizeof(double),cudaMemcpyDeviceToHost),"water electrostatic energies");
     *eperm=result[0]; *eind=result[1];
-    if(!std::isfinite(*eperm) || !std::isfinite(*eind))
+    if(withFramework) *eperm_ext=result[2];
+    if(!std::isfinite(*eperm) || !std::isfinite(*eind) || (withFramework && !std::isfinite(*eperm_ext)))
         throw std::runtime_error("nonfinite MBX CUDA water energy");
     if(esp) {
         if(exact) ++pathStats.fullESP; else ++pathStats.fullESPDirect;
@@ -728,6 +804,23 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     }
     if (exact && mbx_gpu::inductionGeometryGuess) ++molecular_pcg::statistics.geometryGuessCalls;
     mbx_gpu::add_completed_call();
+}
+
+extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const double* pol,
+    const double* polfac,const double* box,const int* mesh,const double* influence,int order,double cutoff,
+    double alpha,double acc,double gamma34,double coulomb,double tolerance,int maxiter,int exact,
+    double* eperm,double* eind,int* iterations,double* residual) {
+    solveWater(false,nmol,xyz,q,pol,polfac,box,nullptr,nullptr,nullptr,mesh,influence,order,cutoff,
+               alpha,acc,gamma34,coulomb,tolerance,maxiter,exact,eperm,nullptr,eind,iterations,residual);
+}
+
+extern "C" void mbx_full_water_framework(int nmol,const double* xyz,const double* q,const double* pol,
+    const double* polfac,const double* box,const double* inverse,const double* host_phi,const double* host_field,
+    const int* mesh,const double* influence,int order,double cutoff,
+    double alpha,double acc,double gamma34,double coulomb,double tolerance,int maxiter,int exact,
+    double* eperm,double* eperm_ext,double* eind,int* iterations,double* residual) {
+    solveWater(true,nmol,xyz,q,pol,polfac,box,inverse,host_phi,host_field,mesh,influence,order,cutoff,
+               alpha,acc,gamma34,coulomb,tolerance,maxiter,exact,eperm,eperm_ext,eind,iterations,residual);
 }
 
 extern "C" unsigned long long mbx_gpu_pme_induction_geometry_guess_calls() noexcept {

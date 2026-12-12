@@ -373,6 +373,14 @@ void runSimulation(InputReader& inputReader)
           throw std::runtime_error("MBXMutualInduction in the input does not match the energy model in the binary "
                                    "restart");
         if (options.cacheHost) system.mbxCacheFrameworkField = options.cacheHost;
+        if ((storedPCG || accel.gpuInductionStreamOverlap) && system.framework && system.components.size() == 1 &&
+            system.components.front().name == "h2o")
+        {
+          const char* hostCache = std::getenv("RASPA_MBX_HOST_CACHE");
+          if (!system.mbxCacheFrameworkField.value_or(hostCache && std::string_view(hostCache) == "1"))
+            throw std::runtime_error(
+                "Continuing GPU induction for water in a framework requires MBXCacheFrameworkField");
+        }
         if (system.mbxMCAcceleration.gpuCO2ESP &&
             (!system.mbxUseGPUPME || !(storedPCG || nativeCM590CG) || !system.mbxMutualInduction ||
              system.mbxCacheFrameworkField == false))

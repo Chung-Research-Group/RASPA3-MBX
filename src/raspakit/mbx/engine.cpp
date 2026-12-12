@@ -179,6 +179,8 @@ struct MBXEngine::Slot
 struct MBXEngine::AcceptedPairCache : raspa_pair_pip::Cache
 {
   std::array<raspa_mbx::NativeClusterLedger, 2> generic;
+  // Adsorption changes the MBX slot (N), even when all surviving guest coordinates are identical.
+  raspa_water_clusters::TrimerCache adsorptionTrimers;
 };
 
 struct MBXEngine::CO2Clusters : raspa_co2_clusters::Cache
@@ -712,10 +714,19 @@ bool gpuFrameworkRequested([[maybe_unused]] const MBXEngine::Options& options)
 #ifdef MBX_HAS_RASPA_GPU_FRAMEWORK_FIELD
 bool evaluateWithGPUFramework(MBXEngine& engine, Slot& slot, bool reuseSites, bool& systemAtFault)
 {
-  if (engine.facts.splineOrder != 6 ||
-      !std::ranges::all_of(slot.runs,
-                           [](const MBXEngine::Run& run) { return raspa_mbx::modelTraits(run.monomer).carbonDioxide(); }))
+  if (engine.facts.splineOrder != 6 || slot.runs.size() != 1) return false;
+  const auto& run = slot.runs.front();
+  const auto model = raspa_mbx::modelTraits(run.monomer);
+  if (run.siteNames.size() != model.atoms) return false;
+  const auto caps = raspa_mbx::electrostaticsCapabilities(model, run.numberOfMolecules, true);
+  if (!caps.carbonDioxide())
+  {
+#ifdef MBX_HAS_RASPA_GPU_WATER_FRAMEWORK
+    if (!caps.frameworkWater || !&mbx_full_water_framework) return false;
+#else
     return false;
+#endif
+  }
   // (the companion is imported weakly: one that is absent, or older than these functions, has no address for them)
   if (!&mbx_gpu_framework_field_create || !&mbx_gpu_framework_field_set_site_reuse ||
       !&mbx_gpu_framework_field_destroy)
@@ -931,13 +942,14 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
     }
     if (!withGradients && order == 3 && slot.useWaterTrimers)
     {
-      const auto oldCount = slot.waterTrimers.oldTermsReused;
-      const auto newCount = slot.waterTrimers.newTermsEvaluated;
-      const auto energy = slot.waterTrimers.evaluate(mbx, engine.statistics.waterTrimerUpdates,
-                                                     engine.statistics.waterTrimerRebuilds, slot.gpuWaterTrimers,
-                                                     slot.waterTrimerIncidentList, slot.gpuWaterTrimerParallelPIP);
-      engine.statistics.waterTrimerOldTerms += slot.waterTrimers.oldTermsReused - oldCount;
-      engine.statistics.waterTrimerNewTerms += slot.waterTrimers.newTermsEvaluated - newCount;
+      auto& trimers = engine.host.charges.empty() ? slot.waterTrimers : engine.acceptedPairs->adsorptionTrimers;
+      const auto oldCount = trimers.oldTermsReused;
+      const auto newCount = trimers.newTermsEvaluated;
+      const auto energy =
+          trimers.evaluate(mbx, engine.statistics.waterTrimerUpdates, engine.statistics.waterTrimerRebuilds,
+                           slot.gpuWaterTrimers, slot.waterTrimerIncidentList, slot.gpuWaterTrimerParallelPIP);
+      engine.statistics.waterTrimerOldTerms += trimers.oldTermsReused - oldCount;
+      engine.statistics.waterTrimerNewTerms += trimers.newTermsEvaluated - newCount;
       return energy;
     }
     if (!withGradients && order == 3 && slot.omitCO2Trimer) return 0.0;
@@ -1194,12 +1206,22 @@ bool MBXEngine::supportsReciprocalDispersion() noexcept
 }
 
 bool MBXEngine::supportsClusterDefault([[maybe_unused]] const std::string& settings, [[maybe_unused]] const Host& host,
-                                       [[maybe_unused]] bool framework, [[maybe_unused]] bool nativeCG)
+                                       [[maybe_unused]] bool framework, [[maybe_unused]] bool nativeCG,
+                                       [[maybe_unused]] bool frameworkWater)
 {
 #if defined(BUILD_MBX_GPU_PME) && defined(MBX_HAS_RASPA_MC_ELECTROSTATICS) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
   const char* full = std::getenv("MBX_GPU_ELECTROSTATICS");
   if (!full || std::string_view(full) != "1") return false;
-  if (framework && (host.charges.empty() || !gpuFrameworkRequested(Options{.hostField = true, .gpuPME = true})))
+  if (frameworkWater)
+  {
+#ifdef MBX_HAS_RASPA_GPU_WATER_FRAMEWORK
+    if (!framework || nativeCG || !&mbx_full_water_framework) return false;
+#else
+    return false;
+#endif
+  }
+  if (framework &&
+      (host.charges.empty() || (!frameworkWater && !gpuFrameworkRequested(Options{.hostField = true, .gpuPME = true}))))
     return false;
   try
   {
@@ -1216,8 +1238,11 @@ bool MBXEngine::supportsClusterDefault([[maybe_unused]] const std::string& setti
     if (!(alpha > 0.0 && density > 0.0 && order == 6 && cutoff > 3.0 && hostFieldSupports(host.cell, cutoff)))
       return false;
     probe.SetPBC(boxOf(host));
+    // The adsorption solver has a triclinic implementation. The legacy
+    // bulk-water CUDA path still requires orthorhombic lattice vectors.
+    if (!framework && !raspa_water_clusters::diagonalCell(probe.GetBox())) return false;
     if (nativeCG) return framework && setNativeCO2CG && raspa_co2_clusters::supported(probe, "co2cm590", false);
-    return framework ? raspa_co2_clusters::supported(probe) : raspa_water_clusters::supported(probe);
+    return framework && !frameworkWater ? raspa_co2_clusters::supported(probe) : raspa_water_clusters::supported(probe);
   }
   catch (const std::exception&)
   {
@@ -1555,7 +1580,8 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
 #ifdef BUILD_MBX_GPU_PME
     if (!options.gpuPME) throw std::invalid_argument("MBXGPUInductionMolecularPCG requires MBXUseGPUPME");
     if (!configuration.xyz.empty() && !capabilities.molecularPCG)
-      throw std::invalid_argument("MBXGPUInductionMolecularPCG requires supported bulk water or framework CO2");
+      throw std::invalid_argument(
+          "MBXGPUInductionMolecularPCG requires supported bulk or adsorbed water or framework CO2");
 #else
     throw std::invalid_argument("MBXGPUInductionMolecularPCG requires a CUDA build");
 #endif
@@ -1566,14 +1592,13 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     throw std::invalid_argument("The selected dispersion option requires MBX prepared with the local dispersion hooks");
 #endif
   synchronize(*this, settings, host, options.gpuPME);
-  if (options.gpuFlexibleWaterElectrostatics && (!options.gpuPME || !capabilities.water))
-    throw std::invalid_argument("MBXGPUFlexibleWaterElectrostatics supports up to 512 bulk MB-pol waters.");
+  if (options.gpuFlexibleWaterElectrostatics && (!options.gpuPME || !capabilities.water || capabilities.frameworkWater))
+    throw std::invalid_argument("MBXGPUFlexibleWaterElectrostatics requires pure bulk MB-pol water and MBXUseGPUPME.");
   // The prepared real-space dispersion ABI uses three physical atoms per monomer.
   // The ordinary MBX dispersion call is valid for all other layouts.
   if ((options.localRealDispersion || options.gpuLocalRealDispersion) && !model.known())
     throw std::invalid_argument("Specialized MBX dispersion requires a single supported water or CO2 model");
-  const bool localWater = options.localWaterClusters.value_or(raspa_water_clusters::requested()) &&
-                          host.charges.empty() && model.water;
+  const bool localWater = options.localWaterClusters.value_or(raspa_water_clusters::requested()) && model.water;
   if (localWater || options.gpuCO2Trimers || options.acceptedDimerCache || options.gpuAcceptedDimerCache ||
       options.waterTrimerCache || options.localCO2Clusters || options.genericLocalClusters || options.generatedPIPs || options.reuseEnergies ||
       (options.hostField && !host.charges.empty()))
@@ -1631,8 +1656,8 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     slot.gpuPackedTermResults = options.gpuPackedTermResults;
     slot.gpuFusedDimerRows = options.gpuFusedDimerRows;
     slot.localMonomerEnergy = options.localMonomerEnergy;
-    slot.useWaterTrimers = options.waterTrimerCache && facts.builtInDatabase && host.charges.empty() &&
-                           model.water && raspa_water_clusters::supported(slot.system);
+    slot.useWaterTrimers = options.waterTrimerCache && facts.builtInDatabase && model.water &&
+                           raspa_water_clusters::supported(slot.system);
     slot.gpuWaterTrimers = options.gpuWaterTrimers && (slot.useWaterTrimers || !options.allowNativeWaterClusters);
     if (slot.gpuWaterTrimers && (!slot.useWaterTrimers || !raspa_water_clusters::gpuWaterTrimerAvailable()))
       throw std::invalid_argument("MBXGPUWaterTrimers requires the MB-pol water trimer CUDA companion");
@@ -1641,7 +1666,8 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     slot.generatedPIPs = options.generatedPIPs && facts.builtInDatabase;
     if (slot.generatedPIPs && !raspa_pip::available())
       throw std::invalid_argument("MBXGPUGeneratedPIPs needs a CUDA companion with generated polynomials");
-    if ((slot.genericLocalClusters || slot.generatedPIPs) && !acceptedPairs)
+    if ((slot.genericLocalClusters || slot.generatedPIPs || (slot.useWaterTrimers && !host.charges.empty())) &&
+        !acceptedPairs)
       acceptedPairs = std::make_unique<AcceptedPairCache>();
     // Native MBX 1.4.0 has no co2cm590 homotrimer PIP. For standard CO2 the
     // polynomial can be explicitly excluded. Induction is evaluated separately.
@@ -1667,7 +1693,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     slot.gpuCompactDimerList = options.gpuCompactDimerList;
     if (slot.usePairCache)
     {
-      slot.pairModel = raspa_pair_pip::specialization(model, !host.charges.empty());
+      slot.pairModel = raspa_pair_pip::specialization(model);
       if (!facts.builtInDatabase || slot.pairModel == raspa_pair_pip::Model::Native ||
           !(model.water ? raspa_water_clusters::supported(slot.system)
                         : raspa_co2_clusters::supported(slot.system, pure->monomer, false)))
@@ -2227,6 +2253,7 @@ MBXEngine::Statistics& MBXEngine::Statistics::operator+=(const Statistics& other
   co2ClusterRebuilds += other.co2ClusterRebuilds;
   for (std::size_t i = 0; i < genericReused.size(); ++i)
   {
+    genericGenerated[i] += other.genericGenerated[i];
     genericReused[i] += other.genericReused[i];
     genericEvaluated[i] += other.genericEvaluated[i];
     genericFallbacks[i] += other.genericFallbacks[i];
@@ -2261,13 +2288,6 @@ MBXEngine::Statistics& MBXEngine::Statistics::operator+=(const Statistics& other
   mixedGPUCalls += other.mixedGPUCalls;
   mixedGPUFallbacks += other.mixedGPUFallbacks;
   generatedGradientCalls += other.generatedGradientCalls;
-  for (std::size_t i=0;i<2;++i)
-  {
-    genericGenerated[i]+=other.genericGenerated[i];
-    genericReused[i]+=other.genericReused[i];
-    genericEvaluated[i]+=other.genericEvaluated[i];
-    genericFallbacks[i]+=other.genericFallbacks[i];
-  }
   rebuilds += other.rebuilds;
   reuses += other.reuses;
   gpuPMECalls += other.gpuPMECalls;

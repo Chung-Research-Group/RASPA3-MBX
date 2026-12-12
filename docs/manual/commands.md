@@ -701,8 +701,8 @@ reported separately at the end of the simulation.
     Use the built-in MBX 1.4.0 water parameters, sixth-order splines and
     even grids. For fixed cells give the selected terms explicit
     `grid_fftdim_elec` and/or `grid_fftdim_disp` arrays in mbx.json.
-    The CUDA dipole solve uses `dipole_method = cg` and requires at most
-    512 waters in an orthorhombic box with lengths greater than twice
+    The CUDA dipole solve uses `dipole_method = cg` and requires enough device
+    memory for the pair buffer in an orthorhombic box with lengths greater than twice
     the real-space cutoff. If these conditions cease to hold, native MBX
     evaluates the complete electrostatic term. The minimization JSON
     records `gpuElectrostaticCalls`, `nativeElectrostaticFallbacks`,
@@ -1936,8 +1936,8 @@ reported separately at the end of the simulation.
     Selects molecular block-Jacobi preconditioned conjugate gradients for mutual induction.
     The default is `false` (ordinary conjugate gradients). Requires `MBXUseGPUPME`,
     `MBX_GPU_ELECTROSTATICS=1` and a CUDA companion with PCG support. The full electrostatics
-    path supports bulk MB-pol water (rigid or flexible, up to 512 molecules) or
-    rigid CO₂ in a rigid framework with a cached framework field, using order-6 PME.
+    path supports bulk MB-pol water (rigid or flexible) or one rigid guest species
+    (MB-pol water or CO₂) in a rigid framework with a cached field, using order-6 PME.
     Flexible water also requires `MBXGPUFlexibleWaterElectrostatics`. See the
     [flexible MC settings](../../examples/raspa3_mbx/10_flexible_water512/README.md#optional-acceleration).
     Each PCG solve checks the squared norm of the residual reconstructed from the final dipoles.
