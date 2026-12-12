@@ -82,7 +82,7 @@ def volume(cell):
 
 
 def evaluate(executable, folder, cell, xyz, rigid, *, fixed=False, gpu=False, steps=1, cluster=False,
-             omit_trimer=False, checkpoint_run=False, resume_from=None):
+             omit_trimer=False, checkpoint_run=False, resume_from=None, terms=False):
     folder.mkdir()
     sim = load(FIXTURE / "simulation.json")
     sim["MaximumNumberOfMinimizationSteps"] = steps
@@ -100,6 +100,9 @@ def evaluate(executable, folder, cell, xyz, rigid, *, fixed=False, gpu=False, st
                CellType="Fixed" if fixed else "Regular", MinimizationAlgorithm="LBFGS")
     if gpu:
         sys["MBXMinimizationGPUWater"] = True
+    if terms:
+        sys.update(MBXMinimizationGPUWaterDimer=True, MBXMinimizationGPUWaterDispersion=True,
+                   MBXMinimizationGPUWaterElectrostatics=True, MBXMinimizationMolecularPCG=True)
     component = load(FIXTURE / "h2o.json")
     if rigid:
         component["Type"] = "rigid"
@@ -142,7 +145,7 @@ def evaluate(executable, folder, cell, xyz, rigid, *, fixed=False, gpu=False, st
     return out
 
 
-def verify(executable, root, rigid, gpu):
+def verify(executable, root, rigid, gpu, terms=False):
     name = "rigid" if rigid else "flexible"
     xyz = water_geometry(rigid)
     base = evaluate(executable, root/(name+"-reference"), BASE_CELL, xyz, rigid)["mbx"]
@@ -172,7 +175,23 @@ def verify(executable, root, rigid, gpu):
         close(analytic, fd, 6e-4, f"{name} dH/d(strain {basis})", rtol=2e-5)
         errors.append(abs(analytic-fd))
     if gpu:
-        device = evaluate(executable, root/(name+"-cuda"), BASE_CELL, xyz, rigid, gpu=True)["mbx"]
+        device = evaluate(executable, root/(name+"-cuda"), BASE_CELL, xyz, rigid, gpu=True, terms=terms)["mbx"]
+        if terms:
+            if not all(device[k] > 0 for k in ("gpuDimerCalls", "gpuDispersionCalls", "gpuElectrostaticCalls",
+                                                 "lastIterations")) or device["nativeElectrostaticFallbacks"]:
+                raise AssertionError("Missing CUDA derivatives on the orthorhombic cell")
+            if not 0 <= device["lastResidual"] < 1e-16:
+                raise AssertionError("Unconverged induced dipoles")
+            tilted = [row[:] for row in BASE_CELL]
+            tilted[1][0] = 0.1
+            tilted_ref = evaluate(executable, root/(name+"-tilted-ref"), tilted, xyz, rigid)["mbx"]
+            tilted_gpu = evaluate(executable, root/(name+"-tilted-gpu"), tilted, xyz, rigid,
+                                  gpu=True, terms=True)["mbx"]
+            if tilted_gpu["gpuElectrostaticCalls"] or not tilted_gpu["nativeElectrostaticFallbacks"]:
+                raise AssertionError("A tilted box must use native electrostatic derivatives")
+            close(tilted_gpu["energyKcalPerMol"], tilted_ref["energyKcalPerMol"], 2e-7, name+" tilted CPU/GPU U")
+            for a, b in zip(tilted_gpu["initialCellGradientKcalPerMol"], tilted_ref["initialCellGradientKcalPerMol"]):
+                close(a, b, 2e-4, name+" tilted CPU/GPU strain")
         if (not device["gpuWaterRequested"] or device["threeBodyBackend"] != "CUDA"
                 or device["gpuWaterTrimerEnergyGradientCalls"] < 1):
             raise AssertionError("CUDA did not evaluate the periodic trimer energy and gradient")
@@ -212,13 +231,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True, help="RASPA3 executable or launcher")
     parser.add_argument("--gpu", action="store_true", help="also compare CUDA against native CPU")
+    parser.add_argument("--gpu-terms", action="store_true", help="check CUDA 2B, 3B, dispersion and electrostatics")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="mbx-cell-") as directory:
         root = Path(directory)
         evaluate(binary, root/"cluster-with-cell", BASE_CELL, water_geometry(False), False, cluster=True)
         for rigid in (False, True):
-            verify(binary, root, rigid, args.gpu)
+            verify(binary, root, rigid, args.gpu or args.gpu_terms, args.gpu_terms)
 
 
 if __name__ == "__main__":

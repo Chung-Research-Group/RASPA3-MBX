@@ -274,7 +274,8 @@ export struct MBXEngine
   double fullEnergyAndGradients(const std::string& settings, const Host& host, const Configuration& configuration,
                                 std::span<double> gradients, bool isolatedCluster,
                                 std::atomic_size_t* gpuWaterTrimerCalls = nullptr, std::array<double, 9>* virial = nullptr,
-                                bool gpuPeriodicWater = false);
+                                bool gpuPeriodicWater = false, unsigned waterTerms = 0,
+                                std::array<double, 8>* waterStats = nullptr);
 
   /// The permanent electrostatic energy of the host charges without any molecule.
   [[nodiscard]] double bareHostEnergy(const std::string& settings, const Host& host);

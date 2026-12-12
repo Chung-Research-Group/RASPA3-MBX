@@ -61,6 +61,7 @@ void runSimulation(InputReader& inputReader)
     std::optional<bool> minimizationCluster;
     bool minimizationGPUWaterTrimer;
     bool minimizationGPUWater;
+    unsigned minimizationWaterTerms;
     bool minimizationLBFGS;
   };
   std::vector<InputAcceleration> acceleration;
@@ -78,7 +79,7 @@ void runSimulation(InputReader& inputReader)
            system.forceField.mbxGPUCBMCResidentGuests, system.forceField.mbxGPUCBMCBufferedTransfers,
            system.mbxMinimizationBoundarySpecified ? std::optional<bool>{system.mbxMinimizationCluster} : std::nullopt,
            system.mbxMinimizationGPUWaterTrimerCalls && !system.mbxMinimizationGPUWater,
-           system.mbxMinimizationGPUWater, system.mbxMinimizationLBFGS});
+           system.mbxMinimizationGPUWater, system.mbxMinimizationWaterTerms, system.mbxMinimizationLBFGS});
     }
   }
   auto applyInputDevices = [&](std::vector<System>& systems)
@@ -113,6 +114,8 @@ void runSimulation(InputReader& inputReader)
               "use a coordinate restart to change the boundary");
         system.mbxMinimizationLBFGS = options.minimizationLBFGS;
         system.mbxMinimizationGPUWater = options.minimizationGPUWater;
+        system.mbxMinimizationWaterTerms = options.minimizationWaterTerms;
+        system.mbxWaterDerivativeStats = {};
         if (options.minimizationGPUWaterTrimer || options.minimizationGPUWater)
         {
           if (options.minimizationGPUWater && system.mbxMinimizationCluster)
@@ -262,6 +265,8 @@ void runSimulation(InputReader& inputReader)
         if ((system.mbxMCAcceleration.gpuInductionStreamOverlap || savedPairOptions.gpuInductionGeometryGuess) &&
             (!system.mbxUseGPUPME || !system.mbxMutualInduction))
           throw std::runtime_error("Archived induction solver requires CUDA and mutual induction.");
+        if (system.mbxMCAcceleration.gpuWaterPairTensorReuse && !system.mbxUseGPUPME)
+          throw std::runtime_error("Water-pair tensor reuse requires CUDA electrostatics on continuation.");
         if (!options.mc.requested.contains("MBXWaterTrimerCache"))
           system.mbxMCAcceleration.waterTrimerCache = storedWaterCache;
         if (!options.mc.requested.contains("MBXLocalCO2Clusters"))

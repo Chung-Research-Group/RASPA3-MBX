@@ -116,6 +116,8 @@ __global__ void interpolate(Grid g,const Axis* axes,const double* grid,double* p
         if (field) for(int d=0;d<3;++d) field[3*site+d]=sums[1+d][0];
     }
 }
+#include "water_reciprocal_derivatives.cuh"
+
 class Operator {
 public:
     Operator()=default;
@@ -205,6 +207,27 @@ public:
         fft_ok(cufftExecZ2D(backward,freq,real),"water PME inverse FFT");
         interpolate<<<sites,Threads,0,stream>>>(g,axes,real,d_phi,d_field);
         cuda_ok(cudaGetLastError(),"water PME interpolate");
+    }
+
+    // Combined charge/dipole reciprocal derivatives at fixed converged dipoles.
+    // Caller owns all device arrays and initializes the nine virial entries.
+    void derivatives(const double* q, const double* mu, double* phi, double* grad,
+                     double* virial, double alpha) {
+        if (!influenceReady || !sites || !(alpha>0) || alpha!=kappa ||
+            !q || !mu || !phi || !grad || !virial)
+            throw std::invalid_argument("Water PME derivatives require prepared splines, matching alpha and device arrays");
+        setPlanStream(nullptr);
+        cuda_ok(cudaMemsetAsync(real,0,real_count*sizeof(double),nullptr),"clear derivative PME mesh");
+        assign<<<sites,Threads>>>(g,axes,q,mu,real);
+        cuda_ok(cudaGetLastError(),"spread derivative charge and dipole mesh");
+        fft_ok(cufftExecD2Z(forward,real,freq),"derivative forward FFT");
+        constexpr double pi = 3.141592653589793238462643383279502884;
+        convolve_derivatives<128><<<(freq_count+127)/128,128>>>(
+            g,influence,layoutEnabled,freq,freq_count,(pi/alpha)*(pi/alpha),virial);
+        cuda_ok(cudaGetLastError(),"convolve PME derivatives");
+        fft_ok(cufftExecZ2D(backward,freq,real),"derivative inverse FFT");
+        interpolate_derivatives<<<sites,Threads>>>(g,axes,real,q,mu,phi,grad,virial);
+        cuda_ok(cudaGetLastError(),"gather PME derivatives");
     }
 private:
     void releaseGrid() {

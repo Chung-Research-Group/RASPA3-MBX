@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <cub/device/device_radix_sort.cuh>
 #include <limits>
+#include <map>
+#include <memory>
+#include <vector>
 #include <new>
 
 #include "reciprocal_dispersion_api.hpp"
@@ -312,3 +315,5 @@ extern "C" int raspa_reciprocal_delta(void* ctx, int n, const RaspaReciprocalSit
     return 2;
   return 0;
 }
+
+#include "water_dispersion_gradient.cuh"

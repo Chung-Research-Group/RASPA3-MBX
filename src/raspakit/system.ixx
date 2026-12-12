@@ -217,6 +217,8 @@ export struct System
   bool mbxFlexibleWater{false};        ///< Sample the MB-pol one-body deformation energy of unconstrained bulk water.
   bool mbxMinimizationLBFGS{false};  ///< Runtime optimizer selection, including on binary continuation.
   bool mbxNumericalShear{false};  ///< Runtime fallback for native libraries without the symmetric dipole virial.
+  unsigned mbxMinimizationWaterTerms{};  ///< Periodic derivatives: 1 dimer, 2 dispersion, 4 electrostatics, 8 molecular PCG.
+  std::array<double, 8> mbxWaterDerivativeStats{};  ///< Per-run counts and last polarization diagnostics, not checkpoint data.
   bool mbxMinimizationGPUWater{false};  ///< Periodic water trimer energy, Cartesian gradients and virial on CUDA.
   bool mbxMinimizationCluster{false};  ///< Use the isolated native MBX Hamiltonian during fixed-cell minimization.
   // Trial and Hessian-displacement copies share the count of successful CUDA evaluations for this system.

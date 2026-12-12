@@ -1271,7 +1271,14 @@ void Minimization::output()
         writeArray(json, finalCellGradient, Units::EnergyToKCalPerMol);
         std::print(json, ", \"fixedPMEGrids\": {}, ", system.mbxMinimizationMeshesJSON());
       }
-      std::print(json, "\"gpuWaterRequested\": {}, \"gradientsKcalPerMolAngstrom\": [", system.mbxMinimizationGPUWater);
+      const auto& ws = system.mbxWaterDerivativeStats;
+      std::print(json, "\"gpuWaterRequested\": {}, \"waterDerivativeTerms\": {}, "
+                       "\"gpuDimerCalls\": {}, \"gpuDispersionCalls\": {}, \"gpuElectrostaticCalls\": {}, "
+                       "\"nativeElectrostaticFallbacks\": {}, \"lastPermanentKcalMol\": {}, "
+                       "\"lastInducedKcalMol\": {}, \"lastIterations\": {}, \"lastResidual\": {}, "
+                       "\"gradientsKcalPerMolAngstrom\": [",
+                 system.mbxMinimizationGPUWater || system.mbxMinimizationWaterTerms != 0,
+                 system.mbxMinimizationWaterTerms, ws[0], ws[1], ws[2], ws[3], ws[4], ws[5], ws[6], ws[7]);
       const auto dynamics = system.spanOfMoleculeDynamics();
       for (std::size_t i = 0; i < dynamics.size(); ++i)
       {

@@ -26,6 +26,7 @@ extern "C" int mbx_gpu_get_water_damping_table() noexcept;
 
 namespace water_full {
 thread_local bool nativeCGInitialGuess = false;
+thread_local double* saveChargePotential = nullptr;
 constexpr int threads = 128;
 constexpr double invsqrtpi = 0.56418958354775628695;
 
@@ -420,6 +421,9 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     w.parameters.update(w.charge,w.pol,w.factor,q,pol,polfac,n);
     w.reciprocal.prepare(n,w.xyz.p,lengths,mesh,order,alpha,influence);
     w.reciprocal.apply(w.charge.p,nullptr,w.phi.p,w.field.p);
+    if (saveChargePotential)
+        check(cudaMemcpyAsync(saveChargePotential,w.phi.p,n*sizeof(double),cudaMemcpyDeviceToDevice),
+              "save reciprocal charge potential");
     const bool reuseTensors = exact && mbx_gpu::reuseWaterPairTensors &&
         w.tensorMemo.prepare(n,xyz,polfac,lengths,cutoff,alpha);
     const bool useTable = mbx_gpu_get_water_damping_table() &&
@@ -438,7 +442,8 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
         if (useTable) dispatch(std::false_type{}, std::true_type{});
         else dispatch(std::false_type{}, std::false_type{});
     }
-    initial_mu<<<blocks,threads>>>(dims,w.pol.p,w.field.p,exact!=0,nativeCGInitialGuess,w.mu.p);
+    initial_mu<<<blocks,threads>>>(dims,w.pol.p,w.field.p,exact!=0,
+                                   nativeCGInitialGuess && !mbx_gpu::inductionGeometryGuess,w.mu.p);
     Steps* s=w.steps.p;
     *iterations=0; *residual=0;
     if(exact) {
@@ -517,3 +522,5 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
 extern "C" unsigned long long mbx_gpu_pme_induction_geometry_guess_calls() noexcept {
     return molecular_pcg::statistics.geometryGuessCalls;
 }
+
+#include "water_derivatives.cuh"

@@ -1458,13 +1458,8 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
   }
   if (options.gpuInductionMolecularPCG)
   {
-    // The flexible-water block is rebuilt from the current four-site real-space tensor on every solve.
-    // Keep geometry predictors and inter-trial tensor reuse independently disabled on this path.
-    if (options.flexibleWater && (!options.gpuFlexibleWaterElectrostatics || options.gpuInductionGeometryGuess ||
-                                  options.gpuWaterPairTensorReuse))
-      throw std::invalid_argument(
-          "Flexible molecular PCG requires full flexible-water GPU electrostatics "
-          "without a molecular dipole guess or inter-trial pair-tensor reuse.");
+    if (options.flexibleWater && !options.gpuFlexibleWaterElectrostatics)
+      throw std::invalid_argument("Flexible molecular PCG requires full flexible-water GPU electrostatics.");
 #ifdef BUILD_MBX_GPU_PME
     if (!options.gpuPME) throw std::invalid_argument("MBXGPUInductionMolecularPCG requires MBXUseGPUPME");
 #else
@@ -1820,10 +1815,14 @@ static double periodicWaterTrimerDerivatives(const std::vector<double>& box, con
   return energy;
 }
 
+#include "water_pair_dispersion.inc"
+#include "water_minimization.inc"
+
 double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host& host,
                                          const Configuration& configuration, std::span<double> gradients,
                                          bool isolatedCluster, std::atomic_size_t* gpuWaterTrimerCalls,
-                                         std::array<double, 9>* virial, bool gpuPeriodicWater)
+                                         std::array<double, 9>* virial, bool gpuPeriodicWater,
+                                         unsigned waterTerms, std::array<double, 8>* waterStats)
 {
   const EvaluationMeasurement measure(*this);
   if (gpuPeriodicWater)
@@ -1864,6 +1863,23 @@ double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host
     else if (gpuWaterTrimerCalls) boundary = Slot::HostMode::ClusterGPUWaterTrimer;
     Slot& slot = acquire(*this, configuration, boundary, false);
     slot.system.ResetDipoleHistory();
+    if (waterTerms)
+    {
+      if (isolatedCluster || (waterTerms & ~15u)) throw std::invalid_argument("Invalid periodic water derivative options");
+      std::array<double, 8> scratch{};
+      std::vector<double> grad(gradients.size());
+      std::array<double, 9> vir{};
+      const double value = periodicWaterDerivatives(slot.system, waterTerms, gpuWaterTrimerCalls,
+                                                    grad, vir, waterStats ? *waterStats : scratch);
+      if (!isFiniteDouble(value) || !std::ranges::all_of(grad, isFiniteDouble) ||
+          !std::ranges::all_of(vir, isFiniteDouble))
+        throw std::runtime_error("Invalid water derivative or energy");
+      std::ranges::copy(grad, gradients.begin());
+      if (virial) *virial = vir;
+      ++statistics.gradientCalls;
+      measure.finish(statistics.perfGradientWallSeconds);
+      return value;
+    }
     double total{};
     std::vector<double> trimerGradient;
     std::array<double, 9> trimerVirial{};

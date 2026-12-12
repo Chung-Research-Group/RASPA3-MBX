@@ -688,10 +688,33 @@ reported separately at the end of the simulation.
     with prime factors at most seven. For a fixed-cell reference use the
     same explicit grids as `mbx.fixedPMEGrids` in the output.
 
-    `MBXMinimizationGPUWater` evaluates the three-body energy, gradients and
-    virial of pure periodic MB-pol water on CUDA. Other terms including
-    mutual polarization use native MBX. Disable this option to use the CPU
-    throughout. The Monte Carlo acceleration flags do not select this path.
+    For periodic pure MB-pol water, select the CUDA derivative routines independently.
+    `MBXMinimizationGPUWater` selects the three-body polynomial.
+    `MBXMinimizationGPUWaterDimer`, `MBXMinimizationGPUWaterDispersion`
+    and `MBXMinimizationGPUWaterElectrostatics` select the two-body polynomial,
+    dispersion and permanent plus induced electrostatics, respectively.
+    `MBXMinimizationMolecularPCG` preconditions the electrostatic solve.
+    All five options default to false. Set them again on binary continuation.
+    The CPU evaluates the monomer deformation, maps the virtual-site gradient
+    to real atoms and applies the geometry-dependent charge derivatives.
+
+    Use the built-in MBX 1.4.0 water parameters, sixth-order splines and
+    even grids. For fixed cells give the selected terms explicit
+    `grid_fftdim_elec` and/or `grid_fftdim_disp` arrays in mbx.json.
+    The CUDA dipole solve uses `dipole_method = cg` and requires at most
+    512 waters in an orthorhombic box with lengths greater than twice
+    the real-space cutoff. If these conditions cease to hold, native MBX
+    evaluates the complete electrostatic term. The minimization JSON
+    records `gpuElectrostaticCalls`, `nativeElectrostaticFallbacks`,
+    `gpuDimerCalls`, `gpuDispersionCalls` and the last squared residual.
+    Check numeric agreement at the desired dipole tolerance before timing.
+
+    In flexible bulk water Monte Carlo the permitted moves are translation,
+    rotation, single-atom displacement and volume change. A single-atom
+    displacement changes the internal geometry. The delayed-acceptance
+    correction includes the MB-pol deformation energy. Leave
+    `ReinsertionProbability` at zero. CUDA minimization options are independent
+    of the Monte Carlo options.
 
     Stock MBX 1.4 uses different shear conventions for real and reciprocal
     dipole interactions. With that library RASPA differentiates the energy

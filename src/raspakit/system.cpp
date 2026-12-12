@@ -1852,7 +1852,7 @@ void System::validateMBXMinimization() const
         "MC proposal, scalar cache and surrogate options cannot be used for native MBX minimization");
   for (const auto& [name, enabled] : mbxMCAcceleration.requested)
     if (enabled) throw std::invalid_argument(std::format("MBX minimization does not use the MC option '{}'", name));
-  if (mbxMinimizationGPUWater && (mbxMinimizationCluster || components.size() != 1 || components.front().name != "h2o"))
+  if ((mbxMinimizationGPUWater || mbxMinimizationWaterTerms) && (mbxMinimizationCluster || components.size() != 1 || components.front().name != "h2o"))
     throw std::invalid_argument("MBXMinimizationGPUWater requires a periodic box of pure MB-pol water");
   if (mbxMinimizationCluster)
   {
@@ -1958,7 +1958,8 @@ thread_local PinnedMBXTrial pinnedMBXTrial;
 bool System::beginMBXTrialWindow() const
 {
   if (!mbxMCAcceleration.localMonomerEnergy || !usesMBX() || !mbxDelayedAcceptance || mbxBlockSurrogate ||
-      mbxBlockGuestEwaldActive || tmmc.doTMMC || tmmc.joint || components.size() != 1 || !components[0].rigid ||
+      mbxBlockGuestEwaldActive || tmmc.doTMMC || tmmc.joint || components.size() != 1 ||
+      (!components[0].rigid && !(mbxFlexibleWater && components[0].name == "h2o")) ||
       components[0].hasFractionalMolecule || components[0].atoms.size() != 3 || !reuseMBXEnergies(*this) ||
       (framework && framework->hasMobileAtoms()) ||
       (components[0].name != "co2" && components[0].name != "co2cm590" && components[0].name != "h2o") ||
@@ -1969,7 +1970,10 @@ bool System::beginMBXTrialWindow() const
   for (std::size_t i = 0; i < std::to_underlying(Move::Types::Count); ++i)
   {
     const auto move = static_cast<Move::Types>(i);
-    if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::ReinsertionCBMC ||
+    // Flexible water submits all three OHH positions, including the two unchanged atoms.
+    // Its accepted full energy includes the updated 1B deformation energy.
+    if ((mbxFlexibleWater && move == Move::Types::BeadDisplacement) ||
+        move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::ReinsertionCBMC ||
         move == Move::Types::Swap || move == Move::Types::SwapCBMC || move == Move::Types::VolumeChange)
       continue;
     if (components.front().mc_moves_probabilities.getProbability(move) > 0.0 ||
@@ -2010,7 +2014,8 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   // Both ends must be evaluated by the same physical model, including within a surrogate block.
   // The old-state cache can supply this value even if an accumulated or restored total has drifted.
   auto& window = pinnedMBXTrial;
-  if (window.owner == this && component == 0 && replacedMolecule && trial.size() == 3)
+  const bool traceFlexible = mbxFlexibleWater && std::getenv("RASPA_MBX_TRACE_FLEX_TRIALS");
+  if (window.owner == this && !traceFlexible && component == 0 && replacedMolecule && trial.size() == 3)
   {
     if (mbx.performanceTracking) ++mbx.statistics.perfPinnedQueries;
     if (!window.retained)
@@ -2502,7 +2507,8 @@ double System::mbxMinimizationEnergyGradient(double3x3* strainDerivative)
   std::array<double, 9> virial{};
   const double total = mbx.fullEnergyAndGradients(mbxSettings, host, configuration, gradient, mbxMinimizationCluster,
                                                   mbxMinimizationGPUWaterTrimerCalls.get(),
-                                                  strainDerivative ? &virial : nullptr, mbxMinimizationGPUWater);
+                                                  strainDerivative ? &virial : nullptr, mbxMinimizationGPUWater,
+                                                  mbxMinimizationWaterTerms, &mbxWaterDerivativeStats);
   for (std::size_t i = 0; i < dynamics.size(); ++i)
     dynamics[i].gradient = Units::KCalPerMolToEnergy *
                            (frame * double3(gradient[3 * i], gradient[3 * i + 1], gradient[3 * i + 2]));
