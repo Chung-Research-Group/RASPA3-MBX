@@ -3,6 +3,7 @@ module;
 module run_simulation;
 
 import std;
+import minimization_cell_layout;
 import system;
 import forcefield;
 import mbx_engine;
@@ -59,6 +60,8 @@ void runSimulation(InputReader& inputReader)
     bool gpuCBMCBufferedTransfers;
     std::optional<bool> minimizationCluster;
     bool minimizationGPUWaterTrimer;
+    bool minimizationGPUWater;
+    bool minimizationLBFGS;
   };
   std::vector<InputAcceleration> acceleration;
   if (inputReader.restartFromBinary)
@@ -74,7 +77,8 @@ void runSimulation(InputReader& inputReader)
            system.mbxMCAcceleration, system.forceField.mbxParallelCO2CBMC, system.forceField.mbxGPUCBMCTrialEnergies,
            system.forceField.mbxGPUCBMCResidentGuests, system.forceField.mbxGPUCBMCBufferedTransfers,
            system.mbxMinimizationBoundarySpecified ? std::optional<bool>{system.mbxMinimizationCluster} : std::nullopt,
-           static_cast<bool>(system.mbxMinimizationGPUWaterTrimerCalls)});
+           system.mbxMinimizationGPUWaterTrimerCalls && !system.mbxMinimizationGPUWater,
+           system.mbxMinimizationGPUWater, system.mbxMinimizationLBFGS});
     }
   }
   auto applyInputDevices = [&](std::vector<System>& systems)
@@ -107,9 +111,13 @@ void runSimulation(InputReader& inputReader)
           throw std::invalid_argument(
               "MBXMinimizationBoundary in the input differs from the binary restart; "
               "use a coordinate restart to change the boundary");
-        if (options.minimizationGPUWaterTrimer)
+        system.mbxMinimizationLBFGS = options.minimizationLBFGS;
+        system.mbxMinimizationGPUWater = options.minimizationGPUWater;
+        if (options.minimizationGPUWaterTrimer || options.minimizationGPUWater)
         {
-          if (!system.mbxMinimizationCluster)
+          if (options.minimizationGPUWater && system.mbxMinimizationCluster)
+            throw std::invalid_argument("MBXMinimizationGPUWater requires a periodic checkpoint");
+          if (options.minimizationGPUWaterTrimer && !system.mbxMinimizationCluster)
             throw std::invalid_argument("MBXMinimizationGPUWaterTrimer requires a cluster checkpoint");
           system.mbxMinimizationGPUWaterTrimerCalls = std::make_shared<std::atomic_size_t>(0);
         }

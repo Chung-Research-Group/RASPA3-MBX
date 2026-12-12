@@ -120,6 +120,8 @@ if(Python3_Interpreter_FOUND)
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_flexible_water.py" $<TARGET_FILE:raspa3>)
     add_test(NAME MBX.FlexibleWaterTrimerMinimization
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_minimization.py" $<TARGET_FILE:raspa3>)
+    add_test(NAME MBX.VariableCellMinimization
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_variable_cell.py" --binary $<TARGET_FILE:raspa3>)
     add_test(NAME MBX.DefaultReuseAndPMESettings
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_default_reuse_and_pme_settings.py" $<TARGET_FILE:raspa3>)
     if(RASPA_MBX_DEVICE_ELECTROSTATICS)
@@ -142,6 +144,11 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/verify_gpu_framework_field.py" $<TARGET_FILE:raspa3>)
         endif()
         include(CheckLibraryExists)
+        check_library_exists("${MBX_GPU_PME_LIBRARY}" raspa_gpu_water_trimer_workspace_eval "" RASPA_TEST_MBX_PERIODIC_TRIMERS)
+        if(RASPA_TEST_MBX_PERIODIC_TRIMERS)
+          add_test(NAME MBX.VariableCellMinimizationGPU COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/verify_variable_cell.py" --binary $<TARGET_FILE:raspa3> --gpu)
+        endif()
         check_library_exists("${MBX_GPU_PME_LIBRARY}" raspa_gpu_water_trimer_energy_gradient "" RASPA_TEST_MBX_WATER_TRIMER_GRADIENT)
         if(RASPA_TEST_MBX_WATER_TRIMER_GRADIENT)
           add_test(NAME MBX.MinimizationGPUWaterTrimer COMMAND "${Python3_EXECUTABLE}" -B

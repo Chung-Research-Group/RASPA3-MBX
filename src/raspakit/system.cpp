@@ -1796,6 +1796,39 @@ void System::validateMBX() const
   validateMBXComponentDefinitions();
 }
 
+namespace
+{
+double3x3 alignMinimizationHost(MBXEngine::Host& host, const double3x3& cell)
+{
+  if (cell.ay == 0.0 && cell.az == 0.0 && cell.bz == 0.0) return double3x3::identity();
+  const double3 x = cell.v[0].normalized();
+  const double3 z = double3::cross(x, cell.v[1]).normalized();
+  const double3x3 frame(x, double3::cross(z, x), z);
+  const double3x3 aligned = frame.transpose() * cell;
+  host.cell = {aligned.ax, 0.0, 0.0, aligned.bx, aligned.by, 0.0, aligned.cx, aligned.cy, aligned.cz};
+  return frame;
+}
+}  // namespace
+
+void System::prepareMBXMinimizationMeshes()
+{
+  auto document = parseMBXSettings(mbxSettings, mbxSettingsFilePath);
+  auto host = mbxHost();
+  alignMinimizationHost(host, simulationBox.cell);
+  const auto meshes = MBXEngine::minimizationMeshes(mbxSettings, host);
+  mbxNumericalShear = !MBXEngine::symmetricDipoleVirial();
+  if (meshes[0][0] > 0) document["MBX"]["grid_fftdim_elec"] = meshes[0];
+  if (meshes[1][0] > 0) document["MBX"]["grid_fftdim_disp"] = meshes[1];
+  mbxSettings = document.dump();
+}
+
+std::string System::mbxMinimizationMeshesJSON() const
+{
+  const auto cfg = parseMBXSettings(mbxSettings, mbxSettingsFilePath).at("MBX");
+  return nlohmann::json{{"electrostatics", cfg.value("grid_fftdim_elec", nlohmann::json::array())},
+                        {"dispersion", cfg.value("grid_fftdim_disp", nlohmann::json::array())}}.dump();
+}
+
 void System::validateMBXMinimization() const
 {
   if (!usesMBX()) return;
@@ -1819,6 +1852,8 @@ void System::validateMBXMinimization() const
         "MC proposal, scalar cache and surrogate options cannot be used for native MBX minimization");
   for (const auto& [name, enabled] : mbxMCAcceleration.requested)
     if (enabled) throw std::invalid_argument(std::format("MBX minimization does not use the MC option '{}'", name));
+  if (mbxMinimizationGPUWater && (mbxMinimizationCluster || components.size() != 1 || components.front().name != "h2o"))
+    throw std::invalid_argument("MBXMinimizationGPUWater requires a periodic box of pure MB-pol water");
   if (mbxMinimizationCluster)
   {
     const auto config = parseMBXSettings(mbxSettings, mbxSettingsFilePath).at("MBX");
@@ -2441,17 +2476,42 @@ RunningEnergy System::mbxGradients(std::span<const Atom> moleculeAtoms, std::spa
   return result;
 }
 
-double System::mbxMinimizationEnergyGradient()
+double System::mbxMinimizationEnergyGradient(double3x3* strainDerivative)
 {
-  const auto atoms = spanOfMoleculeAtoms();
   auto dynamics = spanOfMoleculeDynamics();
-  const MBXEngine::Configuration configuration = mbxConfiguration(atoms);
+  auto configuration = mbxConfiguration(spanOfMoleculeAtoms());
+  auto host = mbxHost();
+  double3x3 frame = double3x3::identity();
+
+  // A shear can rotate the lattice away from helPME's XAligned convention. Express the
+  // cell and all coordinates in a common frame, then rotate the derivatives back.
+  const double3x3& cell = simulationBox.cell;
+  if (!mbxMinimizationCluster && (cell.ay != 0.0 || cell.az != 0.0 || cell.bz != 0.0))
+  {
+    frame = alignMinimizationHost(host, cell);
+    auto& xyz = configuration.xyz;
+    for (std::size_t i = 0; i < xyz.size(); i += 3)
+    {
+      const double3 position = frame.transpose() * double3(xyz[i], xyz[i + 1], xyz[i + 2]);
+      xyz[i] = position.x;
+      xyz[i + 1] = position.y;
+      xyz[i + 2] = position.z;
+    }
+  }
   std::vector<double> gradient(configuration.xyz.size());
-  const double total = mbx.fullEnergyAndGradients(mbxSettings, mbxHost(), configuration, gradient,
-                                                  mbxMinimizationCluster, mbxMinimizationGPUWaterTrimerCalls.get());
+  std::array<double, 9> virial{};
+  const double total = mbx.fullEnergyAndGradients(mbxSettings, host, configuration, gradient, mbxMinimizationCluster,
+                                                  mbxMinimizationGPUWaterTrimerCalls.get(),
+                                                  strainDerivative ? &virial : nullptr, mbxMinimizationGPUWater);
   for (std::size_t i = 0; i < dynamics.size(); ++i)
-    dynamics[i].gradient =
-        Units::KCalPerMolToEnergy * double3(gradient[3 * i], gradient[3 * i + 1], gradient[3 * i + 2]);
+    dynamics[i].gradient = Units::KCalPerMolToEnergy *
+                           (frame * double3(gradient[3 * i], gradient[3 * i + 1], gradient[3 * i + 2]));
+  if (strainDerivative)
+  {
+    const double3x3 atomicVirial(virial[0], virial[3], virial[6], virial[1], virial[4], virial[7],
+                                 virial[2], virial[5], virial[8]);
+    *strainDerivative = -Units::KCalPerMolToEnergy * (frame * atomicVirial * frame.transpose());
+  }
   return total * Units::KCalPerMolToEnergy;
 }
 

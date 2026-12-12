@@ -65,7 +65,7 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string&, const Host&, 
 }
 
 double MBXEngine::fullEnergyAndGradients(const std::string&, const Host&, const Configuration&, std::span<double>, bool,
-                                         std::atomic_size_t*)
+                                         std::atomic_size_t*, std::array<double, 9>*, bool)
 {
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
 }
@@ -76,6 +76,13 @@ double MBXEngine::bareHostEnergy(const std::string&, const Host&)
 }
 
 MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string&, const Host&, const std::array<Host, 2>&)
+{
+  throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
+}
+
+bool MBXEngine::symmetricDipoleVirial() { return false; }
+
+std::array<std::array<int, 3>, 2> MBXEngine::minimizationMeshes(const std::string&, const Host&)
 {
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
 }

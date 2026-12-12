@@ -215,6 +215,9 @@ export struct System
   std::optional<double>
       currentMBXIsotropicExcessPressure;  ///< Last sampled isotropic excess pressure when the scalar estimator is used.
   bool mbxFlexibleWater{false};        ///< Sample the MB-pol one-body deformation energy of unconstrained bulk water.
+  bool mbxMinimizationLBFGS{false};  ///< Runtime optimizer selection, including on binary continuation.
+  bool mbxNumericalShear{false};  ///< Runtime fallback for native libraries without the symmetric dipole virial.
+  bool mbxMinimizationGPUWater{false};  ///< Periodic water trimer energy, Cartesian gradients and virial on CUDA.
   bool mbxMinimizationCluster{false};  ///< Use the isolated native MBX Hamiltonian during fixed-cell minimization.
   // Trial and Hessian-displacement copies share the count of successful CUDA evaluations for this system.
   std::shared_ptr<std::atomic_size_t> mbxMinimizationGPUWaterTrimerCalls{};
@@ -280,9 +283,11 @@ export struct System
   void validateMBX() const;
   void validateMBXComponentDefinitions(bool allowFlexible = false) const;
   void validateMBXMinimization() const;
-  /// Full native MBX energy and Cartesian gradients of a fixed-cell molecular box, in RASPA units.
+  void prepareMBXMinimizationMeshes();
+  std::string mbxMinimizationMeshesJSON() const;
+  /// Full MBX energy, atomic gradients and optional affine strain derivative in RASPA units.
   /// Overwrites the guest atom gradients. Unlike the rigid-MC target, includes monomer deformation.
-  double mbxMinimizationEnergyGradient();
+  double mbxMinimizationEnergyGradient(double3x3* strainDerivative = nullptr);
   /// The cell and the charges of the fixed framework, as MBX takes them.
   MBXEngine::Host mbxHost() const;
   /// The molecules of 'atoms' (those of the system, in its order) as MBX takes them. With 'replacedMolecule' that

@@ -4164,6 +4164,19 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
             throw std::invalid_argument(key + " is unsupported with MBXFlexibleWater.");
         }
       }
+      bool useLBFGS = false;
+      if (value.contains("MinimizationAlgorithm"))
+      {
+        const auto& algorithm = value.at("MinimizationAlgorithm");
+        if (!useMBXCalculator || simulationType != SimulationType::Minimization || !algorithm.is_string() ||
+            (algorithm != "LBFGS" && algorithm != "Baker"))
+          throw std::invalid_argument("MinimizationAlgorithm requires MBX Minimization and 'LBFGS' or 'Baker'");
+        useLBFGS = algorithm == "LBFGS";
+      }
+      const bool gpuPeriodicWater = cacheOption("MBXMinimizationGPUWater").value_or(false);
+      if (gpuPeriodicWater && (!useMBXCalculator || simulationType != SimulationType::Minimization ||
+                               isolatedMBXCluster.value_or(false)))
+        throw std::invalid_argument("MBXMinimizationGPUWater requires periodic MBX Minimization");
       const bool gpuMinimizationWaterTrimer = cacheOption("MBXMinimizationGPUWaterTrimer").value_or(false);
       if (gpuMinimizationWaterTrimer && (!useMBXCalculator || simulationType != SimulationType::Minimization ||
                                          !isolatedMBXCluster.value_or(restartFromBinary)))
@@ -5028,9 +5041,11 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
             std::format("[Input reader]: system key 'Type' must have value 'Box' or 'Framework'\n"));
       }
       System& current = systems[systemId];
+      current.mbxMinimizationLBFGS = useLBFGS;
+      current.mbxMinimizationGPUWater = gpuPeriodicWater;
       current.mbxMinimizationCluster = isolatedMBXCluster.value_or(false);
       current.mbxMinimizationBoundarySpecified = isolatedMBXCluster.has_value();
-      if (gpuMinimizationWaterTrimer)
+      if (gpuMinimizationWaterTrimer || gpuPeriodicWater)
         current.mbxMinimizationGPUWaterTrimerCalls = std::make_shared<std::atomic_size_t>(0);
       auto& execution = current.mbxMCAcceleration;
       if (const auto mode = cacheOption("MBXGPUFlexibleWaterPressureVirial"))
@@ -5274,7 +5289,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
           simulationType != SimulationType::EnergyEvaluation && simulationType != SimulationType::Minimization &&
           (simulationType != SimulationType::MonteCarloTransitionMatrix || jsonNumberOfSystems != 1))
         throw std::runtime_error(
-            "UseMBX requires MonteCarlo, EnergyEvaluation, fixed-cell Minimization or single-box "
+            "UseMBX requires MonteCarlo, EnergyEvaluation, Minimization or single-box "
             "MonteCarloTransitionMatrix");
 
       // the system renormalizes the mole fractions over its swappable components (and copies a pair driver's to
@@ -8336,6 +8351,8 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "UseMBX",
     "MBXSettingsFile",
     "MBXMinimizationBoundary",
+    "MinimizationAlgorithm",
+    "MBXMinimizationGPUWater",
     "MBXMinimizationGPUWaterTrimer",
     "MBXUseGPUPME",
     "MBXEwaldAlphaElectrostatics",

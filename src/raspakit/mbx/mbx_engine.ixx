@@ -269,9 +269,12 @@ export struct MBXEngine
 
   /// Native MBX total (including 1B) and its Cartesian derivatives in kcal/mol and kcal/(mol Angstrom).
   /// For minimization of the molecular system without an external host or an MC surrogate.
+  /// An optional virial is overwritten in native MBX order and units (kcal/mol, positive for compression).
+  /// gpuPeriodicWater replaces only the periodic water 3B polynomial with its CUDA energy and derivatives.
   double fullEnergyAndGradients(const std::string& settings, const Host& host, const Configuration& configuration,
                                 std::span<double> gradients, bool isolatedCluster,
-                                std::atomic_size_t* gpuWaterTrimerCalls = nullptr);
+                                std::atomic_size_t* gpuWaterTrimerCalls = nullptr, std::array<double, 9>* virial = nullptr,
+                                bool gpuPeriodicWater = false);
 
   /// The permanent electrostatic energy of the host charges without any molecule.
   [[nodiscard]] double bareHostEnergy(const std::string& settings, const Host& host);
@@ -286,6 +289,14 @@ export struct MBXEngine
   /// The largest of the real-space, two-, three- and four-body cut-offs of 'settings', in Angstrom: the periodic
   /// cell has to hold a sphere of twice this radius.
   [[nodiscard]] double largestCutOff(const std::string& settings);
+
+  /// Whether the linked native library provides the symmetric real-space dipole virial.
+  [[nodiscard]] static bool symmetricDipoleVirial();
+
+  /// Resolve automatic electrostatics and dispersion PME grids once at the starting periodic cell.
+  /// Entries are electrostatics and dispersion, with zeros for disabled terms and explicit user meshes.
+  [[nodiscard]] static std::array<std::array<int, 3>, 2> minimizationMeshes(const std::string& settings,
+                                                                            const Host& initialHost);
 
   /// Forget everything but the statistics.
   void clear();

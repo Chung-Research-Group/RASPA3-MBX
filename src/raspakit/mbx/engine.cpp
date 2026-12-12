@@ -22,10 +22,17 @@ module;
 #pragma GCC optimize("no-fast-math")
 #endif
 #if defined(__ELF__)
+extern "C" int mbx_symmetric_dipole_virial_v1() __attribute__((weak));
+extern "C" int raspa_gpu_water_trimer_workspace_create(unsigned int, unsigned int*, void**) __attribute__((weak));
+extern "C" int raspa_gpu_water_trimer_workspace_eval(void*, unsigned int, const double*, double*) __attribute__((weak));
+extern "C" void raspa_gpu_water_trimer_workspace_release(void*) __attribute__((weak));
 extern "C" int raspa_gpu_water_trimer_energy_gradient(const double*, double*, double*) __attribute__((weak));
 extern "C" int raspa_mbx_gpu_dispersion_base_available() __attribute__((weak));
 extern "C" void raspa_run_packed_terms(void (*)(void*), void*) __attribute__((weak));
 #else
+static constexpr auto raspa_gpu_water_trimer_workspace_create = static_cast<int (*)(unsigned int, unsigned int*, void**)>(nullptr);
+static constexpr auto raspa_gpu_water_trimer_workspace_eval = static_cast<int (*)(void*, unsigned int, const double*, double*)>(nullptr);
+static constexpr auto raspa_gpu_water_trimer_workspace_release = static_cast<void (*)(void*)>(nullptr);
 static constexpr auto raspa_gpu_water_trimer_energy_gradient =
     static_cast<int (*)(const double*, double*, double*)>(nullptr);
 static constexpr auto raspa_mbx_gpu_dispersion_base_available = static_cast<int (*)()>(nullptr);
@@ -130,7 +137,8 @@ struct MBXEngine::Slot
     Charges = 1,               ///< The host as external point charges.
     Field = 2,                 ///< The host as a potential and field at the sites.
     Cluster = 3,               ///< Isolated native molecular cluster.
-    ClusterGPUWaterTrimer = 4  ///< Native total omits only the CUDA-evaluated water 3B polynomial.
+    ClusterGPUWaterTrimer = 4,  ///< Isolated native total omits only the CUDA-evaluated water 3B polynomial.
+    PeriodicGPUWaterTrimer = 5  ///< Periodic native total omits only the CUDA-evaluated water 3B polynomial.
   };
 
   bblock::System system{};
@@ -740,7 +748,7 @@ Slot& acquire(MBXEngine& engine, const MBXEngine::Configuration& configuration, 
       }
     }
     slot->system.SetUpFromJson(engine.settings);
-    if (hostMode == Slot::HostMode::ClusterGPUWaterTrimer)
+    if (hostMode == Slot::HostMode::ClusterGPUWaterTrimer || hostMode == Slot::HostMode::PeriodicGPUWaterTrimer)
     {
       const auto params = slot->system.GetJsonConfig().at("MBX");
       if (std::strcmp(MBX_VERSION, "1.4.0") != 0 || !slot->system.Get3bIgnorePoly().empty() ||
@@ -1062,6 +1070,7 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
     case Slot::HostMode::Charges:
       terms[MBXEngine::PermanentElectrostatics] -= bareHostEnergy;
       break;
+    case Slot::HostMode::PeriodicGPUWaterTrimer:
     case Slot::HostMode::ClusterGPUWaterTrimer:
     case Slot::HostMode::Cluster:
     case Slot::HostMode::None:
@@ -1754,12 +1763,79 @@ MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string& setting
   return result;
 }
 
+// The GPU worker uses only a snapshot. Native MBX owns the mutable system until the two paths join.
+static double periodicWaterTrimerDerivatives(const std::vector<double>& box, const std::vector<double>& xyz,
+                                             const std::vector<std::size_t>& indices, std::vector<double>& gradients,
+                                             std::array<double, 9>& virial, std::atomic_size_t* calls)
+{
+  const auto inverse = InvertUnitCell(box);
+  const std::size_t waters = gradients.size() / 9;
+  if (xyz.size() != 12 * waters) throw std::runtime_error("Unexpected MB-pol O,H,H,M site layout");
+  if (indices.size() % 3 || std::ranges::any_of(indices, [waters](std::size_t i) { return i >= waters; }))
+    throw std::runtime_error("Invalid native MBX trimer list");
+  const std::size_t trimers = indices.size() / 3;
+  struct Workspace
+  {
+    void* handle{};
+    ~Workspace() { if (handle) raspa_gpu_water_trimer_workspace_release(handle); }
+  } workspace;
+  unsigned int capacity{};
+  const auto desired = static_cast<unsigned int>(std::min<std::size_t>(768, trimers));
+  if (raspa_gpu_water_trimer_workspace_create(desired, &capacity, &workspace.handle))
+    throw std::runtime_error("Periodic CUDA water trimer could not initialize a device workspace");
+  if (!trimers) return 0.0;
+  if (!capacity || !workspace.handle) throw std::runtime_error("Invalid CUDA water trimer workspace");
+  const std::size_t batchSize = capacity;
+  constexpr std::size_t fields = 1 + 27 + 9;
+  std::array<std::vector<double>, 3> coords;
+  std::vector<double> packed(batchSize * 27), result(batchSize * fields);
+  double energy{};
+  for (std::size_t start = 0; start < trimers; start += batchSize)
+  {
+    const auto count = std::min(batchSize, trimers - start);
+    for (std::size_t m = 0; m < 3; ++m)
+    {
+      coords[m].resize(9 * count);
+      for (std::size_t i = 0; i < count; ++i)
+        std::copy_n(xyz.data() + 12 * indices[3 * (start + i) + m], 9, coords[m].data() + 9 * i);
+    }
+    systools::GetCloseTrimerImage(box, inverse, 3, 3, 3, count, coords[0], coords[1], coords[2]);
+    for (std::size_t i = 0; i < count; ++i)
+      for (std::size_t m = 0; m < 3; ++m)
+        std::copy_n(coords[m].data() + 9 * i, 9, packed.data() + 27 * i + 9 * m);
+    const auto status = raspa_gpu_water_trimer_workspace_eval(workspace.handle, static_cast<unsigned int>(count),
+                                                               packed.data(), result.data());
+    if (status) throw std::runtime_error(std::format("CUDA periodic water 3B derivatives failed (status {})", status));
+    for (std::size_t i = 0; i < count; ++i)
+    {
+      const auto* row = result.data() + fields * i;
+      energy += row[0];
+      for (std::size_t m = 0; m < 3; ++m)
+        for (std::size_t k = 0; k < 9; ++k)
+          gradients[9 * indices[3 * (start + i) + m] + k] += row[1 + 9 * m + k];
+      for (std::size_t k = 0; k < 9; ++k) virial[k] += row[28 + k];
+    }
+    if (calls) calls->fetch_add(count, std::memory_order_relaxed);
+  }
+  return energy;
+}
+
 double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host& host,
                                          const Configuration& configuration, std::span<double> gradients,
-                                         bool isolatedCluster, std::atomic_size_t* gpuWaterTrimerCalls)
+                                         bool isolatedCluster, std::atomic_size_t* gpuWaterTrimerCalls,
+                                         std::array<double, 9>* virial, bool gpuPeriodicWater)
 {
   const EvaluationMeasurement measure(*this);
-  if (gpuWaterTrimerCalls)
+  if (gpuPeriodicWater)
+  {
+    if (isolatedCluster || configuration.runs.size() != 1 || configuration.runs[0].monomer != "h2o" ||
+        configuration.runs[0].siteNames.size() != 3 || configuration.xyz.size() != 9 * configuration.runs[0].numberOfMolecules)
+      throw std::invalid_argument("Periodic CUDA trimer minimization requires a periodic box of pure MB-pol water");
+    if (!raspa_gpu_water_trimer_workspace_create || !raspa_gpu_water_trimer_workspace_eval ||
+        !raspa_gpu_water_trimer_workspace_release)
+      throw std::runtime_error("Periodic CUDA trimer gradient/virial entry point is unavailable");
+  }
+  else if (gpuWaterTrimerCalls)
   {
     if (!isolatedCluster || configuration.runs.size() != 1 || configuration.runs[0].monomer != "h2o" ||
         configuration.runs[0].numberOfMolecules != 3 || configuration.runs[0].siteNames.size() != 3 ||
@@ -1775,6 +1851,7 @@ double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host
     throw std::invalid_argument("Full MBX minimization requires three Cartesian gradients per real atom");
   if (configuration.xyz.empty())
   {
+    if (virial) virial->fill(0.0);
     if (performanceTracking) ++statistics.perfEmptyGradient;
     return 0.0;
   }
@@ -1783,12 +1860,47 @@ double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host
   try
   {
     Slot::HostMode boundary = isolatedCluster ? Slot::HostMode::Cluster : Slot::HostMode::None;
-    if (gpuWaterTrimerCalls) boundary = Slot::HostMode::ClusterGPUWaterTrimer;
+    if (gpuPeriodicWater) boundary = Slot::HostMode::PeriodicGPUWaterTrimer;
+    else if (gpuWaterTrimerCalls) boundary = Slot::HostMode::ClusterGPUWaterTrimer;
     Slot& slot = acquire(*this, configuration, boundary, false);
     slot.system.ResetDipoleHistory();
-    double total = slot.system.Energy(true);
+    double total{};
+    std::vector<double> trimerGradient;
+    std::array<double, 9> trimerVirial{};
+    if (gpuPeriodicWater)
+    {
+      // acquire() has already applied the periodic boundary and built virtual sites.
+      // Take a copy in input order before Energy() resets the native neighbor lists.
+      const auto box = slot.system.GetBox();
+      const auto xyz = slot.system.GetXyz();
+      const auto indices = slot.system.GetPairList(3, slot.system.Get3bCutoff(), 0, gradients.size() / 9, false);
+      trimerGradient.resize(gradients.size());
+      // Keep CUDA on the caller's selected device. The future joins even on a CUDA exception.
+      auto native = std::async(std::launch::async, [&slot] { return slot.system.Energy(true); });
+      const double threeBody = periodicWaterTrimerDerivatives(box, xyz, indices, trimerGradient, trimerVirial,
+                                                              gpuWaterTrimerCalls);
+      total = native.get() + threeBody;
+    }
+    else
+    {
+      total = slot.system.Energy(true);
+    }
     auto nativeGradient = slot.system.GetRealGrads();
-    if (gpuWaterTrimerCalls && nativeGradient.size() == gradients.size())
+    std::array<double, 9> totalVirial{};
+    if (virial)
+    {
+      const auto nativeVirial = slot.system.GetVirial();
+      if (nativeVirial.size() != 9) throw std::runtime_error("Native MBX returned an invalid virial");
+      std::ranges::copy(nativeVirial, totalVirial.begin());
+    }
+    if (nativeGradient.size() != gradients.size()) throw std::runtime_error("Native MBX returned invalid gradients");
+    if (gpuPeriodicWater)
+    {
+      for (std::size_t i = 0; i < nativeGradient.size(); ++i) nativeGradient[i] += trimerGradient[i];
+      if (virial)
+        for (std::size_t i = 0; i < totalVirial.size(); ++i) totalVirial[i] += trimerVirial[i];
+    }
+    else if (gpuWaterTrimerCalls)
     {
       // Native MBX chooses the triplet and its center/tag order using the configured spatial cutoff.
       std::vector<std::size_t> indices;
@@ -1805,13 +1917,23 @@ double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host
         if (error) throw std::runtime_error(std::format("CUDA water-trimer energy/gradient failed (status {})", error));
         gpuWaterTrimerCalls->fetch_add(1, std::memory_order_relaxed);
         total += energy;
+        if (virial)
+          for (std::size_t a = 0; a < 3; ++a)
+            for (std::size_t b = a; b < 3; ++b)
+            {
+              double value{};
+              for (std::size_t atom = 0; atom < 9; ++atom) value -= xyz[3 * atom + a] * derivative[3 * atom + b];
+              totalVirial[3 * a + b] += value;
+              if (a != b) totalVirial[3 * b + a] += value;
+            }
         for (std::size_t m = 0; m < 3; ++m)
           for (std::size_t k = 0; k < 9; ++k) nativeGradient[9 * indices[m] + k] += derivative[9 * m + k];
       }
     }
-    if (nativeGradient.size() != gradients.size() || !isFiniteDouble(total) ||
-        !std::ranges::all_of(nativeGradient, isFiniteDouble))
+    if (!isFiniteDouble(total) || !std::ranges::all_of(nativeGradient, isFiniteDouble) ||
+        (virial && !std::ranges::all_of(totalVirial, isFiniteDouble)))
       throw std::runtime_error("Invalid native MBX energy or Cartesian gradients during minimization");
+    if (virial) *virial = totalVirial;
     std::ranges::copy(nativeGradient, gradients.begin());
     ++statistics.gradientCalls;
     measure.finish(statistics.perfGradientWallSeconds);
@@ -1822,6 +1944,64 @@ double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host
     if (!slots.empty()) slots.pop_front();
     throw;
   }
+}
+
+bool MBXEngine::symmetricDipoleVirial()
+{
+#if defined(__ELF__)
+  return mbx_symmetric_dipole_virial_v1 && mbx_symmetric_dipole_virial_v1() == 1;
+#else
+  return false;
+#endif
+}
+
+std::array<std::array<int, 3>, 2> MBXEngine::minimizationMeshes(const std::string& settings, const Host& initialHost)
+{
+  bblock::System probe;
+  probe.SetUpFromJson(settings);
+  const auto parameters = probe.GetJsonConfig().at("MBX");
+  const bool electrostatics = parameters.at("alpha_ewald_elec").get<double>() > 0.0 &&
+                              parameters.at("grid_fftdim_elec").empty();
+  const bool dispersion = parameters.at("alpha_ewald_disp").get<double>() > 0.0 &&
+                          parameters.at("grid_fftdim_disp").empty();
+  if (!electrostatics && !dispersion) return {};
+
+  // The native grid getter uses the same helPME setup for both box IDs. Box 1 lets the probe
+  // supply its lattice to both term objects without evaluating dummy particles to initialize box 0.
+  probe.SetBoxPMElocal(boxOf(initialHost));
+  probe.SetPeriodicity(true);
+  // Electrostatics::Initialize resets the internal PME defaults after the first JSON parse.
+  // Restore the parsed values on each term, as GetElectrostatics/GetDispersion do for a live system.
+  probe.SetEwaldElectrostatics(parameters.at("alpha_ewald_elec").get<double>(),
+                               parameters.at("grid_density_elec").get<double>(), parameters.at("spline_order_elec").get<int>());
+  probe.SetEwaldDispersion(parameters.at("alpha_ewald_disp").get<double>(),
+                           parameters.at("grid_density_disp").get<double>(), parameters.at("spline_order_disp").get<int>());
+  std::array<std::array<int, 3>, 2> resolved{};
+  const auto store = [&](std::size_t term, std::vector<int> grid)
+  {
+    if (grid.size() != 3 || std::ranges::min(grid) <= 0)
+      throw std::runtime_error("MBX could not resolve the initial PME grid");
+    for (int& n : grid)
+    {
+      if (n % 2 == 0) continue;
+      // Serial MBX accepts its automatically chosen odd mesh but disallows an explicit odd mesh.
+      // Round only such axes upward to the first even 2,3,5,7-smooth dimension.
+      for (;;)
+      {
+        if (n == std::numeric_limits<int>::max()) throw std::overflow_error("MBX fixed grid exceeds INT_MAX");
+        ++n;
+        if (n % 2) continue;
+        int rest = n;
+        for (int prime : {2, 3, 5, 7})
+          while (rest % prime == 0) rest /= prime;
+        if (rest == 1) break;
+      }
+    }
+    std::ranges::copy(grid, resolved[term].begin());
+  };
+  if (electrostatics) store(0, probe.GetFFTDimensionElectrostatics(1));
+  if (dispersion) store(1, probe.GetFFTDimensionDispersion(1));
+  return resolved;
 }
 
 double MBXEngine::largestCutOff(const std::string& settings)
