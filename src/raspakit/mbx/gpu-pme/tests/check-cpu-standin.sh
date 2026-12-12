@@ -35,10 +35,12 @@ read -r -a ldflags <<< "${LDFLAGS:-}"
 compile_flags=(${cppflags[@]+"${cppflags[@]}"} ${fftw_include[@]+"${fftw_include[@]}"})
 link_flags=(${ldflags[@]+"${ldflags[@]}"} ${fftw_lib[@]+"${fftw_lib[@]}"})
 
+"$cxx" -std=c++17 -fsyntax-only "$here/check-electrostatics-dispatch.cpp"
+
 # Prepare the copy twice and verify that toggling the device hooks reproduces the same GPU sources.
 mkdir "$work/mbx"
 (cd "$source_dir" &&
-    printf '%s\n' src/Makefile.am src/potential/electrostatics/electrostatics.cpp \
+    printf '%s\n' src/Makefile.am src/bblock/system.cpp src/potential/electrostatics/electrostatics.cpp \
         src/potential/electrostatics/fields.cpp src/potential/dispersion/dispersion.cpp &&
     find src \( -name '*.h' -o -name '*.hpp' -o -name '*.inc' \) -print) |
     tar -C "$source_dir" -cf - -T - | tar -C "$work/mbx" -xf -

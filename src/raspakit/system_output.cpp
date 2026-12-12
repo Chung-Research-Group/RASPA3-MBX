@@ -1323,7 +1323,7 @@ std::string System::writeSystemStatus() const
 
 nlohmann::json System::jsonMBXMCExecution() const
 {
-  return {{"MBXMCInputOverrides", mbxMCAcceleration.requested},
+  nlohmann::json result = {{"MBXMCInputOverrides", mbxMCAcceleration.requested},
           {"MBXGPUWaterPairTensorReuse", mbxMCAcceleration.gpuWaterPairTensorReuse},
           {"MBXGPUWaterPermanentPairReuse", mbxMCAcceleration.gpuWaterPermanentPairReuse},
           {"MBXWaterOneBodyDA", mbxMCAcceleration.waterOneBodyDA},
@@ -1389,6 +1389,18 @@ nlohmann::json System::jsonMBXMCExecution() const
           {"MBXGPUCBMCBufferedTransfers", forceField.mbxGPUCBMCBufferedTransfers},
           {"MBXGPUCBMCResidentGuests", forceField.mbxGPUCBMCResidentGuests},
           {"MBXParallelCO2CBMC", forceField.mbxParallelCO2CBMC.value_or(false)}};
+  if (!mbxMCAcceleration.accelerationPlan.empty())
+  {
+    result["MBXAccelerationPlan"] = mbxMCAcceleration.accelerationPlan;
+    result["MBXAutomaticOptions"] = mbxMCAcceleration.automaticOptions;
+    result["MBXLocalUpdatesNative"] = mbxMCAcceleration.genericLocalClusters;
+    result["MBXUseGPUPME"] = mbxUseGPUPME;
+    result["MBXNativeClusterTotals"] = {{"reused_2b_3b", mbx.statistics.genericReused},
+                                         {"evaluated_2b_3b", mbx.statistics.genericEvaluated},
+                                         {"fallbacks_2b_3b", mbx.statistics.genericFallbacks}};
+    for (const auto& flag : mbxMCAcceleration.automaticOptions) result["MBXMCInputOverrides"].erase(flag);
+  }
+  return result;
 }
 
 nlohmann::json System::jsonSystemStatus() const

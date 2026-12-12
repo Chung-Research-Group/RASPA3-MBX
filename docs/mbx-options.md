@@ -1,5 +1,41 @@
 # MBX input and execution options
 
+## Automatic acceleration for Monte Carlo
+
+For a new system, keep the MBX potential, site order, sampling moves, and proposal potential in the input. Add these keys to the same `Systems[]` entry. Omitting all six common options preserves individual flag handling.
+
+```json
+{
+  "UseMBX": true,
+  "MBXSettingsFile": "mbx.json",
+  "MBXAcceleration": "Auto",
+  "MBXDevice": "CUDA",
+  "MBXElectrostatics": "PME"
+}
+```
+
+| Option | Values | Default with automatic selection |
+|---|---|---|
+| `MBXAcceleration` | `Auto`, `Strict` (require dedicated electrostatics if using CUDA), `Custom` (individual flags only) | `Auto` |
+| `MBXDevice` | `Auto`, `CPU`, `CUDA` (requires the GPU PME build) | `Auto` |
+| `MBXElectrostatics` | `PME`, `ESP` (explicit request, checked against the model and solver) | `PME` |
+| `MBXPolarizationSolver` | `Auto`, `Native`, `MolecularPCG` | `Auto` |
+| `MBXLocalUpdates` | Enable eligible short-range updates | Follows `MBXCache` |
+| `MBXCache` | `Auto` or `Off` for state and framework reuse defaults | `Auto` |
+
+Enable the full scalar CUDA path with `MBX_GPU_ELECTROSTATICS=1`. For framework electrostatics also set `MBX_GPU_FRAMEWORK_FIELD=1`. Individual input flags override generated defaults, subject to the existing compatibility checks. Automatic selection leaves delayed acceptance, move probabilities, tolerances and energy logging under user control.
+
+| Declared system | Eligible execution |
+|---|---|
+| Bulk water, fixed population up to 512 | Water CUDA kernels, including 3B and molecular PCG. Flexible water can request ESP. |
+| Rigid framework with `co2` or `co2cm590` | Guest and framework kernels. Standard CO₂ supports molecular PCG. The cm590 variant keeps native CG. |
+| Other rigid single species | Native MBX with eligible GPU reciprocal terms. A bounded 2B/3B cache uses native MBX 1.4.0 scalar polynomials for eligible built-in models. |
+| Mixtures | Native MBX cross terms and eligible reciprocal acceleration, even if a species is temporarily absent. |
+
+The model must be supplied by MBX. The native cache checks its first nonempty sum against full MBX (absolute tolerance `1e-8` kcal/mol), keys terms by all participating coordinates, and resets on cell or model changes. For validation, set `MBX_VERIFY_NATIVE_CLUSTERS=1` to compare every eligible sum. Unsupported local terms use the native calculation. Unsupported explicit ESP or molecular PCG requests fail at startup.
+
+Inspect `output.MBXMCExecution` for `MBXAccelerationPlan`, `MBXAutomaticOptions`, and `MBXNativeClusterTotals` (2B followed by 3B). Check actual device counters in `MBXPerformanceSummary`. Use `prepare_gpu_npt.py DEST --preset esp --auto` in the flexible W512 example to generate a compact input.
+
 ## Selecting the potential
 
 Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]` entry of `simulation.json`. The path is relative to `simulation.json`. Defaults below apply to a fresh run with no environment overrides.
