@@ -1751,7 +1751,8 @@ MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string& setting
   if (!cfg.at("grid_fftdim_elec").empty() || !cfg.at("grid_fftdim_disp").empty())
     return {.fallback = "native_explicit_mesh"};
 
-  const double cutoff = model.GetRealspaceCutoff();
+  const double cutoff =
+      std::max({model.GetRealspaceCutoff(), model.Get2bCutoff(), model.Get3bCutoff(), model.Get4bCutoff()});
   const double margin = 64 * std::numeric_limits<double>::epsilon();
   for (const Host& endpoint : endpoints)
     if (!hostFieldSupports(endpoint.cell, cutoff * (1.0 + margin))) return {.fallback = "native_cutoff_boundary"};
@@ -1900,11 +1901,12 @@ double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host
     slot.system.ResetDipoleHistory();
     if (waterTerms)
     {
-      if (isolatedCluster || (waterTerms & ~15u)) throw std::invalid_argument("Invalid periodic water derivative options");
+      if (isolatedCluster || (waterTerms & ~15u) || ((waterTerms & 8u) && !(waterTerms & 4u)))
+        throw std::invalid_argument("Invalid periodic water derivative options");
       std::array<double, 8> scratch{};
       std::vector<double> grad(gradients.size());
       std::array<double, 9> vir{};
-      const double value = periodicWaterDerivatives(slot.system, waterTerms, gpuWaterTrimerCalls,
+      const double value = periodicWaterDerivatives(slot.system, waterTerms, gpuPeriodicWater, gpuWaterTrimerCalls,
                                                     grad, vir, waterStats ? *waterStats : scratch);
       if (!isFiniteDouble(value) || !std::ranges::all_of(grad, isFiniteDouble) ||
           !std::ranges::all_of(vir, isFiniteDouble))

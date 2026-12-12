@@ -52,7 +52,9 @@ extern "C" void mbx_gpu_water_dimer_energies(int n, const double* first, const d
 extern "C" int raspa_gpu_water_dimer_batch_gradient_virial(unsigned int count, const double* xyz, double* rows) {
     if (!count) {
         int devices = 0;
-        return cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0 ? 0 : 2;
+        if (cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0) return 0;
+        cudaGetLastError();
+        return 2;
     }
     if (!xyz || !rows) return 1;
     struct DerivativeWorkspace {
@@ -77,6 +79,7 @@ extern "C" int raspa_gpu_water_dimer_batch_gradient_virial(unsigned int count, c
         }
         return 0;
     } catch (const std::exception&) {
+        cudaGetLastError();
         return 2;
     }
 }

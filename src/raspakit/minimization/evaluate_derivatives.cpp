@@ -623,6 +623,19 @@ void evaluateMBXDerivatives(System& system, const MinimizationDofLayout& layout,
           const auto displacedEnergy = [&](double strain)
           {
             System trial = system;
+            trial.mbxWaterDerivativeStats = {};
+            struct MergeStats
+            {
+              System& dst;
+              const System& src;
+              ~MergeStats()
+              {
+                for (std::size_t k = 0; k < 4; ++k) dst.mbxWaterDerivativeStats[k] += src.mbxWaterDerivativeStats[k];
+                if (src.mbxWaterDerivativeStats[2] > 0.0 || src.mbxWaterDerivativeStats[3] > 0.0 ||
+                    src.mbxWaterDerivativeStats[4] != 0.0 || src.mbxWaterDerivativeStats[5] != 0.0)
+                  std::copy_n(src.mbxWaterDerivativeStats.begin() + 4, 4, dst.mbxWaterDerivativeStats.begin() + 4);
+              }
+            } merge{system, trial};
             direction[index] = strain;
             applyGeneralizedDisplacement(trial, layout, direction);
             trial.checkMinimumImageCutOffs();
@@ -649,6 +662,19 @@ void evaluateMBXDerivatives(System& system, const MinimizationDofLayout& layout,
   // place a rigid translation or rotation just beyond the Baker negative-mode threshold.
   const double h = system.mbxMinimizationCluster ? 5.0e-5 : 2.0e-4;
   System trial = system;
+  trial.mbxWaterDerivativeStats = {};
+  struct MergeHessianStats
+  {
+    System& dst;
+    const System& src;
+    ~MergeHessianStats()
+    {
+      for (std::size_t k = 0; k < 4; ++k) dst.mbxWaterDerivativeStats[k] += src.mbxWaterDerivativeStats[k];
+      if (src.mbxWaterDerivativeStats[2] > 0.0 || src.mbxWaterDerivativeStats[3] > 0.0 ||
+          src.mbxWaterDerivativeStats[4] != 0.0 || src.mbxWaterDerivativeStats[5] != 0.0)
+        std::copy_n(src.mbxWaterDerivativeStats.begin() + 4, 4, dst.mbxWaterDerivativeStats.begin() + 4);
+    }
+  } mergeHessianStats{system, trial};
   std::vector<double> step(n), plus(n), minus(n);
   const auto displacedGradient = [&](std::size_t column, double displacement, std::span<double> gradient)
   {

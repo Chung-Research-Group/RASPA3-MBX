@@ -116,13 +116,14 @@ void runSimulation(InputReader& inputReader)
         system.mbxMinimizationGPUWater = options.minimizationGPUWater;
         system.mbxMinimizationWaterTerms = options.minimizationWaterTerms;
         system.mbxWaterDerivativeStats = {};
-        if (options.minimizationGPUWaterTrimer || options.minimizationGPUWater)
+        if (options.minimizationGPUWaterTrimer || options.minimizationGPUWater || options.minimizationWaterTerms)
         {
-          if (options.minimizationGPUWater && system.mbxMinimizationCluster)
+          if ((options.minimizationGPUWater || options.minimizationWaterTerms) && system.mbxMinimizationCluster)
             throw std::invalid_argument("MBXMinimizationGPUWater requires a periodic checkpoint");
           if (options.minimizationGPUWaterTrimer && !system.mbxMinimizationCluster)
             throw std::invalid_argument("MBXMinimizationGPUWaterTrimer requires a cluster checkpoint");
-          system.mbxMinimizationGPUWaterTrimerCalls = std::make_shared<std::atomic_size_t>(0);
+          if (options.minimizationGPUWaterTrimer || options.minimizationGPUWater)
+            system.mbxMinimizationGPUWaterTrimerCalls = std::make_shared<std::atomic_size_t>(0);
         }
         const bool storedPCG = system.mbxMCAcceleration.gpuInductionMolecularPCG;
         const bool nativeCM590CG = !storedPCG && system.framework && system.framework->rigid &&
@@ -149,6 +150,8 @@ void runSimulation(InputReader& inputReader)
           system.mbxUseGPUPME = requestedPME->second;
         else if (!(system.mbxGPUFlexibleWaterElectrostatics || storedPCG || storedWaterCache || storedCO2Cache ||
                    storedBufferedCBMC || savedPairOptions.gpuAcceptedDimerCache ||
+                   savedPairOptions.gpuWaterTwoBody || savedPairOptions.gpuWaterTwoBodyRebuilds ||
+                   options.mc.gpuWaterPairTensorReuse ||
                    savedPairOptions.gpuInductionStreamOverlap || savedPairOptions.gpuCO2ESP ||
                    savedPairOptions.gpuCO2PairTensorReuse || savedPairOptions.gpuWaterDampingTable ||
                    savedPairOptions.gpuPrelayoutInfluence || savedPairOptions.gpuLocalRealDispersion ||
@@ -173,6 +176,9 @@ void runSimulation(InputReader& inputReader)
           if (!next.localWaterClusters && (next.gpuWaterTwoBody || next.gpuWaterTwoBodyRebuilds))
             throw std::runtime_error("GPU water dimer updates and rebuilds require MBXLocalWaterClusters.");
         }
+        if (!system.mbxFlexibleWater && !system.mbxUseGPUPME &&
+            (system.mbxMCAcceleration.gpuWaterTwoBody || system.mbxMCAcceleration.gpuWaterTwoBodyRebuilds))
+          throw std::runtime_error("Rigid GPU water dimers require MBXUseGPUPME on restart.");
         system.mbxMCAcceleration.gpuCO2ESP = savedPairOptions.gpuCO2ESP;
         if (!options.mc.requested.contains("MBXGPUCO2PairTensorReuse"))
           system.mbxMCAcceleration.gpuCO2PairTensorReuse = savedPairOptions.gpuCO2PairTensorReuse;

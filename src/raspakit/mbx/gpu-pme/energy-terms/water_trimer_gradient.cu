@@ -123,7 +123,10 @@ extern "C" int raspa_gpu_water_trimer_energy_gradient(const double* xyz, double*
         !std::all_of(xyz, xyz + cartesian, [](double v) { return std::isfinite(v); })) return 1;
     double* storage = nullptr;
     constexpr std::size_t count = program::slots * values_per_slot + cartesian + outputs;
-    if (cudaMalloc(&storage, count * sizeof(double)) != cudaSuccess) return 2;
+    if (cudaMalloc(&storage, count * sizeof(double)) != cudaSuccess) {
+        cudaGetLastError();
+        return 2;
+    }
     double* device_xyz = storage + program::slots * values_per_slot;
     double* device_result = device_xyz + cartesian;
     double host_result[outputs];
@@ -135,7 +138,10 @@ extern "C" int raspa_gpu_water_trimer_energy_gradient(const double* xyz, double*
     if (status == cudaSuccess)
         status = cudaMemcpy(host_result, device_result, sizeof(host_result), cudaMemcpyDeviceToHost);
     const cudaError_t released = cudaFree(storage);
-    if (status != cudaSuccess || released != cudaSuccess) return 2;
+    if (status != cudaSuccess || released != cudaSuccess) {
+        cudaGetLastError();
+        return 2;
+    }
     if (!std::all_of(host_result, host_result + outputs, [](double v) { return std::isfinite(v); })) return 3;
     *energy = host_result[0];
     std::copy(host_result + 1, host_result + outputs, gradient);
@@ -147,6 +153,7 @@ constexpr unsigned int fields = outputs + 9;
 constexpr std::size_t bytes_per_trimer = (slots_per_trimer + cartesian + fields) * sizeof(double);
 struct TrimerWorkspace {
     unsigned int capacity;
+    int device;
     double* storage;
 };
 }
@@ -155,16 +162,21 @@ extern "C" int raspa_gpu_water_trimer_workspace_create(unsigned int requested, u
     if (!capacity || !workspace) return 1;
     *capacity = 0;
     *workspace = nullptr;
+    int device = -1;
     std::size_t free_bytes = 0, total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return 2;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return 2;
+    }
     if (!requested) return 0;
     constexpr std::size_t workspace_limit = 1536 * 1024 * 1024;
     const std::size_t budget = std::min(workspace_limit, free_bytes / 2);
     const auto count = static_cast<unsigned int>(std::min<std::size_t>(requested, budget / bytes_per_trimer));
     if (!count) return 2;
-    auto* state = new (std::nothrow) TrimerWorkspace{count, nullptr};
+    auto* state = new (std::nothrow) TrimerWorkspace{count, device, nullptr};
     if (!state) return 2;
     if (cudaMalloc(&state->storage, count * bytes_per_trimer) != cudaSuccess) {
+        cudaGetLastError();
         delete state;
         return 2;
     }
@@ -187,12 +199,20 @@ extern "C" int raspa_gpu_water_trimer_workspace_eval(void* workspace, unsigned i
     }
     if (status == cudaSuccess)
         status = cudaMemcpy(result, device_result, count * fields * sizeof(double), cudaMemcpyDeviceToHost);
-    return status == cudaSuccess ? 0 : 2;
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        return 2;
+    }
+    return 0;
 }
 
 extern "C" void raspa_gpu_water_trimer_workspace_release(void* workspace) {
     auto* state = static_cast<TrimerWorkspace*>(workspace);
     if (!state) return;
+    int previous = -1;
+    const bool changed = state->device >= 0 && cudaGetDevice(&previous) == cudaSuccess && previous != state->device;
+    if (changed) cudaSetDevice(state->device);
     cudaFree(state->storage);
+    if (changed) cudaSetDevice(previous);
     delete state;
 }

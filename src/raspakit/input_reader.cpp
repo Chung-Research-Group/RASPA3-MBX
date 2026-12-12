@@ -4202,6 +4202,9 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                                          !isolatedMBXCluster.value_or(restartFromBinary)))
         throw std::invalid_argument(
             "MBXMinimizationGPUWaterTrimer requires Minimization, UseMBX, and the Cluster boundary");
+      if (gpuMinimizationWaterTrimer && (gpuPeriodicWater || gpuWaterTerms))
+        throw std::invalid_argument(
+            "MBXMinimizationGPUWaterTrimer cannot be combined with periodic GPU water minimization options");
       if (useGPUPME && !useMBXCalculator) throw std::invalid_argument("MBXUseGPUPME requires UseMBX");
       // An MBX PME setting of this system replaces the value of the MBX settings file.
       const auto positiveNumberOption = [&](const char* name) -> std::optional<double>

@@ -104,14 +104,18 @@ class MBXLBFGS
         applyGeneralizedDisplacement(trial, layout, displacement);
         // A cell narrower than twice a cutoff, also at the strained cells of a numerical shear derivative, or an
         // MBX evaluation that fails at this geometry, rejects the trial: the step is halved.
-        if (rejectedMBXTrial(
-                [&]
-                {
-                  if (!cell.empty()) trial.checkMinimumImageCutOffs();
-                  evaluateDerivatives(trial, layout, {.energy = true, .gradient = true}, trialResults);
-                },
-                rejection))
-          continue;
+        bool failed{};
+        {
+          WaterDerivativeStatsMerge mergeStats(system, trial);
+          failed = rejectedMBXTrial(
+              [&]
+              {
+                if (!cell.empty()) trial.checkMinimumImageCutOffs();
+                evaluateDerivatives(trial, layout, {.energy = true, .gradient = true}, trialResults);
+              },
+              rejection);
+        }
+        if (failed) continue;
         if (!isFiniteValue(trialResults.energy) ||
             !std::ranges::all_of(acceptedGradient, [](double g) { return isFiniteValue(g); })) continue;
         const double change = trialResults.energy - energy;

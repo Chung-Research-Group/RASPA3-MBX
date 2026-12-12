@@ -93,19 +93,17 @@ def cartesian_hessian(model, xyz, active_atoms, step_angstrom=0.0002):
     active = active.astype(np.intp, copy=False)
     dofs = (3 * active[:, None] + np.arange(3)).reshape(-1)
     h = np.empty((len(dofs), len(dofs)), dtype=float)
-    try:
-        for column, d in enumerate(dofs):
-            origin = x.flat[d]
-            try:
-                x.flat[d] = origin + step_angstrom
-                _, plus = model.energy_gradient(x)
-                x.flat[d] = origin - step_angstrom
-                _, minus = model.energy_gradient(x)
-            finally:
-                x.flat[d] = origin
-            h[:, column] = (plus.ravel()[dofs] - minus.ravel()[dofs]) / (2*step_angstrom)
-    finally:
-        energy, gradient = model.energy_gradient(x)
+    for column, d in enumerate(dofs):
+        origin = x.flat[d]
+        try:
+            x.flat[d] = origin + step_angstrom
+            _, plus = model.energy_gradient(x)
+            x.flat[d] = origin - step_angstrom
+            _, minus = model.energy_gradient(x)
+        finally:
+            x.flat[d] = origin
+        h[:, column] = (plus.ravel()[dofs] - minus.ravel()[dofs]) / (2*step_angstrom)
+    energy, gradient = model.energy_gradient(x)
     if not np.isfinite(h).all():
         raise ValueError("Non-finite finite-difference Hessian")
     return dict(hessian=h, energy=energy, gradient=gradient, active_atoms=active,

@@ -25,14 +25,15 @@ struct Workspace
   Buffer<Spline> axes;
   Buffer<Influence> influence;
   cufftHandle forward{}, inverse{};
+  bool hasForward{}, hasInverse{};
   int device{};
   int dim[3]{};
   Box current{};
   bool coefficientsReady{};
   ~Workspace()
   {
-    if (forward) cufftDestroy(forward);
-    if (inverse) cufftDestroy(inverse);
+    if (hasForward) cufftDestroy(forward);
+    if (hasInverse) cufftDestroy(inverse);
   }
 };
 
@@ -357,8 +358,13 @@ inline int evaluate(int waters, const double* xyz, const double* box, const int*
   }
   const int freqs = int(count / mesh[0] * (mesh[0] / 2 + 1));
   const int sites = 3 * waters;
+  const auto fail = [](int code)
+  {
+    cudaGetLastError();
+    return code;
+  };
   int dev;
-  if (cudaGetDevice(&dev) != cudaSuccess) return 2;
+  if (cudaGetDevice(&dev) != cudaSuccess) return fail(2);
   // One per CUDA device used by this host thread. cuFFT plans live across coordinate and cell changes.
   static thread_local std::map<int, WorkspacePtr> contexts;
   auto& pointer = contexts[dev];
@@ -368,11 +374,14 @@ inline int evaluate(int waters, const double* xyz, const double* box, const int*
     next->device = dev;
     auto mods = inverseSplineModuli(mesh);
     if (!next->moduli.need(mods.size()) || !next->realGrid.need(count) || !next->fftGrid.need(freqs) ||
-        !next->influence.need(freqs) || !next->sum.need(nFields) ||
-        cufftPlan3d(&next->forward, mesh[2], mesh[1], mesh[0], CUFFT_D2Z) != CUFFT_SUCCESS ||
-        cufftPlan3d(&next->inverse, mesh[2], mesh[1], mesh[0], CUFFT_Z2D) != CUFFT_SUCCESS ||
-        cudaMemcpy(next->moduli.p, mods.data(), mods.size() * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
-      return 2;
+        !next->influence.need(freqs) || !next->sum.need(nFields))
+      return fail(2);
+    if (cufftPlan3d(&next->forward, mesh[2], mesh[1], mesh[0], CUFFT_D2Z) != CUFFT_SUCCESS) return fail(2);
+    next->hasForward = true;
+    if (cufftPlan3d(&next->inverse, mesh[2], mesh[1], mesh[0], CUFFT_Z2D) != CUFFT_SUCCESS) return fail(2);
+    next->hasInverse = true;
+    if (cudaMemcpy(next->moduli.p, mods.data(), mods.size() * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
+      return fail(2);
     std::copy_n(mesh, 3, next->dim);
     pointer = std::move(next);
   }
@@ -380,7 +389,7 @@ inline int evaluate(int waters, const double* xyz, const double* box, const int*
   const int blocks = std::min(256, (freqs + lanes - 1) / lanes);
   if (!ctx.xyz.need(size_t(3) * sites) || !ctx.gradient.need(size_t(3) * sites) || !ctx.axes.need(size_t(3) * sites) ||
       !ctx.realPartial.need(size_t(nFields) * sites) || !ctx.reciprocalPartial.need(size_t(nFields) * blocks))
-    return 2;
+    return fail(2);
   if (!ctx.coefficientsReady || ctx.current.alpha != alpha || !std::equal(b.h, b.h + 9, ctx.current.h))
   {
     prepareInfluence<<<(freqs + lanes - 1) / lanes, lanes>>>(b, ctx.moduli.p, freqs, ctx.influence.p);
@@ -390,21 +399,21 @@ inline int evaluate(int waters, const double* xyz, const double* box, const int*
   }
   if (cudaMemcpy(ctx.xyz.p, xyz, size_t(3) * sites * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
       cudaMemset(ctx.realGrid.p, 0, count * sizeof(double)) != cudaSuccess)
-    return 2;
+    return fail(2);
   realPairs<<<sites, lanes>>>(b, sites, ctx.xyz.p, ctx.gradient.p, ctx.realPartial.p);
   assign<<<sites, lanes>>>(ctx.xyz.p, sites, b, ctx.axes.p, ctx.realGrid.p);
   if (cudaGetLastError() != cudaSuccess || cufftExecD2Z(ctx.forward, ctx.realGrid.p, ctx.fftGrid.p) != CUFFT_SUCCESS)
-    return 2;
+    return fail(2);
   convolveEnergyVirial<<<blocks, lanes>>>(b, ctx.influence.p, ctx.fftGrid.p, freqs, ctx.reciprocalPartial.p);
   if (cudaGetLastError() != cudaSuccess || cufftExecZ2D(ctx.inverse, ctx.fftGrid.p, ctx.realGrid.p) != CUFFT_SUCCESS)
-    return 2;
+    return fail(2);
   gather<<<sites, lanes>>>(b, ctx.axes.p, ctx.realGrid.p, ctx.gradient.p);
   totals<<<nFields, lanes>>>(ctx.realPartial.p, sites, ctx.reciprocalPartial.p, blocks, b, ctx.sum.p);
   double result[nFields];
   if (cudaGetLastError() != cudaSuccess ||
       cudaMemcpy(result, ctx.sum.p, sizeof(result), cudaMemcpyDeviceToHost) != cudaSuccess ||
       cudaMemcpy(grad, ctx.gradient.p, size_t(3) * sites * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess)
-    return 2;
+    return fail(2);
   if (!std::all_of(result, result + nFields, [](double x) { return std::isfinite(x); }) ||
       !std::all_of(grad, grad + size_t(3) * sites, [](double x) { return std::isfinite(x); }))
     return 3;

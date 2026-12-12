@@ -95,6 +95,24 @@ bool rejectedMBXTrial(Evaluate&& evaluate, std::string& reason)
   }
 }
 
+// Merge per-run GPU water derivative counters and latest polarization diagnostics from a trial copy back to the live system.
+struct WaterDerivativeStatsMerge
+{
+  System& target;
+  System& trial;
+  WaterDerivativeStatsMerge(System& dst, System& src) : target(dst), trial(src)
+  {
+    trial.mbxWaterDerivativeStats = {};
+  }
+  ~WaterDerivativeStatsMerge()
+  {
+    for (std::size_t k = 0; k < 4; ++k) target.mbxWaterDerivativeStats[k] += trial.mbxWaterDerivativeStats[k];
+    if (trial.mbxWaterDerivativeStats[2] > 0.0 || trial.mbxWaterDerivativeStats[3] > 0.0 ||
+        trial.mbxWaterDerivativeStats[4] != 0.0 || trial.mbxWaterDerivativeStats[5] != 0.0)
+      std::copy_n(trial.mbxWaterDerivativeStats.begin() + 4, 4, target.mbxWaterDerivativeStats.begin() + 4);
+  }
+};
+
 #include "mbx_lbfgs.inc"
 
 bool useNegativeModeEscape(BakerStep& step, std::span<const double> gradient, const MinimizationOptions& options)
@@ -149,8 +167,12 @@ double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, 
       trial.groupData = system.groupData;
       std::ranges::transform(step.displacement, displacement.begin(), [alpha](double d) { return alpha * d; });
       applyGeneralizedDisplacement(trial, layout, displacement);
-      if (rejectedMBXTrial([&] { evaluateDerivatives(trial, layout, capabilities, candidate); }, rejection))
-        continue;
+      bool failed{};
+      {
+        WaterDerivativeStatsMerge mergeStats(system, trial);
+        failed = rejectedMBXTrial([&] { evaluateDerivatives(trial, layout, capabilities, candidate); }, rejection);
+      }
+      if (failed) continue;
       if (!isFiniteValue(candidate.energy) ||
           !std::ranges::all_of(trialGradient, [](double g) { return isFiniteValue(g); }))
         continue;
@@ -1139,7 +1161,8 @@ void Minimization::runPhase()
     if (useLBFGS && !systemResult.converged)
     {
       runSystemIndex = systemIndex;
-      runIteration = systemResult.iterations;
+      // Preserve the checkpointed iteration when the step limit did not allow any new step to run.
+      if (startIteration < options.maximumNumberOfSteps) runIteration = systemResult.iterations;
       if (writeBinaryRestartEvery != 0uz && outputToFiles) writeBinaryRestartFile();
       // Preserve the unfinished system as the restart target.
       break;

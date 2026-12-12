@@ -17,22 +17,24 @@ static std::optional<double> waterElectrostaticDerivatives(bblock::System& syste
     throw std::runtime_error("CUDA water electrostatic derivatives are unavailable");
   const auto box = system.GetBox();
   const auto params = periodicWaterDerivativeSettings(system, gradient.size());
-  const auto mesh = params.at("grid_fftdim_elec").get<std::vector<int>>();
-  if (mesh.empty()) throw std::invalid_argument(
-      "For fixed-cell GPU water derivatives set grid_fftdim_elec explicitly. The native mesh is not rounded silently.");
   const auto n = gradient.size() / 9;
   double alpha{}, density{};
   std::size_t order{};
   system.GetEwaldParamsElectrostatics(alpha, density, order);
   const double cutoff = system.GetRealspaceCutoff();
-  // A sheared box cannot be evaluated by an axis-aligned real-space kernel.
-  // Retain the native energy, gradient and virial together in that case.
-  if (n > 512 || order != 6 || !(alpha > 0) || system.GetDipoleMethod() != "cg" ||
-      mesh.size() != 3 || std::ranges::any_of(mesh, [](int k) { return k < 6 || k % 2; }) ||
+  // A sheared box, disabled Ewald, or unsupported size cannot be evaluated by the
+  // axis-aligned CUDA kernel. Retain the native energy, gradient and virial together.
+  if (n > 512 || order != 6 || !(alpha > 0) || !(cutoff > 0) || system.GetDipoleMethod() != "cg" ||
+      !(system.GetDipoleTolerance() > 0) || system.GetMaxIterationsDipoles() <= 0 ||
       box[0] <= 2*cutoff || box[4] <= 2*cutoff || box[8] <= 2*cutoff)
     return {};
   for (auto k : {1, 2, 3, 5, 6, 7})
     if (std::abs(box[k]) > 1.e-12) return {};
+  const auto mesh = params.at("grid_fftdim_elec").get<std::vector<int>>();
+  if (mesh.empty()) throw std::invalid_argument(
+      "For fixed-cell GPU water derivatives set grid_fftdim_elec explicitly. The native mesh is not rounded silently.");
+  if (mesh.size() != 3 || std::ranges::any_of(mesh, [](int k) { return k < 6 || k % 2; }))
+    return {};
 
   struct Mesh : helpme::PMEInstance<double>
   {
@@ -78,8 +80,9 @@ static std::optional<double> waterElectrostaticDerivatives(bblock::System& syste
   return result[0] + result[1];
 }
 
-static double periodicWaterDerivatives(bblock::System& system, unsigned terms, std::atomic_size_t* trimerCalls,
-                                       std::vector<double>& g, std::array<double, 9>& v, std::array<double, 8>& stats)
+static double periodicWaterDerivatives(bblock::System& system, unsigned terms, bool gpuPeriodicWater,
+                                       std::atomic_size_t* trimerCalls, std::vector<double>& g,
+                                       std::array<double, 9>& v, std::array<double, 8>& stats)
 {
   periodicWaterDerivativeSettings(system, g.size());
   const auto native = [&](double energy)
@@ -105,7 +108,7 @@ static double periodicWaterDerivatives(bblock::System& system, unsigned terms, s
   }
   double three = 0;
   double electro = 0;
-  if (trimerCalls)
+  if (gpuPeriodicWater)
   {
     const auto box = system.GetBox();
     const auto xyz = system.GetXyz();
