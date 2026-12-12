@@ -25,6 +25,10 @@ Add `"MBXUseGPUPME": true` to the desired entry in `simulation.json`'s `Systems`
 
 The reciprocal-only path covers conventional, single-rank Coulomb PME for permanent charges and induced dipoles, including potential derivatives through second order. Real-space interactions, dispersion, explicit reciprocal virial requests and the cached framework calculation use their existing CPU paths. GPU FFT plans and buffers persist between evaluations. The spread uses the current site order, coordinates and source moments after translations, rotations, insertions and deletions. Reciprocal influence data follow the mesh and cell geometry.
 
+Mixtures and other MBX models can use the same reciprocal path. MBX supplies every site, including virtual sites, and retains the real-space interactions and the dipole solver for these systems. A reciprocal call outside the supported range runs on native helPME. The full scalar kernels require a single built-in water or CO₂ model with the expected site layout. Explicit ESP requests require the corresponding full solver and a successful ESP evaluation for each uncached energy that uses it.
+
+The RASPA engine and the prepared library share [model traits](../model_traits.hpp) and [solver eligibility](electrostatics_dispatch.h). Keep the parent header alongside this directory when copying the preparation tools. After changing either header, regenerate the patched MBX sources and rebuild the library.
+
 The prepared MBX library checks the actual conventional electrostatic and dispersion PME grids in CPU and GPU mode. It warns when the normalized cell volume `|V|/(abc) < 0.5` or the largest axis spacing exceeds twice the smallest, using `a/Na`, `b/Nb`, and `c/Nc`. The corner angles of a standard hexagonal cell give `|V|/(abc) ≈ 0.866`. Each reason is reported once per interaction type on the root rank. A cubic grid can be too coarse even when it passes both shape checks. Test energy convergence by refining the grid at fixed physical settings.
 
 ## Full guest electrostatics and polarization blocks
