@@ -134,6 +134,8 @@ void runSimulation(InputReader& inputReader)
         const bool storedBufferedCBMC = system.forceField.mbxGPUCBMCBufferedTransfers;
         const bool storedCO2Cache = system.mbxMCAcceleration.localCO2Clusters;
         const auto savedPairOptions = system.mbxMCAcceleration;
+        if (options.mc.requested.contains("MBXGPUWaterESP") && options.mc.gpuWaterESP != savedPairOptions.gpuWaterESP)
+          throw std::runtime_error("Changing MBXGPUWaterESP requires a coordinate restart.");
         if (options.mc.requested.contains("MBXGPUCO2ESP") && options.mc.gpuCO2ESP != savedPairOptions.gpuCO2ESP)
           throw std::runtime_error("Changing MBXGPUCO2ESP requires a coordinate restart.");
         if (options.mc.requested.contains("MBXGPUInductionGeometryGuess") &&
@@ -180,6 +182,7 @@ void runSimulation(InputReader& inputReader)
             (system.mbxMCAcceleration.gpuWaterTwoBody || system.mbxMCAcceleration.gpuWaterTwoBodyRebuilds))
           throw std::runtime_error("Rigid GPU water dimers require MBXUseGPUPME on restart.");
         system.mbxMCAcceleration.gpuCO2ESP = savedPairOptions.gpuCO2ESP;
+        system.mbxMCAcceleration.gpuWaterESP = savedPairOptions.gpuWaterESP;
         if (!options.mc.requested.contains("MBXGPUCO2PairTensorReuse"))
           system.mbxMCAcceleration.gpuCO2PairTensorReuse = savedPairOptions.gpuCO2PairTensorReuse;
         if (!options.mc.requested.contains("MBXGPUCO2PermanentPairReuse"))
@@ -316,11 +319,20 @@ void runSimulation(InputReader& inputReader)
         // stored choice stays otherwise, as for the options below)
         if (system.usesMBX() && options.delayedAcceptance) system.mbxDelayedAcceptance = *options.delayedAcceptance;
         const auto& accel = system.mbxMCAcceleration;
+        if (accel.gpuWaterESP && !system.mbxGPUFlexibleWaterPressureVirial)
+          throw std::runtime_error("Archived water ESP requires GPU isotropic pressure and compatible solver options.");
         if ((accel.gpuInductionWarmStart ||
              accel.gpuInductionDeviceConvergence ||
              accel.gpuInductionBlockCache ||
              accel.gpuWaterElectrostaticNeighborList ||
-             accel.gpuOptimizedPMEInterpolation) &&
+             accel.gpuOptimizedPMEInterpolation ||
+             accel.gpuWaterPMEFirst ||
+             accel.gpuWaterPolarizableSitesOnly ||
+             accel.gpuWaterConcurrentPIP ||
+             accel.gpuWaterPCGFusion ||
+             accel.gpuWaterDimerWarps ||
+             accel.gpuWaterIncrementalField ||
+             accel.gpuWaterESP) &&
             (!system.mbxFlexibleWater || !system.mbxGPUFlexibleWaterElectrostatics || !system.mbxMutualInduction ||
              !system.mbxUseGPUPME || !accel.gpuInductionMolecularPCG ||
              (accel.gpuInductionDeviceConvergence && accel.gpuInductionPollInterval)))

@@ -138,3 +138,21 @@ Keep these choices explicit on binary continuation, including the sampling optio
   Enable regrowth under `Components[0]` with `PartialReinsertionProbability` (e.g. 0.25)
   and `NumberOfTrialMolecules` (e.g. 4). Keep a positive `BeadDisplacementProbability`.
   The new controls are opt-in.
+
+## Matched water electrostatics
+
+Generate two runs with the same starting coordinates, seed and molecular PCG settings. The only difference between the generated systems is `MBXGPUWaterESP`. Run each in its own directory with the same RASPA3 executable and CUDA companion.
+
+~~~sh
+python3 prepare_gpu_npt.py w512-pme --preset pme
+python3 prepare_gpu_npt.py w512-esp --preset esp
+export MBX_GPU_ELECTROSTATICS=1 OMP_NUM_THREADS=32 RASPA_MBX_CACHE_STATS=1
+export RASPA_MBX_TRACE_FLEX_TRIALS=1
+for run in w512-pme w512-esp; do
+  (cd "$run" && RASPA_DIR="$PWD" raspa3 > run.log 2>&1) || exit 1
+done
+~~~
+
+Both presets enable partial reinsertion (weight 0.25, four trials), volume screening, the molecular PCG warm start and device convergence checks. They also enable the six [optional GPU optimizations](../../../docs/mbx-options.md) for reciprocal scheduling, polarizable sites, concurrent dimer and trimer evaluation, fused PCG operations, dimer scheduling and real-space field reuse. Omitting `--preset` retains the original example settings.
+
+The ESP run uses the 20³ water mesh throughout the energy and polarization calculation. Check `MBX_WATER_ESP` in `run.log` for the mesh and evaluation counts. The two discretizations can yield different move energies. Use `tests/mbx-tests/verify_water_pcg_replay.py` with `--atol` for the box energies and `--trial-atol` for a separate bound on molecular trial energy differences (both in kcal/mol). The comparison requires matching trial sequences, acceptances and final coordinates. Turn off tracing for timings.
