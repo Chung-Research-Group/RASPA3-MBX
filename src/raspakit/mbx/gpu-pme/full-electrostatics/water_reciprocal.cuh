@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-// Order-six Coulomb mesh of an orthorhombic bulk box.
+// Order-six Coulomb mesh for orthorhombic bulk or a framework lattice.
 // MBX supplies its own reciprocal influence factors for this cell and FFT grid.
 namespace water_reciprocal {
 constexpr int Order = 6;
@@ -22,6 +22,10 @@ struct Axis {
 struct Grid {
     int n[3];
     double length[3];
+    // Framework cell vectors are rows. Spline gradients for this path
+    // stay in fractional coordinates until the site field is gathered.
+    double inverse[9];
+    bool fractional;
 };
 inline void cuda_ok(cudaError_t error, const char* site) {
     if (error == cudaSuccess) return;
@@ -38,7 +42,10 @@ __global__ void make_axes(int sites, Grid g, const double* xyz, Axis* axes) {
     int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= sites*3) return;
     int d = k%3, dim = g.n[d];
-    double s = xyz[k] / g.length[d] - static_cast<double>(1.e-6f);
+    const double* r = xyz + k - d;
+    const double pos = g.fractional ? r[0]*g.inverse[d] + r[1]*g.inverse[3+d] + r[2]*g.inverse[6+d]
+                                    : xyz[k] / g.length[d];
+    double s = pos - static_cast<double>(1.e-6f);
     s = (s - floor(s))*dim;
     int start = int(s);
     double f = s - start;
@@ -60,16 +67,31 @@ __global__ void make_axes(int sites, Grid g, const double* xyz, Axis* axes) {
     for (int t=0;t<Order;++t) {
         row.indices[t] = (start+t)%dim;
         row.value[t] = b[t];
-        row.gradient[t] *= dim/g.length[d];
+        row.gradient[t] *= g.fractional ? dim : dim/g.length[d];
     }
     axes[k] = row;
+}
+__device__ inline void storeField(const Grid& g,double* out,double x,double y,double z) {
+    if (g.fractional) {
+        for (int c=0;c<3;++c) out[c]=g.inverse[3*c]*x+g.inverse[3*c+1]*y+g.inverse[3*c+2]*z;
+    } else {
+        out[0]=x; out[1]=y; out[2]=z;
+    }
 }
 template<class Scalar>
 __global__ void assign(Grid g, const Axis* axes, const double* charge, const double* mu, Scalar* grid) {
     int site = blockIdx.x;
     const Axis* ax = axes+3*site;
     const double q = charge ? charge[site] : 0.0;
-    const double mx = mu ? mu[site*3] : 0.0, my = mu ? mu[site*3+1] : 0.0, mz = mu ? mu[site*3+2] : 0.0;
+    double mx = mu ? mu[site*3] : 0.0, my = mu ? mu[site*3+1] : 0.0, mz = mu ? mu[site*3+2] : 0.0;
+    if (mu && g.fractional) {
+        // Contract the Cartesian dipoles with the same dual vectors as
+        // the transpose operation in the interpolation kernel.
+        double m[3]={};
+        for (int d=0;d<3;++d)
+            for (int c=0;c<3;++c) m[d] += mu[3*site+c]*g.inverse[3*c+d];
+        mx=m[0]; my=m[1]; mz=m[2];
+    }
     if (!(q || mx || my || mz)) return;
     for (int t=threadIdx.x;t<Order*Order*Order;t+=blockDim.x) {
         int x=t%Order, y=(t/Order)%Order, z=t/(Order*Order);
@@ -129,7 +151,7 @@ __global__ void interpolate(Grid g,const Axis* axes,const Scalar* grid,double* p
             }
             if(!lane) {
                 if(phi) phi[site]=v;
-                if(field) {field[3*site]=ex;field[3*site+1]=ey;field[3*site+2]=ez;}
+                if(field) storeField(g,field+3*site,ex,ey,ez);
             }
         }
         return;
@@ -143,7 +165,7 @@ __global__ void interpolate(Grid g,const Axis* axes,const Scalar* grid,double* p
     }
     if (!lane) {
         if (phi) phi[site]=sums[0][0];
-        if (field) for(int d=0;d<3;++d) field[3*site+d]=sums[1+d][0];
+        if (field) storeField(g,field+3*site,sums[1][0],sums[2][0],sums[3][0]);
     }
 }
 #include "water_reciprocal_derivatives.cuh"
@@ -171,13 +193,16 @@ public:
     Operator& operator=(const Operator&)=delete;
     ~Operator(){ release(); }
     void prepare(int nsites,const double* d_xyz_aos,const double cell[3],const int mesh[3],
-                 int order,double alpha,const double* host_influence_yxz,bool useESP=false) {
-        if (order!=Order || !nsites || !host_influence_yxz)
+                 int order,double alpha,const double* host_influence_yxz,bool useESP=false,
+                 const double* inverse=nullptr) {
+        if (order!=Order || !nsites || !host_influence_yxz || (useESP && inverse))
             throw std::invalid_argument("Full GPU electrostatics requires a six-point PME spline and native influence");
         const bool requestedLayout = mbx_gpu_get_influence_layout();
         bool changed = requestedLayout != layoutEnabled || !influenceReady || alpha!=kappa || useESP!=prolate;
+        changed |= g.fractional != (inverse!=nullptr);
+        if(inverse) for(int k=0;k<9;++k) changed |= g.inverse[k]!=inverse[k];
         for (int d=0;d<3;++d) {
-            if (mesh[d]<order || cell[d]<=0) throw std::invalid_argument("Invalid water PME grid");
+            if (mesh[d]<order || (!inverse && cell[d]<=0)) throw std::invalid_argument("Invalid water PME grid");
             changed |= g.n[d]!=mesh[d] || g.length[d]!=cell[d];
         }
         // The CUDA kernels index the mesh using int, including rounded block counts.
@@ -192,6 +217,8 @@ public:
             if (resize) releaseGrid();
             influenceReady = false;
             for(int d=0;d<3;++d) {g.n[d]=mesh[d]; g.length[d]=cell[d];}
+            g.fractional=inverse!=nullptr;
+            if(inverse) for(int k=0;k<9;++k) g.inverse[k]=inverse[k];
             kappa=alpha;
             prolate=useESP;
             if (resize) {
@@ -224,15 +251,16 @@ public:
                              "water", int(layoutEnabled), g.n[0], g.n[1], g.n[2]);
             influenceReady = true;
         }
-        if (nsites!=sites) {
-            ++graphGeneration;
+        if (nsites!=sites) ++graphGeneration;
+        if (nsites>capacity) {
+            // GCMC may revisit the same particle counts on consecutive moves.
+            // Keep the high-water mark and only spread the active prefix.
             if (axes) cuda_ok(cudaFree(axes),"release water splines");
-            // (no sites until the allocation holds: a failed one left the old count with no splines, and the next
-            // evaluation of that count ran the kernels on a null pointer)
-            axes=nullptr; sites=0;
+            axes=nullptr; sites=capacity=0;
             cuda_ok(cudaMalloc(&axes,nsites*3*sizeof(Axis)),"water PME spline allocation");
-            sites=nsites;
+            capacity=nsites;
         }
+        sites=nsites;
         if(useESP) espAxes<<<(3*sites+127)/128,128>>>(sites,g,d_xyz_aos,axes);
         else make_axes<<<(3*sites+127)/128,128>>>(sites,g,d_xyz_aos,axes);
         cuda_ok(cudaGetLastError(),"water PME site geometry");
@@ -268,7 +296,7 @@ public:
     // Caller owns all device arrays and initializes the nine virial entries.
     void derivatives(const double* q, const double* mu, double* phi, double* grad,
                      double* virial, double alpha) {
-        if (prolate || !influenceReady || !sites || !(alpha>0) || alpha!=kappa ||
+        if (g.fractional || prolate || !influenceReady || !sites || !(alpha>0) || alpha!=kappa ||
             !q || !mu || !phi || !grad || !virial)
             throw std::invalid_argument("Water PME derivatives require prepared splines, matching alpha and device arrays");
         setPlanStream(nullptr);
@@ -299,13 +327,13 @@ private:
     void release() {
         releaseGrid();
         if(axes) cudaFree(axes);
-        axes=nullptr; sites=0;
+        axes=nullptr; sites=capacity=0;
     }
     bool layoutEnabled = false;
     bool prolate = false;
     bool influenceReady = false;
     Grid g{};
-    int sites=0,real_count=0,freq_count=0;
+    int sites=0,capacity=0,real_count=0,freq_count=0;
     double kappa=0;
     cufftHandle forward=0,backward=0;
     bool hasForward=false,hasBackward=false;

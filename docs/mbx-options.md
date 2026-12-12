@@ -30,9 +30,22 @@ Enable the full scalar CUDA path with `MBX_GPU_ELECTROSTATICS=1`. For framework 
 | Declared system | Eligible execution |
 |---|---|
 | Bulk water, fixed population up to 512 | Water CUDA kernels, including 3B and molecular PCG. Flexible water can request ESP. |
+| Rigid framework with one rigid MB-pol water species | Single-box MC or TMMC, variable population, CUDA PME with native CG or optional molecular PCG, local 2B/3B and eligible CBMC trials. |
 | Rigid framework with `co2` or `co2cm590` | Guest and framework kernels. Standard CO₂ supports molecular PCG. The cm590 variant defaults to native CG and allows explicit molecular PCG with PME. |
 | Other rigid single species | Native MBX with eligible GPU reciprocal terms. A bounded 2B/3B cache uses native MBX 1.4.0 scalar polynomials for eligible built-in models. |
 | Mixtures | Native MBX cross terms and eligible reciprocal acceleration, even if a species is temporarily absent. |
+
+### Water adsorption with transition-matrix Monte Carlo
+
+Use the options above with "SimulationType" set to "MonteCarloTransitionMatrix" for one simulation box. Rebuild both MBX and the CUDA companion with the framework-field hooks. The full scalar solver requires built-in MB-pol, mutual induction, sixth-order PME, an X-aligned periodic cell and cutoffs shorter than half each cell height. The classical force field must specify all CBMC pairs, including guest–framework pairs. Declare deliberately absent interactions as described below.
+
+The water adsorption solver defaults to the MBX conjugate-gradient initial iterate on the GPU. Select `"MBXPolarizationSolver": "MolecularPCG"` to use molecular preconditioning. Compare both solvers at a converged dipole tolerance before production. Different iterates can meet the same residual threshold.
+
+Supply the three physical atoms O, H, H. MBX constructs the virtual M site. At all four sites the fixed framework supplies a potential and electric field. A site can reuse its framework contribution only at matching coordinates. The polarization solve uses the current guest configuration. The CPU builds the static framework mesh. With `MBX_GPU_FRAMEWORK_FIELD=1` the GPU samples that mesh and adds the screened framework contribution. With the switch off, a cached CPU field can feed the same water solver.
+
+For skew cells MBX enumerates trimers and the GPU evaluates their polynomials. Unchanged pairs and trimers are remapped only after comparing the surviving molecules on insertion or deletion. The legacy 512-water eligibility limit applies to bulk. Available pair storage and the minimum-image tests still limit the adsorption path. Empty boxes need no guest solve. ESP, graph capture and packed term transfers are outside this route.
+
+Inspect `output.MBXMCExecution.TMMCRunTotals` for device and cache counts. `RASPA_MBX_CACHE_STATS=1` also reports `framework_water_exact`, site hits and CBMC trials. The collection matrix uses the existing transition probabilities, including rejected attempts. The final MBX TMMC coordinate file records the production endpoint. Continue a biased simulation from a binary checkpoint to retain its collection matrix and bias.
 
 The model must be supplied by MBX. The native cache checks its first nonempty sum against full MBX (absolute tolerance `1e-8` kcal/mol), keys terms by all participating coordinates, and resets on cell or model changes. For validation, set `MBX_VERIFY_NATIVE_CLUSTERS=1` to compare every eligible sum. Unsupported local terms use the native calculation. Unsupported ESP and incompatible solver requests are rejected.
 
