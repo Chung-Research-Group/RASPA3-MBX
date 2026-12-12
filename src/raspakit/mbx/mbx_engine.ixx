@@ -110,6 +110,9 @@ export struct MBXEngine
     bool localCO2Clusters{};
     bool genericLocalClusters{};
     bool genericElectrostatics{};
+    bool generatedPIPs{};
+    bool mixedMolecularPCG{};
+    bool gpuMixedDipoleField{};
     bool acceptedDimerCache{};
     bool gpuAcceptedDimerCache{};
     bool localRealDispersion{};
@@ -164,7 +167,7 @@ export struct MBXEngine
     const double* espMeshCell{};
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
-    using LocalEnergyModes = std::array<bool, 56>;
+    using LocalEnergyModes = std::array<bool, 59>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -174,6 +177,9 @@ export struct MBXEngine
                         localCO2Clusters,
                         genericLocalClusters,
                         genericElectrostatics,
+                        generatedPIPs,
+                        mixedMolecularPCG,
+                        gpuMixedDipoleField,
                         acceptedDimerCache,
                         gpuAcceptedDimerCache,
                         localRealDispersion,
@@ -237,7 +243,9 @@ export struct MBXEngine
     std::size_t waterGPURebuilds{}, waterGPURebuildDimers{};
     std::size_t waterTrimerUpdates{}, waterTrimerRebuilds{}, waterTrimerOldTerms{}, waterTrimerNewTerms{};
     std::size_t co2ClusterUpdates{}, co2ClusterRebuilds{};
-    std::array<std::size_t, 2> genericReused{}, genericEvaluated{}, genericFallbacks{};
+    std::array<std::size_t, 2> genericReused{}, genericEvaluated{}, genericFallbacks{}, genericGenerated{};
+    std::size_t mixedPCGCalls{}, mixedPCGFallbacks{}, mixedPCGIterations{}, mixedGPUCalls{}, mixedGPUFallbacks{};
+    std::size_t generatedGradientCalls{};
     std::size_t pairUpdates{}, pairRebuilds{}, pairOldPairsReused{}, pairNewPairsEvaluated{}, pairGpuUpdates{},
         pairGpuRebuilds{}, pairFallbacks{};
     std::size_t fieldBuilds{};      ///< Host meshes made.

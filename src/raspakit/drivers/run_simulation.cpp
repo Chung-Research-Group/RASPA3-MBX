@@ -134,6 +134,16 @@ void runSimulation(InputReader& inputReader)
         const bool storedBufferedCBMC = system.forceField.mbxGPUCBMCBufferedTransfers;
         const bool storedCO2Cache = system.mbxMCAcceleration.localCO2Clusters;
         const auto savedPairOptions = system.mbxMCAcceleration;
+        const auto& stored = savedPairOptions;
+        if ((options.mc.requested.contains("MBXMolecularPCG") &&
+             stored.mixedMolecularPCG != options.mc.mixedMolecularPCG) ||
+            (options.mc.requested.contains("MBXGPUGeneratedPIPs") &&
+             stored.generatedPIPs != options.mc.generatedPIPs) ||
+            (options.mc.requested.contains("MBXGPUGeneratedPIPGradients") &&
+             stored.generatedPIPGradients != options.mc.generatedPIPGradients) ||
+            (options.mc.requested.contains("MBXGPUMixedDipoleField") &&
+             stored.gpuMixedDipoleField != options.mc.gpuMixedDipoleField))
+          throw std::runtime_error("Changing the MBX molecular solver or polynomial backend requires a coordinate restart.");
         if (options.mc.requested.contains("MBXGPUWaterESP") && options.mc.gpuWaterESP != savedPairOptions.gpuWaterESP)
           throw std::runtime_error("Changing MBXGPUWaterESP requires a coordinate restart.");
         if (options.mc.requested.contains("MBXGPUCO2ESP") && options.mc.gpuCO2ESP != savedPairOptions.gpuCO2ESP)
@@ -150,7 +160,8 @@ void runSimulation(InputReader& inputReader)
         // Continue on the archived device when the solver or cluster options were active and the input omits it.
         if (requestedPME != options.mc.requested.end())
           system.mbxUseGPUPME = requestedPME->second;
-        else if (!(system.mbxGPUFlexibleWaterElectrostatics || storedPCG || storedWaterCache || storedCO2Cache ||
+        else if (!(system.mbxGPUFlexibleWaterElectrostatics || storedPCG || stored.mixedMolecularPCG ||
+                   stored.generatedPIPs || stored.generatedPIPGradients || storedWaterCache || storedCO2Cache ||
                    storedBufferedCBMC || savedPairOptions.gpuAcceptedDimerCache ||
                    savedPairOptions.gpuWaterTwoBody || savedPairOptions.gpuWaterTwoBodyRebuilds ||
                    options.mc.gpuWaterPairTensorReuse ||
@@ -165,6 +176,17 @@ void runSimulation(InputReader& inputReader)
           throw std::runtime_error("The binary restart uses molecular PCG and requires MBXUseGPUPME.");
         system.mbxBlockGuestEwald = options.blockGuestEwald;
         system.mbxMCAcceleration = options.mc;
+        if ((stored.generatedPIPs || stored.generatedPIPGradients || stored.gpuMixedDipoleField) &&
+            !system.mbxUseGPUPME)
+          throw std::runtime_error("The archived mixture backend requires MBXUseGPUPME.");
+        system.mbxMCAcceleration.mixedMolecularPCG = stored.mixedMolecularPCG;
+        system.mbxMCAcceleration.gpuMixedDipoleField = stored.gpuMixedDipoleField;
+        system.mbxMCAcceleration.generatedPIPs = stored.generatedPIPs;
+        system.mbxMCAcceleration.generatedPIPGradients = stored.generatedPIPGradients;
+        if (stored.genericElectrostatics || stored.mixedMolecularPCG)
+          system.mbxMCAcceleration.genericElectrostatics = true;
+        if (!options.mc.requested.contains("MBXMixtureClusterCache") && stored.genericLocalClusters)
+          system.mbxMCAcceleration.genericLocalClusters = true;
         if (savedPairOptions.hasArchivedWaterDimerOptions)
         {
           auto& next = system.mbxMCAcceleration;

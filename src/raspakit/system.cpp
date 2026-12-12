@@ -2271,6 +2271,9 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
                                    .localCO2Clusters = mbxMCAcceleration.localCO2Clusters,
                                    .genericLocalClusters = mbxMCAcceleration.genericLocalClusters,
                                    .genericElectrostatics = mbxMCAcceleration.genericElectrostatics,
+                                   .generatedPIPs = mbxMCAcceleration.generatedPIPs,
+                                   .mixedMolecularPCG = mbxMCAcceleration.mixedMolecularPCG,
+                                   .gpuMixedDipoleField = mbxMCAcceleration.gpuMixedDipoleField,
                                    .acceptedDimerCache = mbxMCAcceleration.acceptedDimerCache,
                                    .gpuAcceptedDimerCache = mbxMCAcceleration.gpuAcceptedDimerCache,
                                    .localRealDispersion = mbxMCAcceleration.localRealDispersion,
@@ -2356,6 +2359,9 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
                              .localCO2Clusters = mbxMCAcceleration.localCO2Clusters,
                              .genericLocalClusters = mbxMCAcceleration.genericLocalClusters,
                              .genericElectrostatics = mbxMCAcceleration.genericElectrostatics,
+                             .generatedPIPs = mbxMCAcceleration.generatedPIPs,
+                             .mixedMolecularPCG = mbxMCAcceleration.mixedMolecularPCG,
+                             .gpuMixedDipoleField = mbxMCAcceleration.gpuMixedDipoleField,
                              .acceptedDimerCache = mbxMCAcceleration.acceptedDimerCache,
                              .gpuAcceptedDimerCache = mbxMCAcceleration.gpuAcceptedDimerCache,
                              .localRealDispersion = mbxMCAcceleration.localRealDispersion,
@@ -4365,8 +4371,12 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
     else
       s.mbx.forgetEnergies();
   }
-  // Keep ordinary checkpoints readable by v24 binaries. ESP changes the energy definition.
-  const std::uint64_t archiveVersion = s.mbxMCAcceleration.gpuWaterESP ? s.versionNumber : 24;
+  // Existing runs keep the v24/v26 layout. The native PCG choice affects
+  // the converged energy at finite tolerance and must survive continuation.
+  const auto& mc = s.mbxMCAcceleration;
+  const bool extended = mc.mixedMolecularPCG || mc.generatedPIPs || mc.generatedPIPGradients ||
+                        (mc.genericLocalClusters && s.components.size() > 1);
+  const std::uint64_t archiveVersion = extended ? s.versionNumber : (mc.gpuWaterESP ? 26 : 24);
   archive << archiveVersion;
 
   archive << s.temperature;
@@ -4591,6 +4601,11 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   archive << s.mbxMCAcceleration.gpuWaterTwoBodyRebuilds;
   archive << s.mbxMinimizationCluster;
   if (archiveVersion >= 26) archive << s.mbxMCAcceleration.gpuWaterESP;
+  if (archiveVersion >= 27)
+  {
+    archive << mc.mixedMolecularPCG << mc.gpuMixedDipoleField << mc.generatedPIPs
+            << mc.generatedPIPGradients << mc.genericLocalClusters << mc.genericElectrostatics;
+  }
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -5031,6 +5046,14 @@ Archive<std::ifstream>& System::readArchive(Archive<std::ifstream>& archive, Sys
   if (versionNumber >= 24) archive >> s.mbxMinimizationCluster;
   s.mbxMCAcceleration.gpuWaterESP = false;
   if (versionNumber >= 26) archive >> s.mbxMCAcceleration.gpuWaterESP;
+  auto& mc = s.mbxMCAcceleration;
+  mc.mixedMolecularPCG = mc.gpuMixedDipoleField = mc.generatedPIPs = mc.generatedPIPGradients = false;
+  mc.genericLocalClusters = mc.genericElectrostatics = false;
+  if (versionNumber >= 27)
+  {
+    archive >> mc.mixedMolecularPCG >> mc.gpuMixedDipoleField >> mc.generatedPIPs
+            >> mc.generatedPIPGradients >> mc.genericLocalClusters >> mc.genericElectrostatics;
+  }
   if (s.mbxMinimizationCluster && (!forMinimization || !s.usesMBX()))
     throw std::invalid_argument("An isolated MBX cluster checkpoint requires the minimization driver");
   if (versionNumber >= 3)
