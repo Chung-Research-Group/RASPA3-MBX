@@ -710,8 +710,9 @@ reported separately at the end of the simulation.
     Check numeric agreement at the desired dipole tolerance before timing.
 
     In flexible bulk water Monte Carlo the permitted moves are translation,
-    rotation, single-atom displacement and volume change. A single-atom
-    displacement changes the internal geometry. The delayed-acceptance
+    rotation, single-atom displacement, partial CBMC regrowth of one hydrogen
+    and volume change. Keep a positive `BeadDisplacementProbability`.
+    Full-molecule CBMC reinsertion remains disabled. The delayed-acceptance
     correction includes the MB-pol deformation energy. Leave
     `ReinsertionProbability` at zero. CUDA minimization options are independent
     of the Monte Carlo options.
@@ -3977,6 +3978,12 @@ molecules; do not combine it with insertion/deletion moves.
     `"Partial-reinsertion" : [[fixed atoms], [fixed atoms], ...]`, a list of
     sets of atom indices; each move picks one set at random, keeps those atoms
     where they are, and regrows all other atoms with `CBMC`.
+    For `MBXFlexibleWater`, an empty list selects either hydrogen with equal
+    probability. An explicit fixed set must contain the oxygen and one
+    hydrogen, either `[0,1]` or `[0,2]`. The component option
+    `NumberOfTrialMolecules` controls the number of forward and reverse trials.
+    See [flexible water](../../examples/raspa3_mbx/10_flexible_water512/README.md#partial-cbmc-regrowth).
+
     A fixed set may be disconnected in the bond graph. Fixed atoms on both sides
     of the regrown part make the move a fixed-endpoint (bridging) regrowth: the
     interior segment is grown from one fixed side and its last bead is closed

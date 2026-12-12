@@ -1780,7 +1780,7 @@ void System::validateMBX() const
     if (mbxFlexibleWater)
     {
       if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::BeadDisplacement ||
-          move == Move::Types::VolumeChange)
+          move == Move::Types::PartialReinsertionCBMC || move == Move::Types::VolumeChange)
         continue;
     }
     else if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::Swap ||
@@ -1924,6 +1924,17 @@ void System::validateMBXMonteCarloConfiguration(bool transitionMatrixDriver) con
   if (!usesMBX()) return;
   validateMBX();
   if (mbxFlexibleWater &&
+      components.front().mc_moves_probabilities.getProbability(Move::Types::PartialReinsertionCBMC) > 0.0)
+  {
+    const auto& water = components.front();
+    if (water.numberOfTrialMolecules == 0)
+      throw std::invalid_argument("Flexible water CBMC requires NumberOfTrialMolecules >= 1");
+    for (const auto& fixed : water.partialReinsertionFixedAtoms)
+      if (fixed.size() != 2 || std::min(fixed[0], fixed[1]) != 0 ||
+          std::max(fixed[0], fixed[1]) < 1 || std::max(fixed[0], fixed[1]) > 2)
+        throw std::invalid_argument("Flexible water CBMC fixes O and one H. Use [0,1] or [0,2].");
+  }
+  if (mbxFlexibleWater &&
       components.front().mc_moves_probabilities.getProbability(Move::Types::BeadDisplacement) == 0.0)
     throw std::invalid_argument(
         "MC with MBXFlexibleWater requires a positive BeadDisplacementProbability "
@@ -1972,7 +1983,7 @@ bool System::beginMBXTrialWindow() const
     const auto move = static_cast<Move::Types>(i);
     // Flexible water submits all three OHH positions, including the two unchanged atoms.
     // Its accepted full energy includes the updated 1B deformation energy.
-    if ((mbxFlexibleWater && move == Move::Types::BeadDisplacement) ||
+    if ((mbxFlexibleWater && (move == Move::Types::BeadDisplacement || move == Move::Types::PartialReinsertionCBMC)) ||
         move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::ReinsertionCBMC ||
         move == Move::Types::Swap || move == Move::Types::SwapCBMC || move == Move::Types::VolumeChange)
       continue;
