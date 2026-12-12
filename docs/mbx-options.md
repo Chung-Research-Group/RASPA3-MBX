@@ -1,5 +1,7 @@
 # MBX input and execution options
 
+See the [MBX model catalog](mbx-models.md) for model identifiers, available cross terms, example settings and local parameter extraction.
+
 ## Automatic acceleration for Monte Carlo
 
 For a new system, keep the MBX potential, site order, sampling moves, and proposal potential in the input. Add these keys to the same `Systems[]` entry. Omitting all six common options preserves individual flag handling.
