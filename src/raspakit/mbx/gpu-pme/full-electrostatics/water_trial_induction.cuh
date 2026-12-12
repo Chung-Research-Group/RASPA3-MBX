@@ -44,9 +44,9 @@ struct GeometryCache {
             trialStats.rebuilt+=n/4-unchanged;
         }
         if (list) {
-            const int hits=same*(same-1);
+            const auto hits=static_cast<unsigned long long>(same)*(same-1);
             trialStats.reusedPairs+=hits;
-            trialStats.builtPairs+=n*(n-1)-hits;
+            trialStats.builtPairs+=static_cast<unsigned long long>(n)*(n-1)-hits;
             adjacency.reserve(size_t(n)*((n+31)/32));
             // Avoid reading uninitialized words for a new list.
             if(!match || !listValid)

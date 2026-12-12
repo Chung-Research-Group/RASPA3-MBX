@@ -191,8 +191,8 @@ struct MBXPlan
     const auto cap = raspa_mbx::electrostaticsCapabilities(model, n, framework);
     const bool compatible = single && (!framework || (system.framework->rigid && flag(input,"MBXCacheFrameworkField"))) &&
                             (system.components.front().rigid || flexible) && flag(input, "MBXMutualInduction", true);
-    // Variable-N bulk water can cross the fixed-size CUDA limit. Framework
-    // water uses a separate path that handles insertion and deletion.
+    // The automatic bulk preset uses fixed-population caches. Only the
+    // framework preset selects the insertion/deletion cache policy.
     const bool frameworkWater = framework && model.water;
     const bool variableBulkWater = cap.water && !framework && (tmmc || system.components.front().swappable);
     // The water kernel also accepts the same site fields from the CPU cache.

@@ -24,8 +24,11 @@ static std::optional<double> waterElectrostaticDerivatives(bblock::System& syste
   const double cutoff = system.GetRealspaceCutoff();
   // A sheared box, disabled Ewald, or unsupported size cannot be evaluated by the
   // axis-aligned CUDA kernel. Retain the native energy, gradient and virial together.
-  if (n > 512 || order != 6 || !(alpha > 0) || !(cutoff > 0) || system.GetDipoleMethod() != "cg" ||
+  // Allow twelve Cartesian components per molecule and one padded block.
+  constexpr auto maxWaters = static_cast<std::size_t>(std::numeric_limits<int>::max() - 128) / 12;
+  if (n >= maxWaters || order != 6 || !(alpha > 0) || !(cutoff > 0) || system.GetDipoleMethod() != "cg" ||
       !(system.GetDipoleTolerance() > 0) || system.GetMaxIterationsDipoles() <= 0 ||
+      system.GetMaxIterationsDipoles() >= std::numeric_limits<int>::max() ||
       box[0] <= 2*cutoff || box[4] <= 2*cutoff || box[8] <= 2*cutoff)
     return {};
   for (auto k : {1, 2, 3, 5, 6, 7})
@@ -62,6 +65,8 @@ static std::optional<double> waterElectrostaticDerivatives(bblock::System& syste
       pol.data(), factor.data(), box.data(), mesh.data(), pme.coefficients(), cutoff, alpha, coulomb,
       system.GetDipoleTolerance(), static_cast<int>(system.GetMaxIterationsDipoles()), pcg, phi.data(), g.data(),
       v.data(), result.data());
+  // Resource refusal precedes the solve and leaves the host accumulators untouched.
+  if (status == 2) return {};
   if (status) throw std::runtime_error(std::format("Water electrostatic gradient failed (status {})", status));
   for (double& x : g) x *= coulomb;
   for (double& x : v) x *= coulomb;

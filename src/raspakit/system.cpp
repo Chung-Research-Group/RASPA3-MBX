@@ -2457,19 +2457,14 @@ std::optional<double> System::flexibleWaterIsotropicMBXVirial(double logVolumeSt
     return 0.0;
   }
   const auto original = mbxHost();
-  // The CUDA water electrostatics take an orthorhombic cell and at most 512 waters. Otherwise the native analytic
-  // central-cell virial of the same Hamiltonian is used, as at a mesh or cutoff boundary.
+  // A sheared cell uses the native analytic virial. The scalar solver checks
+  // storage and indexing for the actual water population at each endpoint.
   for (const std::size_t j : {1uz, 2uz, 3uz, 5uz, 6uz, 7uz})
     if (!(std::abs(original.cell[j]) <= 1.e-10))
     {
       backend = "native_non_orthorhombic";
       return std::nullopt;
     }
-  if (moleculeData.size() > 512)
-  {
-    backend = "native_molecule_limit";
-    return std::nullopt;
-  }
 
   // Each strained evaluation scales molecular centers, keeping the two OH lengths and HOH angle fixed.
   // Its independent engine owns its own exact energy, dimer and trimer caches.

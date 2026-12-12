@@ -32,9 +32,9 @@ constexpr ElectrostaticsCapabilities electrostaticsCapabilities(ModelTraits mode
                                                                bool framework) noexcept
 {
   if (!molecules || molecules >= (INT_MAX - 128) / 12 || model.atoms != 3) return {};
-  // MB-pol has three physical atoms and a fourth electrostatic site. Only
-  // the legacy bulk solver has a fixed 512-molecule eligibility limit.
-  const bool water = model.water && model.sites == 4 && (framework || molecules <= 512);
+  // MB-pol has three atoms and four electrostatic sites. The CUDA solver
+  // checks pair storage at the actual population before each exact solve.
+  const bool water = model.water && model.sites == 4;
   const bool co2 = model.co2 && model.sites == 3 && framework;
   const bool cm590 = model.cm590 && model.sites == 3 && framework;
   return {water, co2, cm590, water || co2 || cm590, water && framework};

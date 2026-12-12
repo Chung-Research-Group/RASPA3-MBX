@@ -1593,7 +1593,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
 #endif
   synchronize(*this, settings, host, options.gpuPME);
   if (options.gpuFlexibleWaterElectrostatics && (!options.gpuPME || !capabilities.water || capabilities.frameworkWater))
-    throw std::invalid_argument("MBXGPUFlexibleWaterElectrostatics supports up to 512 bulk MB-pol waters.");
+    throw std::invalid_argument("MBXGPUFlexibleWaterElectrostatics requires pure bulk MB-pol water and MBXUseGPUPME.");
   // The prepared real-space dispersion ABI uses three physical atoms per monomer.
   // The ordinary MBX dispersion call is valid for all other layouts.
   if ((options.localRealDispersion || options.gpuLocalRealDispersion) && !model.known())

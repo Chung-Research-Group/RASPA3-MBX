@@ -66,6 +66,11 @@ extern "C" unsigned mbx_exchange_water_acceleration(unsigned modes) noexcept {
 thread_local bool nativeCGInitialGuess = false;
 thread_local double* saveChargePotential = nullptr;
 constexpr int threads = 128;
+// Four electrostatic sites per water, each with three components. The
+// largest launch rounds that component count up to a whole block.
+constexpr bool validPopulation(int nmol) {
+    return nmol > 0 && nmol <= (INT_MAX-threads)/12;
+}
 constexpr double invsqrtpi = 0.56418958354775628695;
 
 void check(cudaError_t status, const char* context) {
@@ -562,6 +567,7 @@ extern "C" int mbx_gpu_water_set_native_cg(int enabled) noexcept {
 }
 
 extern "C" bool mbx_full_water_reserve_pairs(int sites) {
+    if (sites % 4 || !water_full::validPopulation(sites / 4)) return false;
     return full_electrostatics::workspace<water_full::Work>().pairs.tryReservePairs(sites);
 }
 
@@ -573,7 +579,7 @@ static void solveWater(bool withFramework,int nmol,const double* xyz,const doubl
     using namespace water_full;
     if(!xyz || !q || !pol || !polfac || !box || !mesh || !influence || !eperm || !eind || !iterations || !residual)
         throw std::invalid_argument("missing water GPU data");
-    if(nmol<=0 || nmol>(INT_MAX-threads)/12 || !(alpha>0) || !(cutoff>0) || !(acc>0) || !(tolerance>0) || maxiter<=0)
+    if(!validPopulation(nmol) || !(alpha>0) || !(cutoff>0) || !(acc>0) || !(tolerance>0) || maxiter<=0)
         throw std::invalid_argument("unsupported water GPU parameters");
     auto* framework=withFramework && !host_phi && !host_field ? mbx_gpu_framework_field_active() : nullptr;
     FrameworkCell cell{};
@@ -588,7 +594,7 @@ static void solveWater(bool withFramework,int nmol,const double* xyz,const doubl
                 throw std::invalid_argument("water real-space cutoff reaches half a cell face separation");
         }
     } else {
-        if(nmol>512 || !(box[0]>2*cutoff && box[4]>2*cutoff && box[8]>2*cutoff))
+        if(!(box[0]>2*cutoff && box[4]>2*cutoff && box[8]>2*cutoff))
             throw std::invalid_argument("unsupported bulk-water GPU parameters");
         for(int k:{1,2,3,5,6,7}) if(!(std::abs(box[k])<=1.e-10))
             throw std::invalid_argument("bulk-water GPU solver requires an orthorhombic cell");

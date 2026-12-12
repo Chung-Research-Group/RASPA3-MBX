@@ -29,7 +29,7 @@ Enable the full scalar CUDA path with `MBX_GPU_ELECTROSTATICS=1`. For framework 
 
 | Declared system | Eligible execution |
 |---|---|
-| Bulk water, fixed population up to 512 | Water CUDA kernels, including 3B and molecular PCG. Flexible water can request ESP. |
+| Bulk water, fixed population | Water CUDA kernels, including 3B and molecular PCG. Flexible water can request ESP. |
 | Rigid framework with one rigid MB-pol water species | Single-box MC or TMMC, variable population, CUDA PME with native CG or optional molecular PCG, local 2B/3B and eligible CBMC trials. |
 | Rigid framework with `co2` or `co2cm590` | Guest and framework kernels. Standard CO₂ supports molecular PCG. The cm590 variant defaults to native CG and allows explicit molecular PCG with PME. |
 | Other rigid single species | Native MBX with eligible GPU reciprocal terms. A bounded 2B/3B cache uses native MBX 1.4.0 scalar polynomials for eligible built-in models. |
@@ -43,7 +43,7 @@ The water adsorption solver defaults to the MBX conjugate-gradient initial itera
 
 Supply the three physical atoms O, H, H. MBX constructs the virtual M site. At all four sites the fixed framework supplies a potential and electric field. A site can reuse its framework contribution only at matching coordinates. The polarization solve uses the current guest configuration. The CPU builds the static framework mesh. With `MBX_GPU_FRAMEWORK_FIELD=1` the GPU samples that mesh and adds the screened framework contribution. With the switch off, a cached CPU field can feed the same water solver.
 
-For skew cells MBX enumerates trimers and the GPU evaluates their polynomials. Unchanged pairs and trimers are remapped only after comparing the surviving molecules on insertion or deletion. The legacy 512-water eligibility limit applies to bulk. Available pair storage and the minimum-image tests still limit the adsorption path. Empty boxes need no guest solve. ESP, graph capture and packed term transfers are outside this route.
+For skew cells MBX enumerates trimers and the GPU evaluates their polynomials. Unchanged pairs and trimers are remapped only after comparing the surviving molecules on insertion or deletion. Both bulk and adsorbed water use the actual population to size the GPU pair buffer. Each water has four sites. The dense storage for this buffer is 48 × (4N)² bytes, or 3 GiB at 2,048 molecules, in addition to mesh and other work arrays. Check the GPU counters for fallback if pair storage is unavailable. Empty boxes need no guest solve. ESP, graph capture and packed term transfers are outside this route.
 
 Inspect `output.MBXMCExecution.TMMCRunTotals` for device and cache counts. `RASPA_MBX_CACHE_STATS=1` also reports `framework_water_exact`, site hits and CBMC trials. The collection matrix uses the existing transition probabilities, including rejected attempts. The final MBX TMMC coordinate file records the production endpoint. Continue a biased simulation from a binary checkpoint to retain its collection matrix and bias.
 
@@ -122,7 +122,7 @@ Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]`
 | `MBXMinimizationGPUWater` | `false` | Periodic pure MB-pol water. Evaluate 3B energies, Cartesian gradients and virials on CUDA. |
 | `MBXMinimizationGPUWaterDimer` | `false` | Evaluate periodic 2B water polynomials and derivatives on CUDA with the native dimer list. |
 | `MBXMinimizationGPUWaterDispersion` | `false` | Compute real-space, mesh and self dispersion energies and derivatives on CUDA. Requires a sixth-order spline and even FFT dimensions. |
-| `MBXMinimizationGPUWaterElectrostatics` | `false` | Compute permanent and induced electrostatic energies, gradients and virial for up to 512 periodic waters in an orthorhombic box. Native MBX handles tilted cells. |
+| `MBXMinimizationGPUWaterElectrostatics` | `false` | Compute permanent and induced electrostatic energies, gradients and virial for periodic water in an orthorhombic box. Native MBX handles tilted cells. |
 | `MBXMinimizationMolecularPCG` | `false` | Precondition the CUDA minimization dipole solve with the current molecular blocks. Requires `MBXMinimizationGPUWaterElectrostatics`. |
 | `MBXGPUInductionGeometryGuess` | `false` | Monte Carlo. Initialize molecular PCG from the current geometry and permanent field of rigid or flexible water. |
 | `MBXGPUInductionWarmStart` | `false` | Use the last converged dipole correction only when the cached coordinates match the retained MC state. Solve the full trial system. |
@@ -143,7 +143,7 @@ Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]`
 | `MBXWaterCBMCSharedNeighbors` | `false` | Gather a common neighborhood and evaluate the old H contribution once per partial regrowth with more than one trial. |
 | `MBXLocalMonomerEnergy` | `false` | Monte Carlo. Recompute the deformation energy of changed monomers and reuse the accepted coordinates for eligible delayed-acceptance trials. |
 | `MBXMinimizationGPUWaterTrimer` | `false` | In fixed-cell minimization of three isolated MB-pol waters, evaluate the three-body polynomial energy and its Cartesian gradient on CUDA. The remaining terms use native MBX. Set this option again to use CUDA when resuming a minimization. |
-| `MBXGPUFlexibleWaterPressureVirial` | `false` | Evaluate isotropic pressure from two GPU energy evaluations at fixed PME dimensions. An explicit electrostatic or dispersion grid, a strain that crosses a mesh or cutoff boundary, a non-orthorhombic cell or more than 512 waters selects the native analytic molecular virial of the same Hamiltonian in the unstrained cell. Even with CPU trial energies, set `MBX_GPU_ELECTROSTATICS=1` (checked at startup) and use matching MBX and CUDA libraries with water electrostatics, dimer, trimer and dispersion support. Native MBX provides analytic forces and the pressure tensor. |
+| `MBXGPUFlexibleWaterPressureVirial` | `false` | Evaluate isotropic pressure from two GPU energy evaluations at fixed PME dimensions. An explicit electrostatic or dispersion grid, a strain that crosses a mesh or cutoff boundary, or a non-orthorhombic cell selects the native analytic molecular virial of the same Hamiltonian in the unstrained cell. Even with CPU trial energies, set `MBX_GPU_ELECTROSTATICS=1` (checked at startup) and use matching MBX and CUDA libraries with water electrostatics, dimer, trimer and dispersion support. Native MBX provides analytic forces and the pressure tensor. |
 | `MBXMutualInduction` | `true` | Solve for mutually induced dipoles. Disabling this option selects a direct-polarization model. |
 | `MBXDelayedAcceptance` | `true` | Screen eligible molecular moves with the classical force field and apply the MBX correction to proposals that pass. |
 | `MBXVolumeDelayedAcceptance` | `false` | Isotropic volume moves use a direct MBX acceptance test by default. Enable both delayed-acceptance flags to screen them with the classical force field. |
@@ -162,7 +162,7 @@ Water ESP also requires `MBXGPUFlexibleWaterPressureVirial`. The isotropic press
 
 A binary continuation retains the sampled potential, PME parameters and dipole solver. Specify the intended device on continuation. Archived molecular PCG and supported GPU cache paths can inherit their saved GPU setting. To change the dipole solver, start from saved coordinates. [Restart and cache settings](mbx-cbmc-block.md#input-options)
 
-The flexible-water GPU path supports pure MB-pol water up to 512 molecules, an orthorhombic cell and order-6 PME. Set `MBX_GPU_ELECTROSTATICS=1`. Changing O–H lengths or the H–O–H angle changes the charge sites and the molecular preconditioner. The full intermolecular polarization field is updated at every solve. PCG tests the squared residual against `dipole_tolerance`. [Flexible W512 inputs and solver settings](../examples/raspa3_mbx/10_flexible_water512/README.md)
+The flexible-water GPU path supports pure MB-pol water, an orthorhombic cell and order-6 PME. Set `MBX_GPU_ELECTROSTATICS=1`. Changing O–H lengths or the H–O–H angle changes the charge sites and the molecular preconditioner. The full intermolecular polarization field is updated at every solve. PCG tests the squared residual against `dipole_tolerance`. [Flexible W512 inputs and solver settings](../examples/raspa3_mbx/10_flexible_water512/README.md)
 
 ## Additional CUDA options
 
