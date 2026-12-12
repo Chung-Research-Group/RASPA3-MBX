@@ -240,6 +240,7 @@ struct GuestPMEScope
         (options.gpuCO2PairTensorReuse && (!nativeCM590CG || !fullCUDA || !setCO2PairReuse)) ||
         (options.gpuCO2PermanentPairReuse && (!options.gpuCO2PairTensorReuse || !setCO2PermanentReuse)) ||
         (options.gpuWaterDampingTable && (!setDamping || !fullCUDA)) ||
+        (options.gpuWaterPermanentPairReuse && (!options.gpuWaterPairTensorReuse || !setWaterPermanentReuse)) ||
         (options.gpuPrelayoutInfluence && (!setLayout || !fullCUDA)) ||
         (options.gpuInductionGraphReuse && (!setGraphReuse || !options.gpuInductionGraph)) ||
         ((options.gpuInductionGraph || options.gpuInductionPollInterval) &&
@@ -307,6 +308,7 @@ struct GuestPMEScope
     if (setPollInterval) savedPoll = setPollInterval(options.gpuInductionPollInterval);
     if (setGuess) savedGuess = setGuess(options.gpuInductionGeometryGuess);
     if (setWaterPairReuse) savedPairs = setWaterPairReuse(options.gpuWaterPairTensorReuse);
+    if (setWaterPermanentReuse) savedWaterPermanent = setWaterPermanentReuse(options.gpuWaterPermanentPairReuse);
     if (setBatchedChecks) savedBatched = setBatchedChecks(options.gpuInductionBatchedChecks);
   }
   ~GuestPMEScope()
@@ -325,11 +327,12 @@ struct GuestPMEScope
     if (savedPoll) setPollInterval(*savedPoll);
     if (savedGuess) setGuess(*savedGuess);
     if (savedPairs.has_value()) setWaterPairReuse(*savedPairs);
+    if (savedWaterPermanent.has_value()) setWaterPermanentReuse(*savedWaterPermanent);
     if (savedBatched.has_value()) setBatchedChecks(*savedBatched);
     if (savedSpline.has_value()) setSplineReuse(*savedSpline);
     mbx_gpu_pme_set_enabled(previous);
   }
-  std::optional<int> savedSpline, savedBatched, savedPairs, savedPCG, savedOverlap, savedGuess, savedGraph, savedPoll,
+  std::optional<int> savedSpline, savedBatched, savedPairs, savedWaterPermanent, savedPCG, savedOverlap, savedGuess, savedGraph, savedPoll,
       savedGraphReuse;
   GuestPMEScope(const GuestPMEScope&) = delete;
   GuestPMEScope& operator=(const GuestPMEScope&) = delete;
@@ -2018,6 +2021,20 @@ std::array<std::array<int, 3>, 2> MBXEngine::minimizationMeshes(const std::strin
   if (electrostatics) store(0, probe.GetFFTDimensionElectrostatics(1));
   if (dispersion) store(1, probe.GetFFTDimensionDispersion(1));
   return resolved;
+}
+
+double MBXEngine::waterDeformation(const std::array<double, 9>& xyz)
+{
+#ifdef RASPA_LOCAL_1B_NATIVE_DISPATCH
+  std::vector<std::size_t> outOfRange;
+  const double value = e1b::get_1b_energy("h2o", 1, {xyz.begin(), xyz.end()}, outOfRange);
+  // Define the auxiliary potential for every configuration, including out-of-range monomers.
+  // The subsequent MBX target evaluation still makes its own physical validity checks.
+  return outOfRange.empty() && std::isfinite(value) ? value : 0.0;
+#else
+  (void)xyz;
+  throw std::runtime_error("MBXWaterOneBodyDA requires the native MBX energy1b header");
+#endif
 }
 
 double MBXEngine::largestCutOff(const std::string& settings)

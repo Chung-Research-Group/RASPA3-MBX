@@ -21,17 +21,18 @@ def log_density(xyz, moved):
     return -0.5 * (((r - 0.958) / 0.035)**2 + dc**2) - 2 * math.log(r)
 
 
-def replay(binary, library, folder, k, delayed):
+def replay(binary, library, folder, k, delayed, deformation=False, bead=False):
     folder.mkdir()
     deck = read(EXAMPLE / "simulation.json")
     deck.update(NumberOfEquilibrationCycles=0, NumberOfProductionCycles=36, WriteRestartEvery=36)
     system = deck["Systems"][0]
     system.update(PrintEnergyTerms=True, MBXWriteProductionFrames=True, MBXDelayedAcceptance=delayed,
                   MBXReuseStateEnergy=True, MBXLocalMonomerEnergy=True)
+    system.update(MBXWaterOneBodyDA=deformation, MBXWaterCBMCSharedNeighbors=deformation)
     # One isolated water in a periodic box. Zero classical charges, no other molecule
     # and zero harmonic force constants make every valid growth weight exactly one.
     deck["Components"][0].update(TranslationProbability=0, RotationProbability=0,
-                                 BeadDisplacementProbability=1e-8, PartialReinsertionProbability=1,
+                                 BeadDisplacementProbability=1 if bead else 1e-8, PartialReinsertionProbability=0 if bead else 1,
                                  NumberOfTrialMolecules=k)
     for f in ("force_field.json", "h2o.json", "mbx.json"):
         shutil.copyfile(EXAMPLE / f, folder / f)
@@ -50,22 +51,30 @@ def replay(binary, library, folder, k, delayed):
         raise AssertionError((len(frames), len(rows)))
     errors = []
     directions = set()
+    old_one = native_mbx(library, xyz, system["BoxLengths"], folder / "mbx.json")[1] if deformation else 0.0
     for path in frames:
         new = read(path)["h2o"]
         changed = [i for i in range(3) if math.dist(xyz[i], new[i]) > 1e-10]
         if not changed:
             continue
-        if changed not in ([1], [2]):
+        if len(changed) != 1 or (not bead and changed not in ([1], [2])):
             raise AssertionError(changed)
         i, = changed
         directions.add(i)
         row = rows[len(errors)]
-        if row["type"] != "partial reinsertion CBMC":
+        if row["type"] != ("bead displacement" if bead else "partial reinsertion CBMC"):
             raise AssertionError(row)
         de = float(row["E_diff"]) * UNIT
-        density = log_density(xyz, i) - log_density(new, i)
+        density = 0.0 if bead else log_density(xyz, i) - log_density(new, i)
         target = -de / (system["ExternalTemperature"] * KELVIN_TO_KCAL)
-        log_p = min(0.0, density) + min(0.0, target) if delayed else min(0.0, density + target)
+        aux = 0.0
+        if deformation:
+            new_one = native_mbx(library, new, system["BoxLengths"], folder / "mbx.json")[1]
+            if abs(new_one - float(row["E1b"]) * UNIT) > 2e-8:
+                raise AssertionError("Wrong deformation energy")
+            aux = -(new_one - old_one) / (system["ExternalTemperature"] * KELVIN_TO_KCAL)
+            old_one = new_one
+        log_p = min(0.0, density + aux) + min(0.0, target - aux) if delayed else min(0.0, density + target)
         if not math.isclose(math.exp(log_p), float(row["Pacc"]), abs_tol=2e-8):
             raise AssertionError((math.exp(log_p), row["Pacc"]))
         if library and not errors:
@@ -76,7 +85,7 @@ def replay(binary, library, folder, k, delayed):
                 raise AssertionError("Energy change disagrees with independent MBX")
         errors.append(abs(float(row["Pacc"]) - math.exp(log_p)))
         xyz = new
-    if len(errors) != len(rows) or directions != {1, 2}:
+    if len(errors) != len(rows) or (not bead and directions != {1, 2}):
         raise AssertionError((len(errors), len(rows), directions))
     print(folder.name, len(errors), "accepted, max probability error", max(errors))
 
@@ -92,3 +101,6 @@ if __name__ == "__main__":
         for trials in (1, 4):
             for da in (False, True):
                 replay(args.binary.resolve(), lib, Path(tmp)/f"k{trials}-da{int(da)}", trials, da)
+        if lib:
+            replay(args.binary.resolve(), lib, Path(tmp)/"cbmc-1b", 4, True, deformation=True)
+            replay(args.binary.resolve(), lib, Path(tmp)/"bead-1b", 1, True, deformation=True, bead=True)

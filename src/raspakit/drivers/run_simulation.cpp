@@ -309,6 +309,14 @@ void runSimulation(InputReader& inputReader)
         // (the two ways of testing a move sample the same distribution: the input chooses if it names one, and the
         // stored choice stays otherwise, as for the options below)
         if (system.usesMBX() && options.delayedAcceptance) system.mbxDelayedAcceptance = *options.delayedAcceptance;
+        const auto& accel = system.mbxMCAcceleration;
+        if (accel.waterOneBodyDA && (!system.mbxFlexibleWater || !system.mbxDelayedAcceptance))
+          throw std::runtime_error("Water deformation screening requires flexible water with delayed acceptance.");
+        if (system.mbxFlexibleWater &&
+            (accel.gpuInductionGraph || accel.gpuInductionPollInterval || accel.gpuInductionBatchedChecks ||
+             accel.gpuInductionStreamOverlap || accel.gpuWaterDampingTable || accel.gpuPrelayoutInfluence) &&
+            !(system.mbxGPUFlexibleWaterElectrostatics && storedPCG && system.mbxMutualInduction))
+          throw std::runtime_error("Flexible water GPU solver options require molecular PCG and GPU electrostatics.");
         if (system.usesMBX() && options.volumeDelayedAcceptance)
           system.mbxVolumeDelayedAcceptance = options.volumeDelayedAcceptance;
         // (with or without the mutual induction is another energy function: a continuation keeps the stored one)

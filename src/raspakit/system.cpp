@@ -1966,6 +1966,25 @@ struct PinnedMBXTrial
 thread_local PinnedMBXTrial pinnedMBXTrial;
 }  // namespace
 
+double System::waterDeformationDifference(std::span<const Atom> trial, std::span<const Atom> current) const
+{
+  // A local proposal energy only. Leave both the target energy and its ledger untouched.
+  const auto monomer = [&](std::span<const Atom> atoms)
+  {
+    if (atoms.size() != 3) throw std::logic_error("Water deformation needs O,H,H");
+    std::array<double, 9> xyz{};
+    for (std::size_t h = 1; h < 3; ++h)
+    {
+      const double3 d = simulationBox.applyPeriodicBoundaryConditions(atoms[h].position - atoms[0].position);
+      xyz[3 * h] = d.x;
+      xyz[3 * h + 1] = d.y;
+      xyz[3 * h + 2] = d.z;
+    }
+    return MBXEngine::waterDeformation(xyz);
+  };
+  return (monomer(trial) - monomer(current)) / Units::EnergyToKCalPerMol;
+}
+
 bool System::beginMBXTrialWindow() const
 {
   if (!mbxMCAcceleration.localMonomerEnergy || !usesMBX() || !mbxDelayedAcceptance || mbxBlockSurrogate ||
@@ -2286,6 +2305,7 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
                                    .gpuFusedDimerRows = mbxMCAcceleration.gpuFusedDimerRows,
                                    .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                                    .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
+                                   .gpuWaterPermanentPairReuse = mbxMCAcceleration.gpuWaterPermanentPairReuse,
                                    .gpuInductionBatchedChecks = mbxMCAcceleration.gpuInductionBatchedChecks,
                                    .gpuCO2SplineReuse = mbxMCAcceleration.gpuCO2SplineReuse};
   MBXGuestEwaldGap result;
@@ -2356,6 +2376,7 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
                              .gpuFusedDimerRows = mbxMCAcceleration.gpuFusedDimerRows,
                              .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                              .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
+                             .gpuWaterPermanentPairReuse = mbxMCAcceleration.gpuWaterPermanentPairReuse,
                              .gpuInductionBatchedChecks = mbxMCAcceleration.gpuInductionBatchedChecks,
                              .gpuCO2SplineReuse = mbxMCAcceleration.gpuCO2SplineReuse};
   std::optional<MBXEngine::Host> freshHost;

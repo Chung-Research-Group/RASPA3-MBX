@@ -27,6 +27,8 @@ import averages;
 import forcefield;
 import interactions_framework_molecule;
 import interactions_intermolecular;
+import interactions_neighbourhood;
+import mc_cell_list;
 import interactions_ewald;
 import interactions_external_field;
 import interactions_polarization;
@@ -131,13 +133,38 @@ std::optional<RunningEnergy> regrowWaterHydrogen(RandomNumber& random, System& s
   {
     const auto& intra = component.intraMolecularPotentials;
     const auto oldInternal = intra.computeInternalEnergies(system.forceField, system.simulationBox, current);
+    // One background for both sets. Preserve the original random draw order and
+    // allow the unbounded radial proposal to fall back outside the gathered sphere.
+    const auto oldH = std::span<const Atom>(&current[moved], 1);
+    const auto& ff = system.forceField;
+    const auto& box = system.simulationBox;
+    const auto& cells = system.cellList();
+    const auto atoms = system.spanOfMoleculeAtoms();
+    thread_local Interactions::Neighbourhood neighbors;
+    std::optional<RunningEnergy> oldEnergy;
+    if (system.mbxMCAcceleration.waterCBMCSharedNeighbors && count > 1 && !ff.omitInterInteractions)
+    {
+      const bool usable = cells.enabled && cells.valid && cells.numberOfAtoms == atoms.size();
+      const double radius = std::max(1.25, (current[moved].position - proposal.origin).length());
+      neighbors.gather(box, usable ? &cells : nullptr, atoms, proposal.origin, radius,
+                       std::max(ff.cutOffMoleculeVDW, ff.useCharge ? ff.cutOffCoulomb : 0.0));
+      oldEnergy = Interactions::computeNeighbourhoodEnergy(ff, box, neighbors, oldH, ff.cutOffMoleculeVDW,
+                                                           ff.cutOffCoulomb, -1.0, false);
+    }
+    const auto hydrogenEnergy = [&](std::span<const Atom> next) -> std::optional<RunningEnergy>
+    {
+      if (!oldEnergy || !neighbors.covers(next, ff.cutOffMoleculeVDW, ff.cutOffCoulomb, ff.useCharge))
+        return Interactions::computeInterMolecularEnergyDifference(ff, box, cells, atoms, next, oldH, true);
+      const auto energy = Interactions::computeNeighbourhoodEnergy(ff, box, neighbors, next, ff.cutOffMoleculeVDW,
+                                                                   ff.cutOffCoulomb, 1.0, true);
+      if (!energy) return std::nullopt;
+      return *energy + *oldEnergy;
+    };
     const auto candidate = [&](HydrogenTrials& trials, RandomNumber* draw)
     {
       trial[moved].position = proposal.draw(random);
       if (system.insideBlockedPockets(component, trial) || !intra.preservesChiralCenters(trial)) return;
-      const auto pair = Interactions::computeInterMolecularEnergyDifference(
-          system.forceField, system.simulationBox, system.cellList(), system.spanOfMoleculeAtoms(),
-          std::span<const Atom>(&trial[moved], 1), std::span<const Atom>(&current[moved], 1), true);
+      const auto pair = hydrogenEnergy(std::span<const Atom>(&trial[moved], 1));
       if (!pair) return;
       const auto internal = intra.computeInternalEnergies(system.forceField, system.simulationBox, trial);
       const double local = (*pair + (internal - oldInternal)).potentialEnergy();
@@ -164,7 +191,11 @@ std::optional<RunningEnergy> regrowWaterHydrogen(RandomNumber& random, System& s
         system.eik_x, system.eik_y, system.eik_z, system.eik_xy, system.storedEik, system.trialEik,
         system.forceField, system.simulationBox, system.components, trial, current, changed);
   });
-  const double deltaClassical = chosen.deltaLocal + fourier.potentialEnergy();
+  // Keep the actual proposal density and Rosenbluth weights unchanged.
+  // The selected monomer's deformation enters both DA ratios with opposite signs.
+  const double correction = fourier.potentialEnergy() +
+      (system.mbxMCAcceleration.waterOneBodyDA && !direct ? system.waterDeformationDifference(trial, current) : 0.0);
+  const double deltaClassical = chosen.deltaLocal + correction;
   // log(q_rev/q_fwd) includes the trial density and the probability of
   // selecting the old state in the reverse set. For K=1 only log(qx/qy) remains.
   const double densityRatio = proposal.logDensity(current[moved].position) - proposal.logDensity(chosen.position);
@@ -179,7 +210,7 @@ std::optional<RunningEnergy> regrowWaterHydrogen(RandomNumber& random, System& s
       return system.mbxTrialDifference(selectedComponent, selectedMolecule, trial, noHost, logTerms);
     });
   const double logRatio = direct ? logProposal - system.beta * difference.potentialEnergy()
-                                 : densityRatio + forward.logSum - reverse.logSum - system.beta * fourier.potentialEnergy();
+                                 : densityRatio + forward.logSum - reverse.logSum - system.beta * correction;
   double probability = MC_Moves::boundedExp(std::min(0.0, logRatio));
   if (!stageOne.decision(random.uniform() < probability)) return std::nullopt;
   if (!direct && !stageOne.secondDecision(system.acceptMBX(random, move, selectedComponent, selectedMolecule,

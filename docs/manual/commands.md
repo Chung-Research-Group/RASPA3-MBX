@@ -1936,8 +1936,10 @@ reported separately at the end of the simulation.
     Selects molecular block-Jacobi preconditioned conjugate gradients for mutual induction.
     The default is `false` (ordinary conjugate gradients). Requires `MBXUseGPUPME`,
     `MBX_GPU_ELECTROSTATICS=1` and a CUDA companion with PCG support. The full electrostatics
-    path supports a single rigid guest species: bulk MB-pol water (up to 512 molecules) or
-    CO₂ in a rigid framework with a cached framework field, using order-6 PME.
+    path supports bulk MB-pol water (rigid or flexible, up to 512 molecules) or
+    rigid CO₂ in a rigid framework with a cached framework field, using order-6 PME.
+    Flexible water also requires `MBXGPUFlexibleWaterElectrostatics`. See the
+    [flexible MC settings](../../examples/raspa3_mbx/10_flexible_water512/README.md#optional-acceleration).
     Each PCG solve checks the squared norm of the residual reconstructed from the final dipoles.
     The two solvers can yield different energies at finite tolerance. A binary restart retains
     its solver. Use a coordinate snapshot when changing solvers.

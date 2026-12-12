@@ -88,3 +88,53 @@ The latter includes the MB-pol monomer deformation. With one trial the
 Rosenbluth and local energy terms cancel, leaving the density ratio.
 The trial selection and the two acceptance tests are independent of the
 choice of CPU or CUDA for the final MBX evaluation.
+
+## Optional acceleration
+
+Add these keys under `Systems[0]` in the flexible water MC deck. The example uses
+SPC/E nonbonded parameters for screening, zero classical bond and angle force
+constants, and the full MB-pol target. Keep the matching SPC/E force field and
+Ewald settings when using this screening model. Export `MBX_GPU_ELECTROSTATICS=1`.
+Keep these choices explicit on binary continuation, including the sampling options.
+
+```json
+{
+  "MBXUseGPUPME": true,
+  "MBXGPUFlexibleWaterElectrostatics": true,
+  "MBXGPUInductionMolecularPCG": true,
+  "MBXGPUInductionGeometryGuess": true,
+  "MBXGPUInductionGraph": true,
+  "MBXGPUInductionStreamOverlap": true,
+  "MBXGPUInductionBatchedChecks": true,
+  "MBXGPUInductionPollInterval": 0,
+  "MBXGPUWaterPairTensorReuse": true,
+  "MBXGPUWaterPermanentPairReuse": true,
+  "MBXGPUWaterDampingTable": true,
+  "MBXGPUPrelayoutInfluence": true,
+  "MBXDelayedAcceptance": true,
+  "MBXWaterOneBodyDA": true,
+  "MBXWaterCBMCSharedNeighbors": true
+}
+```
+
+- Graph replay schedules PCG iterations. The two streams overlap real and reciprocal fields.
+  Batched checks start with one iteration and then schedule pairs. To test a fixed interval
+  of one or two, disable batched checks. The device stops updating converged dipoles and
+  the solver independently checks the physical residual. These controls do not loosen
+  the tolerance.
+- The permanent-field cache requires the dipole tensor cache. It reuses only geometry
+  coefficients at unchanged pairs, including virtual sites. A flexible monomer can
+  redistribute charge when only one atom moves. The kernel always uses the latest charges.
+  Changes in box or interaction parameters invalidate the corresponding data. The
+  damping table requires identical site parameters across molecules. Prelayout stores
+  the PME influence function in FFT order.
+- `MBXWaterOneBodyDA` requires unblocked delayed acceptance and the native MBX
+  `potential/1b/energy1b.h` interface. It replaces $\Delta U_0$ in both tests above with
+  $\Delta U_0+\Delta E_{1\mathrm{B}}$ for a bead displacement or selected H trial.
+  Trial scores are unchanged. The full MB-pol energy still includes deformation once.
+  The accepted path can change. Evaluate statistical efficiency separately.
+- `MBXWaterCBMCSharedNeighbors` reuses the neighborhood and old-site contribution only
+  within one move. An H outside the gathered sphere uses the original evaluation.
+  Enable regrowth under `Components[0]` with `PartialReinsertionProbability` (e.g. 0.25)
+  and `NumberOfTrialMolecules` (e.g. 4). Keep a positive `BeadDisplacementProbability`.
+  The new controls are opt-in.
