@@ -157,11 +157,12 @@ __device__ double block_sum(double val, double* shared) {
 
 // One block per receiving site. Ordered tiles compact the dipole tensors on the
 // GPU so all later SCF matvecs visit the same neighboring sites in the same order.
-template<bool reuseTensors, bool useTable>
+template<bool reuseTensors, bool useTable, bool reusePermanent>
 __global__ void real_permanent(int n, const double3* xyz, const double* q,
                   const double* factor, double3 lengths, double cutoff2, double alpha,
                   double acc, double gamma34, bool exact, double* phi, double3* field,
-                  TensorPair* tensors, int* nrows, double2* memo, const unsigned char* same, const double2* dampingTable) {
+                  TensorPair* tensors, int* nrows, double2* memo, const unsigned char* same, const double2* dampingTable,
+                  double2* permanent) {
     int i=blockIdx.x, tid=threadIdx.x;
     const double3 ri=xyz[i];
     double sumphi=0, x=0,y=0,z=0;
@@ -182,74 +183,88 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
         }
         const bool hit = r2>0 && r2<cutoff2;
         if(hit) {
-            const double dist=sqrt(r2), ri1=rsqrt(r2), ri2=ri1*ri1;
-            const double arg=alpha*dist;
-            const double h=2*invsqrtpi*alpha*exp(-arg*arg);
-            double inv_a, inv_a2;
-            bool damped;
-            if constexpr (useTable) {
-                const double2 entry = dampingTable[(i % 4)*4+(j % 4)];
-                damped = entry.x >= 0.0;
-                inv_a = damped ? entry.x : 0.0;
-                inv_a2 = entry.y;
+            // Even if this pair did not move, q[j] can change when another site in
+            // its flexible molecule moved. Cache radial coefficients, never q or E.
+            if (reusePermanent && same[i] && same[j]) {
+                const size_t key=size_t(i)*n+j;
+                const double2 v=permanent[key];
+                const double e=q[j]*v.y;
+                sumphi+=q[j]*v.x;
+                x+=r.x*e; y+=r.y*e; z+=r.z*e;
+                const double2 t=memo[key];
+                radial=t.x;
+                iso=t.y;
             } else {
-                const double fac = factor[i]*factor[j];
-                damped = fac > DBL_EPSILON;
-                inv_a = damped ? pow(fac,-1.0/6.0) : 0.0;
-                inv_a2 = inv_a*inv_a;
-            }
-            const double arg4=r2*r2*inv_a2*inv_a2;
-            const bool intra=(i/4==j/4);
-            const double alpha3=alpha*alpha*alpha;
-            const double erfc_arg=erfc(arg);
-            const double v=(intra?-erf(arg):erfc_arg)*ri1;
-            const double damp=(intra||!damped)?0.0:exp(-acc*arg4);
-            // Two damped sites that are close: erfc(a) - exp(-u) is 1 - 1 there, over r and r^3 (and r^5 in the
-            // tensor below). With (1 - exp(-u)) / u and the Ewald part without its singularity nothing cancels:
-            // the forms of mbxRealPermanent in device/kernel_source.cpp. (Not further out: there the two parts
-            // are 1/r^3 each and their sum exp(-a^2).)
-            const bool contact=damped && arg<1.0;
-            double base=v-damp*ri1;
-            double radial_field=(base+h)*ri2;
-            if(intra) {
-                // (-erf(a)/r + h) / r^2 without its difference
-                radial_field=-alpha3*full_electrostatics::ewald_first(arg);
-            } else if(contact) {
-                const double scale_charges=acc*inv_a2*inv_a2;
-                const double decay_charges=full_electrostatics::decay(acc*arg4);
-                base=scale_charges*r2*dist*decay_charges-erf(arg)*ri1;
-                radial_field=scale_charges*dist*decay_charges-alpha3*full_electrostatics::ewald_first(arg);
-            }
-            const double s0=base+((intra||!damped)?0.0:pow(acc,0.25)*inv_a*gamma34*gamma_q34(acc*arg4,gamma34));
-            const double e=q[j]*radial_field;
-            sumphi+=q[j]*s0;
-            x+=r.x*e; y+=r.y*e; z+=r.z*e;
-            if(exact) {
-                const size_t key = size_t(i)*n+j;
-                if (reuseTensors && same[i] && same[j]) {
-                    const double2 saved = memo[key];
-                    radial=saved.x;
-                    iso=saved.y;
+                const double dist=sqrt(r2), ri1=rsqrt(r2), ri2=ri1*ri1;
+                const double arg=alpha*dist;
+                const double h=2*invsqrtpi*alpha*exp(-arg*arg);
+                double inv_a, inv_a2;
+                bool damped;
+                if constexpr (useTable) {
+                    const double2 entry = dampingTable[(i % 4)*4+(j % 4)];
+                    damped = entry.x >= 0.0;
+                    inv_a = damped ? entry.x : 0.0;
+                    inv_a2 = entry.y;
                 } else {
-                    const double add=intra && ((i%4)==0 || (j%4)==0) ? 0.626 : 0.055;
-                    const double u=add*arg4;
-                    const double b1=(erfc_arg*ri1+h)*ri2;
-                    const double b2=(3*b1+2*alpha*alpha*h)*ri2;
-                    iso=b1;
-                    radial=b2;
-                    if(contact) {
-                        // iso and radial of the branch below without the 1/r^3 and 1/r^5 that cancel
-                        const double scale_dipoles=add*inv_a2*inv_a2;
-                        const double decay_dipoles=full_electrostatics::decay(u);
-                        iso=scale_dipoles*dist*decay_dipoles-alpha3*full_electrostatics::ewald_first(arg);
-                        radial=scale_dipoles*ri1*(3*decay_dipoles-4*exp(-u))
-                               -alpha3*alpha*alpha*full_electrostatics::ewald_second(arg);
-                    } else if(damped) {
-                        const double decayed=exp(-u)*ri1*ri2;
-                        iso=b1-decayed;
-                        radial=b2-(3+4*u)*decayed*ri2;
+                    const double fac = factor[i]*factor[j];
+                    damped = fac > DBL_EPSILON;
+                    inv_a = damped ? pow(fac,-1.0/6.0) : 0.0;
+                    inv_a2 = inv_a*inv_a;
+                }
+                const double arg4=r2*r2*inv_a2*inv_a2;
+                const bool intra=(i/4==j/4);
+                const double alpha3=alpha*alpha*alpha;
+                const double erfc_arg=erfc(arg);
+                const double v=(intra?-erf(arg):erfc_arg)*ri1;
+                const double damp=(intra||!damped)?0.0:exp(-acc*arg4);
+                // Two damped sites that are close: erfc(a) - exp(-u) is 1 - 1 there, over r and r^3 (and r^5 in the
+                // tensor below). With (1 - exp(-u)) / u and the Ewald part without its singularity nothing cancels:
+                // the forms of mbxRealPermanent in device/kernel_source.cpp. (Not further out: there the two parts
+                // are 1/r^3 each and their sum exp(-a^2).)
+                const bool contact=damped && arg<1.0;
+                double base=v-damp*ri1;
+                double radial_field=(base+h)*ri2;
+                if(intra) {
+                    // (-erf(a)/r + h) / r^2 without its difference
+                    radial_field=-alpha3*full_electrostatics::ewald_first(arg);
+                } else if(contact) {
+                    const double scale_charges=acc*inv_a2*inv_a2;
+                    const double decay_charges=full_electrostatics::decay(acc*arg4);
+                    base=scale_charges*r2*dist*decay_charges-erf(arg)*ri1;
+                    radial_field=scale_charges*dist*decay_charges-alpha3*full_electrostatics::ewald_first(arg);
+                }
+                const double s0=base+((intra||!damped)?0.0:pow(acc,0.25)*inv_a*gamma34*gamma_q34(acc*arg4,gamma34));
+                if constexpr (reusePermanent) permanent[size_t(i)*n+j]=make_double2(s0,radial_field);
+                const double e=q[j]*radial_field;
+                sumphi+=q[j]*s0;
+                x+=r.x*e; y+=r.y*e; z+=r.z*e;
+                if(exact) {
+                    const size_t key = size_t(i)*n+j;
+                    if (reuseTensors && same[i] && same[j]) {
+                        const double2 saved = memo[key];
+                        radial=saved.x;
+                        iso=saved.y;
+                    } else {
+                        const double add=intra && ((i%4)==0 || (j%4)==0) ? 0.626 : 0.055;
+                        const double u=add*arg4;
+                        const double b1=(erfc_arg*ri1+h)*ri2;
+                        const double b2=(3*b1+2*alpha*alpha*h)*ri2;
+                        iso=b1;
+                        radial=b2;
+                        if(contact) {
+                            // iso and radial of the branch below without the 1/r^3 and 1/r^5 that cancel
+                            const double scale_dipoles=add*inv_a2*inv_a2;
+                            const double decay_dipoles=full_electrostatics::decay(u);
+                            iso=scale_dipoles*dist*decay_dipoles-alpha3*full_electrostatics::ewald_first(arg);
+                            radial=scale_dipoles*ri1*(3*decay_dipoles-4*exp(-u))
+                                   -alpha3*alpha*alpha*full_electrostatics::ewald_second(arg);
+                        } else if(damped) {
+                            const double decayed=exp(-u)*ri1*ri2;
+                            iso=b1-decayed;
+                            radial=b2-(3+4*u)*decayed*ri2;
+                        }
+                        if (reuseTensors) memo[key]=make_double2(radial,iso);
                     }
-                    if (reuseTensors) memo[key]=make_double2(radial,iso);
                 }
             }
         }
@@ -424,24 +439,26 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     if (saveChargePotential)
         check(cudaMemcpyAsync(saveChargePotential,w.phi.p,n*sizeof(double),cudaMemcpyDeviceToDevice),
               "save reciprocal charge potential");
+    bool reusePermanent = mbx_gpu::reuseWaterPermanent;
     const bool reuseTensors = exact && mbx_gpu::reuseWaterPairTensors &&
-        w.tensorMemo.prepare(n,xyz,polfac,lengths,cutoff,alpha);
+        w.tensorMemo.prepare(n,xyz,polfac,lengths,cutoff,alpha,acc,gamma34,reusePermanent);
     const bool useTable = mbx_gpu_get_water_damping_table() &&
         prepareDampingTable(w.dampingTable, polfac, n, w.factor.p);
-    auto dispatch = [&](auto reuse, auto table) {
-        real_permanent<decltype(reuse)::value,decltype(table)::value><<<n,threads>>>(
+    auto dispatch = [&](auto reuse, auto table, auto permanent) {
+        real_permanent<decltype(reuse)::value,decltype(table)::value,decltype(permanent)::value><<<n,threads>>>(
             n,(double3*)w.xyz.p,w.charge.p,w.factor.p,make_double3(lengths[0],lengths[1],lengths[2]),
             cutoff*cutoff,alpha,acc,gamma34,exact!=0,w.phi.p,(double3*)w.field.p,w.pairs.p,
             w.neighbor_count.p,reuse ? w.tensorMemo.coefficients.p : nullptr,
-            reuse ? w.tensorMemo.reuse.p : nullptr,table ? w.dampingTable.device.p : nullptr);
+            reuse ? w.tensorMemo.reuse.p : nullptr,table ? w.dampingTable.device.p : nullptr,
+            permanent ? w.tensorMemo.permanent.p : nullptr);
     };
-    if (reuseTensors) {
-        if (useTable) dispatch(std::true_type{}, std::true_type{});
-        else dispatch(std::true_type{}, std::false_type{});
-    } else {
-        if (useTable) dispatch(std::false_type{}, std::true_type{});
-        else dispatch(std::false_type{}, std::false_type{});
-    }
+    auto launch = [&](auto reuse, auto permanent) {
+        if (useTable) dispatch(reuse, std::true_type{}, permanent);
+        else dispatch(reuse, std::false_type{}, permanent);
+    };
+    if (reuseTensors && reusePermanent) launch(std::true_type{}, std::true_type{});
+    else if (reuseTensors) launch(std::true_type{}, std::false_type{});
+    else launch(std::false_type{}, std::false_type{});
     initial_mu<<<blocks,threads>>>(dims,w.pol.p,w.field.p,exact!=0,
                                    nativeCGInitialGuess && !mbx_gpu::inductionGeometryGuess,w.mu.p);
     Steps* s=w.steps.p;
@@ -509,7 +526,10 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     *eperm=result[0]; *eind=result[1];
     if(!std::isfinite(*eperm) || !std::isfinite(*eind))
         throw std::runtime_error("nonfinite MBX CUDA water energy");
-    if (reuseTensors) w.tensorMemo.valid=true;
+    if (reuseTensors) {
+        w.tensorMemo.permanentValid=reusePermanent;
+        w.tensorMemo.valid=true;
+    }
     if (exact) {
         ++mbx_gpu::completedFullSCFSolves;
         mbx_gpu::completedFullSCFIterations += static_cast<unsigned long long>(*iterations);

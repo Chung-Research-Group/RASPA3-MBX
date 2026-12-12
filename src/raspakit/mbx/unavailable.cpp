@@ -87,6 +87,11 @@ std::array<std::array<int, 3>, 2> MBXEngine::minimizationMeshes(const std::strin
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
 }
 
+double MBXEngine::waterDeformation(const std::array<double, 9>&)
+{
+  throw std::runtime_error("MBXWaterOneBodyDA requires a build with MBX");
+}
+
 double MBXEngine::largestCutOff(const std::string&)
 {
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");

@@ -41,3 +41,100 @@ Use `--disable` followed by one or more groups listed in `--help` to generate co
 Stage 1 uses the SPC/E nonbonded parameters with Ewald electrostatics on the current flexible geometry. Stage 2 corrects to the full flexible MB-pol energy, including monomer deformation. The NPT volume trial scales molecular centers of mass and preserves each molecule's internal coordinates. The pressure option estimates the isotropic excess pressure by a centered difference in log volume (step `1e-5`) at fixed PME dimensions. If either PME grid is set explicitly or either trial strain crosses a grid or cutoff boundary, native MBX evaluates the analytic molecular virial in the original cell with the same Hamiltonian. Volume acceptance uses the energy difference and external pressure. For native analytic pressure and tensor components, disable `pressure-virial`.
 
 Binary checkpoint writes preserve the live energy caches. Reading a checkpoint rebuilds them from the saved configuration. Buffered accepted-move records are flushed at restart writes and normal termination.
+
+## Partial CBMC regrowth
+
+To sample a new position for one hydrogen, set these keys in the water entry of
+`Components`. The example weights allocate about 7.7% of the attempts to regrowth
+when the relative volume weight is 0.002. Set `PartialReinsertionProbability`
+to zero to turn the move off. The default trial count is 10.
+
+```json
+{
+  "TranslationProbability": 1,
+  "RotationProbability": 1,
+  "BeadDisplacementProbability": 1,
+  "PartialReinsertionProbability": 0.25,
+  "NumberOfTrialMolecules": 4,
+  "ReinsertionProbability": 0
+}
+```
+
+With the supplied O,H,H definition either H is chosen with equal probability.
+The O and the other H remain fixed. If explicit fixed sets are needed, put
+`"Partial-reinsertion": [[0,1],[0,2]]` in the molecule definition. Keep the
+molecule whole across periodic boundaries. The MB-pol M site is internal to MBX.
+For a classical screen with nonzero SPC/E charges and Lennard-Jones parameters,
+generate an NPT input with `prepare_gpu_npt.py` and edit its water component.
+Both the direct and delayed-acceptance routes use the complete MB-pol target.
+
+The proposal draws a positive O–H distance from a truncated normal (0.958 Å,
+standard deviation 0.035 Å), the cosine of the H–O–H angle from a normal centered
+at the cosine of 104.52° (standard deviation 0.085) truncated to [−1, 1], and
+a uniform azimuth. These widths affect the proposal only. The Cartesian density
+is $q = p(r)p(\cos\theta)/(2\pi r^2)$. The CPU scores $K$ forward positions
+using the local classical energy $b$ (real-space pair and intramolecular terms).
+It draws one with probability $w_i/W_f$, where $w_i = \exp(-\beta b_i)$.
+The reverse sum $W_r$ contains the original position and $K-1$ new draws.
+Only the selected candidate needs a reciprocal-space update and a target energy.
+
+For old and new positions $x$ and $y$, the log proposal ratio is
+$D = \log[q(x)/q(y)] + \beta\Delta b + \log(W_f/W_r)$.
+Direct sampling uses $\min(1,\exp(D-\beta\Delta U))$.
+Delayed acceptance tests the same expression with the classical $U_0$,
+including Fourier and exclusion corrections. A second independent draw tests
+$\min(1,\exp[-\beta(\Delta U-\Delta U_0)])$.
+The latter includes the MB-pol monomer deformation. With one trial the
+Rosenbluth and local energy terms cancel, leaving the density ratio.
+The trial selection and the two acceptance tests are independent of the
+choice of CPU or CUDA for the final MBX evaluation.
+
+## Optional acceleration
+
+Add these keys under `Systems[0]` in the flexible water MC deck. The example uses
+SPC/E nonbonded parameters for screening, zero classical bond and angle force
+constants, and the full MB-pol target. Keep the matching SPC/E force field and
+Ewald settings when using this screening model. Export `MBX_GPU_ELECTROSTATICS=1`.
+Keep these choices explicit on binary continuation, including the sampling options.
+
+```json
+{
+  "MBXUseGPUPME": true,
+  "MBXGPUFlexibleWaterElectrostatics": true,
+  "MBXGPUInductionMolecularPCG": true,
+  "MBXGPUInductionGeometryGuess": true,
+  "MBXGPUInductionGraph": true,
+  "MBXGPUInductionStreamOverlap": true,
+  "MBXGPUInductionBatchedChecks": true,
+  "MBXGPUInductionPollInterval": 0,
+  "MBXGPUWaterPairTensorReuse": true,
+  "MBXGPUWaterPermanentPairReuse": true,
+  "MBXGPUWaterDampingTable": true,
+  "MBXGPUPrelayoutInfluence": true,
+  "MBXDelayedAcceptance": true,
+  "MBXWaterOneBodyDA": true,
+  "MBXWaterCBMCSharedNeighbors": true
+}
+```
+
+- Graph replay schedules PCG iterations. The two streams overlap real and reciprocal fields.
+  Batched checks start with one iteration and then schedule pairs. To test a fixed interval
+  of one or two, disable batched checks. The device stops updating converged dipoles and
+  the solver independently checks the physical residual. These controls do not loosen
+  the tolerance.
+- The permanent-field cache requires the dipole tensor cache. It reuses only geometry
+  coefficients at unchanged pairs, including virtual sites. A flexible monomer can
+  redistribute charge when only one atom moves. The kernel always uses the latest charges.
+  Changes in box or interaction parameters invalidate the corresponding data. The
+  damping table requires identical site parameters across molecules. Prelayout stores
+  the PME influence function in FFT order.
+- `MBXWaterOneBodyDA` requires unblocked delayed acceptance and the native MBX
+  `potential/1b/energy1b.h` interface. It replaces $\Delta U_0$ in both tests above with
+  $\Delta U_0+\Delta E_{1\mathrm{B}}$ for a bead displacement or selected H trial.
+  Trial scores are unchanged. The full MB-pol energy still includes deformation once.
+  The accepted path can change. Evaluate statistical efficiency separately.
+- `MBXWaterCBMCSharedNeighbors` reuses the neighborhood and old-site contribution only
+  within one move. An H outside the gathered sphere uses the original evaluation.
+  Enable regrowth under `Components[0]` with `PartialReinsertionProbability` (e.g. 0.25)
+  and `NumberOfTrialMolecules` (e.g. 4). Keep a positive `BeadDisplacementProbability`.
+  The new controls are opt-in.

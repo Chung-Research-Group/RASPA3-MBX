@@ -19,6 +19,9 @@ Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]`
 | `MBXMinimizationMolecularPCG` | `false` | Precondition the CUDA minimization dipole solve with the current molecular blocks. Requires `MBXMinimizationGPUWaterElectrostatics`. |
 | `MBXGPUInductionGeometryGuess` | `false` | Monte Carlo. Initialize molecular PCG from the current geometry and permanent field of rigid or flexible water. |
 | `MBXGPUWaterPairTensorReuse` | `false` | Monte Carlo. Reuse real-space tensor coefficients only at unchanged water sites with matching damping parameters, cell and Ewald split. |
+| `MBXGPUWaterPermanentPairReuse` | `false` | Reuse radial coefficients for the potential and permanent field, using current charges. Requires `MBXGPUWaterPairTensorReuse` and GPU water electrostatics. |
+| `MBXWaterOneBodyDA` | `false` | Include the change in monomer energy in both delayed-acceptance tests for a flexible water bead move or H regrowth. Use zero classical bond and angle force constants to avoid counting deformation twice in the screen. |
+| `MBXWaterCBMCSharedNeighbors` | `false` | Gather a common neighborhood and evaluate the old H contribution once per partial regrowth with more than one trial. |
 | `MBXLocalMonomerEnergy` | `false` | Monte Carlo. Recompute the deformation energy of changed monomers and reuse the accepted coordinates for eligible delayed-acceptance trials. |
 | `MBXMinimizationGPUWaterTrimer` | `false` | In fixed-cell minimization of three isolated MB-pol waters, evaluate the three-body polynomial energy and its Cartesian gradient on CUDA. The remaining terms use native MBX. Set this option again to use CUDA when resuming a minimization. |
 | `MBXGPUFlexibleWaterPressureVirial` | `false` | Evaluate isotropic pressure from two GPU energy evaluations at fixed PME dimensions. An explicit electrostatic or dispersion grid, a strain that crosses a mesh or cutoff boundary, a non-orthorhombic cell or more than 512 waters selects the native analytic molecular virial of the same Hamiltonian in the unstrained cell. Even with CPU trial energies, set `MBX_GPU_ELECTROSTATICS=1` (checked at startup) and use matching MBX and CUDA libraries with water electrostatics, dimer, trimer and dispersion support. Native MBX provides analytic forces and the pressure tensor. |
@@ -42,12 +45,14 @@ The following `Systems[]` options default to `false`.
 
 | Option | Effect |
 |---|---|
-| `MBXGPUPrelayoutInfluence` | Store the symmetrized reciprocal influence in cuFFT order for rigid water or CO₂. |
+| `MBXGPUPrelayoutInfluence` | Store the symmetrized reciprocal influence in cuFFT order for rigid or flexible water or CO₂. |
 | `MBXGPUWaterDampingTable` | Cache homogeneous water-site damping factors for the permanent field. |
 | `MBXGPUCO2PairTensorReuse` | Reuse unchanged real-space dipole tensors in rigid framework `co2cm590` with native CG. |
 | `MBXGPUCO2PermanentPairReuse` | Also reuse unchanged permanent-field coefficients. Requires `MBXGPUCO2PairTensorReuse`. |
 | `MBXGPUCBMCInlineRotations` | Pass host-drawn rotations to the GPU as kernel arguments. Requires parallel rigid CO₂ CBMC, GPU trial geometry and GPU trial energies. Repeat the flag in the input on binary continuation. |
 | `MBXGPUPackedTermResults` | Combine short-range dimer and dispersion transfers. Water also transfers changed trimer energies. Rigid CO₂ requires local monomer energy, inactive three-body and disabled four-body terms. |
+
+For flexible water, use the full GPU electrostatics path with molecular PCG and mutual induction for graph capture, stream overlap, polling controls, the damping table and the prearranged influence function. Repeat all requested runtime flags in the input on binary continuation. See the [flexible water options](../examples/raspa3_mbx/10_flexible_water512/README.md#optional-acceleration).
 
 `MBXGPUInductionGraph` can capture native CG iterations for `co2cm590` with the default polling interval of zero. Checkpoint version 19 records the four electrostatic reuse options. Experimental v18 archives require a coordinate restart.
 

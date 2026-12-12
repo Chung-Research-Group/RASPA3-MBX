@@ -203,6 +203,9 @@ export struct System
     bool gpuCBMCReusePacking{};
     bool mbxGPUCBMCTrialGeometry{};
     bool gpuWaterPairTensorReuse{};
+    bool gpuWaterPermanentPairReuse{};
+    bool waterOneBodyDA{};
+    bool waterCBMCSharedNeighbors{};
     bool gpuInductionBatchedChecks{};
     bool gpuCO2SplineReuse{};
     std::map<std::string, bool> requested;
@@ -273,6 +276,7 @@ export struct System
   void validateMBXMonteCarloConfiguration(bool transitionMatrixDriver = false) const;
   static bool mbxAvailable() { return MBXEngine::available(); }
   bool usesMBX() const { return !mbxSettings.empty(); }
+  double waterDeformationDifference(std::span<const Atom> trial, std::span<const Atom> current) const;
   /// Throws when one of 'systems' uses MBX: for the drivers whose exchanges and estimators take the classical
   /// energy (the input reader refuses them; a system handed over through the library did not pass it).
   static void requireWithoutMBX(std::span<const System> systems, std::string_view driver);

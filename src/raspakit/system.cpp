@@ -1788,7 +1788,7 @@ void System::validateMBX() const
     if (mbxFlexibleWater)
     {
       if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::BeadDisplacement ||
-          move == Move::Types::VolumeChange)
+          move == Move::Types::PartialReinsertionCBMC || move == Move::Types::VolumeChange)
         continue;
     }
     else if (move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::Swap ||
@@ -1932,6 +1932,17 @@ void System::validateMBXMonteCarloConfiguration(bool transitionMatrixDriver) con
   if (!usesMBX()) return;
   validateMBX();
   if (mbxFlexibleWater &&
+      components.front().mc_moves_probabilities.getProbability(Move::Types::PartialReinsertionCBMC) > 0.0)
+  {
+    const auto& water = components.front();
+    if (water.numberOfTrialMolecules == 0)
+      throw std::invalid_argument("Flexible water CBMC requires NumberOfTrialMolecules >= 1");
+    for (const auto& fixed : water.partialReinsertionFixedAtoms)
+      if (fixed.size() != 2 || std::min(fixed[0], fixed[1]) != 0 ||
+          std::max(fixed[0], fixed[1]) < 1 || std::max(fixed[0], fixed[1]) > 2)
+        throw std::invalid_argument("Flexible water CBMC fixes O and one H. Use [0,1] or [0,2].");
+  }
+  if (mbxFlexibleWater &&
       components.front().mc_moves_probabilities.getProbability(Move::Types::BeadDisplacement) == 0.0)
     throw std::invalid_argument(
         "MC with MBXFlexibleWater requires a positive BeadDisplacementProbability "
@@ -1963,6 +1974,25 @@ struct PinnedMBXTrial
 thread_local PinnedMBXTrial pinnedMBXTrial;
 }  // namespace
 
+double System::waterDeformationDifference(std::span<const Atom> trial, std::span<const Atom> current) const
+{
+  // A local proposal energy only. Leave both the target energy and its ledger untouched.
+  const auto monomer = [&](std::span<const Atom> atoms)
+  {
+    if (atoms.size() != 3) throw std::logic_error("Water deformation needs O,H,H");
+    std::array<double, 9> xyz{};
+    for (std::size_t h = 1; h < 3; ++h)
+    {
+      const double3 d = simulationBox.applyPeriodicBoundaryConditions(atoms[h].position - atoms[0].position);
+      xyz[3 * h] = d.x;
+      xyz[3 * h + 1] = d.y;
+      xyz[3 * h + 2] = d.z;
+    }
+    return MBXEngine::waterDeformation(xyz);
+  };
+  return (monomer(trial) - monomer(current)) / Units::EnergyToKCalPerMol;
+}
+
 bool System::beginMBXTrialWindow() const
 {
   if (!mbxMCAcceleration.localMonomerEnergy || !usesMBX() || !mbxDelayedAcceptance || mbxBlockSurrogate ||
@@ -1980,7 +2010,7 @@ bool System::beginMBXTrialWindow() const
     const auto move = static_cast<Move::Types>(i);
     // Flexible water submits all three OHH positions, including the two unchanged atoms.
     // Its accepted full energy includes the updated 1B deformation energy.
-    if ((mbxFlexibleWater && move == Move::Types::BeadDisplacement) ||
+    if ((mbxFlexibleWater && (move == Move::Types::BeadDisplacement || move == Move::Types::PartialReinsertionCBMC)) ||
         move == Move::Types::Translation || move == Move::Types::Rotation || move == Move::Types::ReinsertionCBMC ||
         move == Move::Types::Swap || move == Move::Types::SwapCBMC || move == Move::Types::VolumeChange)
       continue;
@@ -2283,6 +2313,7 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
                                    .gpuFusedDimerRows = mbxMCAcceleration.gpuFusedDimerRows,
                                    .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                                    .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
+                                   .gpuWaterPermanentPairReuse = mbxMCAcceleration.gpuWaterPermanentPairReuse,
                                    .gpuInductionBatchedChecks = mbxMCAcceleration.gpuInductionBatchedChecks,
                                    .gpuCO2SplineReuse = mbxMCAcceleration.gpuCO2SplineReuse};
   MBXGuestEwaldGap result;
@@ -2353,6 +2384,7 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
                              .gpuFusedDimerRows = mbxMCAcceleration.gpuFusedDimerRows,
                              .localMonomerEnergy = mbxMCAcceleration.localMonomerEnergy,
                              .gpuWaterPairTensorReuse = mbxMCAcceleration.gpuWaterPairTensorReuse,
+                             .gpuWaterPermanentPairReuse = mbxMCAcceleration.gpuWaterPermanentPairReuse,
                              .gpuInductionBatchedChecks = mbxMCAcceleration.gpuInductionBatchedChecks,
                              .gpuCO2SplineReuse = mbxMCAcceleration.gpuCO2SplineReuse};
   std::optional<MBXEngine::Host> freshHost;

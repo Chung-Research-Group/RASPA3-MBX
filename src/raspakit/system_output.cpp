@@ -1325,6 +1325,9 @@ nlohmann::json System::jsonMBXMCExecution() const
 {
   return {{"MBXMCInputOverrides", mbxMCAcceleration.requested},
           {"MBXGPUWaterPairTensorReuse", mbxMCAcceleration.gpuWaterPairTensorReuse},
+          {"MBXGPUWaterPermanentPairReuse", mbxMCAcceleration.gpuWaterPermanentPairReuse},
+          {"MBXWaterOneBodyDA", mbxMCAcceleration.waterOneBodyDA},
+          {"MBXWaterCBMCSharedNeighbors", mbxMCAcceleration.waterCBMCSharedNeighbors},
           {"MBXGPUWaterTwoBody", mbxMCAcceleration.gpuWaterTwoBody},
           {"MBXGPUWaterTwoBodyRebuilds", mbxMCAcceleration.gpuWaterTwoBodyRebuilds},
           {"MBXWaterTrimerCache", mbxMCAcceleration.waterTrimerCache},

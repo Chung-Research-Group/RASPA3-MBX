@@ -141,11 +141,12 @@ export struct MBXEngine
     bool gpuFusedDimerRows{};
     bool localMonomerEnergy{};
     bool gpuWaterPairTensorReuse{};
+    bool gpuWaterPermanentPairReuse{};
     bool gpuInductionBatchedChecks{};
     std::optional<bool> gpuCO2SplineReuse;
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
-    using LocalEnergyModes = std::array<bool, 41>;
+    using LocalEnergyModes = std::array<bool, 42>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -185,6 +186,7 @@ export struct MBXEngine
                         gpuFusedDimerRows,
                         localMonomerEnergy,
                         gpuWaterPairTensorReuse,
+                        gpuWaterPermanentPairReuse,
                         gpuInductionBatchedChecks,
                         gpuFlexibleWaterElectrostatics,
                         flexibleWater,
@@ -229,6 +231,8 @@ export struct MBXEngine
 
   /// Whether this build can evaluate MBX.
   [[nodiscard]] static bool available() noexcept;
+  /// Isolated MB-pol deformation energy in kcal/mol. Input contains O,H,H in angstroms.
+  [[nodiscard]] static double waterDeformation(const std::array<double, 9>& xyz);
   bool performanceTracking{};
 
   /// Whether this build has the gradients of the energy without mutual induction (it has with the MBX sources
