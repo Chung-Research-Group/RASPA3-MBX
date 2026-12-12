@@ -310,6 +310,15 @@ void runSimulation(InputReader& inputReader)
         // stored choice stays otherwise, as for the options below)
         if (system.usesMBX() && options.delayedAcceptance) system.mbxDelayedAcceptance = *options.delayedAcceptance;
         const auto& accel = system.mbxMCAcceleration;
+        if ((accel.gpuInductionWarmStart ||
+             accel.gpuInductionDeviceConvergence ||
+             accel.gpuInductionBlockCache ||
+             accel.gpuWaterElectrostaticNeighborList ||
+             accel.gpuOptimizedPMEInterpolation) &&
+            (!system.mbxFlexibleWater || !system.mbxGPUFlexibleWaterElectrostatics || !system.mbxMutualInduction ||
+             !system.mbxUseGPUPME || !accel.gpuInductionMolecularPCG ||
+             (accel.gpuInductionDeviceConvergence && accel.gpuInductionPollInterval)))
+          throw std::invalid_argument("Water PCG optimizations require a compatible flexible-water GPU restart");
         if (accel.waterOneBodyDA && (!system.mbxFlexibleWater || !system.mbxDelayedAcceptance))
           throw std::runtime_error("Water deformation screening requires flexible water with delayed acceptance.");
         if (system.mbxFlexibleWater &&

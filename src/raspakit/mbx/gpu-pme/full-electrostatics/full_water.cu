@@ -1,6 +1,7 @@
 // Energy-only, periodic MB-pol water. Model and units follow the
 // pinned MBX fields.cpp and electrostatics.cpp. Lengths in Angstrom.
 #define MBX_GPU_PME_COMPANION
+#include "../water_solve_request.h"
 #include "../guest_pme_cuda.h"
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -25,6 +26,12 @@ extern "C" int mbx_gpu_get_water_damping_table() noexcept;
 #include "water_pair_cache.cuh"
 
 namespace water_full {
+thread_local const WaterSolveRequest* activeRequest=nullptr;
+extern "C" const WaterSolveRequest* mbx_exchange_water_request(const WaterSolveRequest* next) noexcept {
+    auto saved=activeRequest;
+    activeRequest=next;
+    return saved;
+}
 thread_local bool nativeCGInitialGuess = false;
 thread_local double* saveChargePotential = nullptr;
 constexpr int threads = 128;
@@ -85,7 +92,11 @@ bool prepareDampingTable(DampingTable& table, const double* factors, int n, cons
     return true;
 }
 
+#include "water_trial_induction.cuh"
+
 struct Work {
+    GeometryCache siteCache;
+    WarmCache warm;
     DampingTable dampingTable;
     induction_streams::Workspace inductionStreams{"water"};
     molecular_pcg::Workspace pcg;
@@ -162,7 +173,7 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
                   const double* factor, double3 lengths, double cutoff2, double alpha,
                   double acc, double gamma34, bool exact, double* phi, double3* field,
                   TensorPair* tensors, int* nrows, double2* memo, const unsigned char* same, const double2* dampingTable,
-                  double2* permanent) {
+                  double2* permanent, unsigned* neighbors, const unsigned char* stationary) {
     int i=blockIdx.x, tid=threadIdx.x;
     const double3 ri=xyz[i];
     double sumphi=0, x=0,y=0,z=0;
@@ -173,7 +184,14 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
         const int j=tile+tid;
         double3 r={0,0,0};
         double r2=0, radial=0, iso=0;
-        if(j<n && i!=j) {
+        // Exact adjacency bitsets. Only changed rows/columns require a cutoff
+        // decision. Keep the original order in both the compacted tensor rows
+        // and the FP64 reduction. Unchanged neighbors still use the NEW q[j].
+        const int words=(n+31)/32;
+        const int word=i*words+j/32;
+        const bool retained=neighbors && j<n && stationary[i] && stationary[j];
+        const bool neighbor=retained && (neighbors[word] & (1u<<(j%32)));
+        if(j<n && i!=j && (!retained || neighbor)) {
             const double3 rj=xyz[j];
             r=make_double3(image(ri.x-rj.x,lengths.x),image(ri.y-rj.y,lengths.y),image(ri.z-rj.z,lengths.z));
             r2=r.x*r.x+r.y*r.y+r.z*r.z;
@@ -181,7 +199,7 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
             // Propagate the singularity through the energy reduction.
             if (r2 == 0.0 && i/4 != j/4) sumphi = CUDART_NAN;
         }
-        const bool hit = r2>0 && r2<cutoff2;
+        const bool hit = retained ? neighbor : (r2>0 && r2<cutoff2);
         if(hit) {
             // Even if this pair did not move, q[j] can change when another site in
             // its flexible molecule moved. Cache radial coefficients, never q or E.
@@ -271,7 +289,10 @@ __global__ void real_permanent(int n, const double3* xyz, const double* q,
         if(exact) {
             const unsigned mask=__ballot_sync(0xffffffffu,hit);
             int lane=tid%32, w=tid/32;
-            if(lane==0) count[w]=__popc(mask);
+            if(lane==0) {
+                count[w]=__popc(mask);
+                if(neighbors && j<n) neighbors[word]=mask;
+            }
             __syncthreads();
             int offset=used;
             for(int k=0;k<w;++k) offset+=count[k];
@@ -432,6 +453,18 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     const double lengths[]={box[0],box[4],box[8]};
     Work& w = full_electrostatics::workspace<Work>();
     w.reserve(n,exact!=0);
+    const auto* req=exact ? activeRequest : nullptr;
+    if(req && (!mbx_gpu::molecularPCG || req->count!=size_t(nmol)*9 || !req->next))
+        throw std::invalid_argument("Invalid flexible-water PCG request");
+    const bool warm=req && req->warm;
+    const bool checks=req && req->deviceChecks;
+    const bool blocksCached=req && req->cacheBlocks;
+    const bool neighbors=req && req->neighbors;
+    const bool geometryCached=blocksCached || neighbors;
+    if(geometryCached)
+        w.siteCache.prepare(n,xyz,pol,polfac,lengths,cutoff,alpha,acc,gamma34,neighbors,blocksCached);
+    else w.siteCache.valid=false;
+    w.reciprocal.selectGather(req && req->fastInterpolation);
     w.xyz.upload(xyz,dims);
     w.parameters.update(w.charge,w.pol,w.factor,q,pol,polfac,n);
     w.reciprocal.prepare(n,w.xyz.p,lengths,mesh,order,alpha,influence);
@@ -450,7 +483,8 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
             cutoff*cutoff,alpha,acc,gamma34,exact!=0,w.phi.p,(double3*)w.field.p,w.pairs.p,
             w.neighbor_count.p,reuse ? w.tensorMemo.coefficients.p : nullptr,
             reuse ? w.tensorMemo.reuse.p : nullptr,table ? w.dampingTable.device.p : nullptr,
-            permanent ? w.tensorMemo.permanent.p : nullptr);
+            permanent ? w.tensorMemo.permanent.p : nullptr,
+            neighbors ? w.siteCache.adjacency.p : nullptr, neighbors ? w.siteCache.device.p : nullptr);
     };
     auto launch = [&](auto reuse, auto permanent) {
         if (useTable) dispatch(reuse, std::true_type{}, permanent);
@@ -468,8 +502,11 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
         const bool geometryGuess = mbx_gpu::inductionGeometryGuess;
         if (geometryGuess) {
             if (!mbx_gpu::molecularPCG) throw std::invalid_argument("The molecular dipole guess requires molecular PCG");
-            molecular_pcg::molecularGuess<4>(w,n);
+            molecular_pcg::molecularGuess<4>(w,n,blocksCached ? w.siteCache.device.p+n : nullptr);
+        } else if(blocksCached) {
+            molecular_pcg::factorMolecules<4>(w,n,w.siteCache.device.p+n);
         }
+        if(warm) w.warm.begin(*req,n,pol,polfac,lengths,mesh,cutoff,alpha,acc,gamma34,w.mu.p);
         matvec(w,n,self,w.mu.p);
         init_residual<<<blocks,threads>>>(dims,w.pol.p,w.field.p,w.ap.p,w.residual.p,w.p.p);
         if (mbx_gpu::molecularPCG) {
@@ -477,7 +514,7 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
                 [&](const double* v,cudaStream_t stream=nullptr) { matvec(w,n,self,v,stream); },
                 [&](const double* a,const double* b,double* result,cudaStream_t stream=nullptr) { dot(w,dims,a,b,result,stream); },
                 [&] { init_residual<<<blocks,threads>>>(dims,w.pol.p,w.field.p,w.ap.p,w.residual.p,w.p.p); },
-                mbx_gpu::batchInductionChecks,iterations,residual,geometryGuess);
+                mbx_gpu::batchInductionChecks,iterations,residual,geometryGuess || blocksCached,checks);
         } else if (mbx_gpu::batchInductionChecks) {
             dot(w,dims,w.residual.p,w.residual.p,&s->r2);
             induction_checks::solve(s,tolerance,maxiter,[&] {
@@ -514,6 +551,7 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
         }
         if(!std::isfinite(*residual) || !(*residual<tolerance))
             throw std::runtime_error("full-water GPU SCF failed to converge");
+        if(warm) w.warm.save(dims,w.mu.p);
         scale<<<blocks,threads>>>(dims,w.pol.p,w.mu.p,w.physical.p);
     }
     dot(w,n,w.charge.p,w.phi.p,&s->ep);
@@ -526,6 +564,10 @@ extern "C" void mbx_full_water(int nmol,const double* xyz,const double* q,const 
     *eperm=result[0]; *eind=result[1];
     if(!std::isfinite(*eperm) || !std::isfinite(*eind))
         throw std::runtime_error("nonfinite MBX CUDA water energy");
+    if (warm) w.warm.entries[w.warm.pending].valid=true;
+    if (checks) ++trialStats.checks;
+    if (req && req->fastInterpolation) ++trialStats.gathers;
+    w.siteCache.valid=geometryCached;
     if (reuseTensors) {
         w.tensorMemo.permanentValid=reusePermanent;
         w.tensorMemo.valid=true;

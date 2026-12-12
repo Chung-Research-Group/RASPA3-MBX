@@ -18,6 +18,11 @@ Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]`
 | `MBXMinimizationGPUWaterElectrostatics` | `false` | Compute permanent and induced electrostatic energies, gradients and virial for up to 512 periodic waters in an orthorhombic box. Native MBX handles tilted cells. |
 | `MBXMinimizationMolecularPCG` | `false` | Precondition the CUDA minimization dipole solve with the current molecular blocks. Requires `MBXMinimizationGPUWaterElectrostatics`. |
 | `MBXGPUInductionGeometryGuess` | `false` | Monte Carlo. Initialize molecular PCG from the current geometry and permanent field of rigid or flexible water. |
+| `MBXGPUInductionWarmStart` | `false` | Use the last converged dipole correction only when the cached coordinates match the retained MC state. Solve the full trial system. |
+| `MBXGPUInductionDeviceConvergence` | `false` | Test convergence on the GPU every iteration. Read progress after at most 11 iterations, then every two. Requires poll interval zero. |
+| `MBXGPUInductionBlockCache` | `false` | Reuse each unchanged molecule's block-Jacobi inverse. |
+| `MBXGPUWaterElectrostaticNeighborList` | `false` | Update the exact real-space cutoff adjacency for changed sites. Use the current charges. |
+| `MBXGPUOptimizedPMEInterpolation` | `false` | Use a two-warp reduction to interpolate the water PME potential and field in FP64. |
 | `MBXGPUWaterPairTensorReuse` | `false` | Monte Carlo. Reuse real-space tensor coefficients only at unchanged water sites with matching damping parameters, cell and Ewald split. |
 | `MBXGPUWaterPermanentPairReuse` | `false` | Reuse radial coefficients for the potential and permanent field, using current charges. Requires `MBXGPUWaterPairTensorReuse` and GPU water electrostatics. |
 | `MBXWaterOneBodyDA` | `false` | Include the change in monomer energy in both delayed-acceptance tests for a flexible water bead move or H regrowth. Use zero classical bond and angle force constants to avoid counting deformation twice in the screen. |
