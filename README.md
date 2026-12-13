@@ -1,10 +1,12 @@
-<h1 align="center">
+<h1 align="center">RASPA3–MBX</h1>
+
+<p align="center">
+  <img src="docs/images/mbx-bulk-water.png" alt="Bulk liquid water with 512 rigid MB-pol molecules" width="31%">
+  &nbsp;&nbsp;
+  <img src="docs/images/mbx-co2-mg-mof-74.png" alt="CO₂ in Mg-MOF-74 at 50 kPa, viewed along the c axis" width="31%">
   <br>
-  <a href="https://github.com/Chung-Research-Group/RASPA3-MBX"><img src="https://avatars.githubusercontent.com/u/46400041?s=200&v=4" alt="RASPA3" width="160"></a>
-  <br>
-  RASPA3–MBX
-  <br>
-</h1>
+  <sub>Bulk water (MB-pol, NPT) &nbsp; · &nbsp; CO₂ in Mg-MOF-74 (Morse + MBX, GCMC)</sub>
+</p>
 
 <h4 align="center">Many-body potential simulations in RASPA3 with MBX.</h4>
 
