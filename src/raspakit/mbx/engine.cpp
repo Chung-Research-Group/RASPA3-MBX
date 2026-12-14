@@ -1489,8 +1489,14 @@ bool MBXEngine::supportsClusterDefault([[maybe_unused]] const std::string& setti
     if (!framework && !bulkCO2 && !raspa_water_clusters::diagonalCell(probe.GetBox())) return false;
     if (nativeCG)
       return (framework || bulkCO2) && setNativeCO2CG && raspa_co2_clusters::supported(probe, "co2cm590", false);
-    return ((framework && !frameworkWater) || bulkCO2) ? raspa_co2_clusters::supported(probe)
-                                                       : raspa_water_clusters::supported(probe);
+    if ((framework && !frameworkWater) || bulkCO2)
+    {
+      // The Auto probe checks only active terms. The evaluation still validates
+      // the dimer and skips the excluded CO2 polynomial via omitCO2Trimer.
+      const bool omitTrimer = raspa_co2_clusters::ignoredHomogeneousTerm(probe.Get3bIgnorePoly(), 3, "co2");
+      return raspa_co2_clusters::supported(probe, "co2", !omitTrimer);
+    }
+    return raspa_water_clusters::supported(probe);
   }
   catch (const std::exception&)
   {

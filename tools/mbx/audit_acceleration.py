@@ -80,7 +80,7 @@ MBXGPURigidWaterDispersionRebuilds|dispersion|e:options.gpuRigidWaterDispersionR
 MBXProfileRealSpaceDispersion|report|e:slot.profileDispersion =|Explicit profiling.
 MBXVerifyLocalRealSpaceDispersion|report|e:slot.dispersionMode = options|Changing the real-space verification mode can disable packed results.
 MBXGPUReciprocalDispersion|dispersion|e:slot.gpuReciprocalDispersion =|CUDA plus local updates and reciprocal-dispersion companion support. Also considered on native fallback.
-MBXGPUCO2Trimers|local|e:slot.useGPUCO2Trimers =|Standard CO2 with local clusters and supported parameters. Excludes co2cm590.
+MBXGPUCO2Trimers|local|e:slot.useGPUCO2Trimers =|Standard CO2 with local clusters. Explicitly omitting the CO2 trimer in ignore_3b_poly skips this kernel while keeping other eligible Auto paths. Excludes co2cm590.
 MBXDimerModelCutoff|local|e:slot.dimerModelCutoff =|Rigid water with accepted dimer cache. Not globally transferable to other polynomial cutoffs.
 MBXDimerLinearSearch|local|e:slot.dimerLinearSearch =|Rigid dedicated route and GPU accepted-dimer cache. Manual use requires a dimer cache.
 MBXGPUDimerList|local|e:slot.gpuDimerList =|Requires GPU accepted-dimer cache.
