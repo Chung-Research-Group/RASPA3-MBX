@@ -565,6 +565,9 @@ void MonteCarlo::performCycle()
   const bool production = simulationStage == SimulationStage::Production;
   const bool equilibration = simulationStage == SimulationStage::Equilibration;
   const bool equilibrationBlocks = equilibration && systems.front().mbxBlockDuringEquilibration.value_or(false);
+  // One joint-state host update *before* acquiring any pinned guest configuration.
+  if ((equilibration || production) && systems.front().uffHost)
+    systems.front().sampleUFFHost(random, currentCycle + 1, production);
   const auto completedAtStart = mbxBlockClock.completed;
   std::size_t selectedInBlocks{}, extraSelections{};
   if (production || equilibrationBlocks || (equilibration && mbxBlockClock.candidate))

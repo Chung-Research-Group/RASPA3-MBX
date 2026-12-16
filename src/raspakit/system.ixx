@@ -147,6 +147,28 @@ export struct System
   std::uint64_t versionNumber{35};
 
   // Settings are captured when the input is read and carried in binary checkpoints.
+  // The CIF snapshot stays fixed during each guest sweep. Framework MC has a separate
+  // topology and fixed-cell move kernel. This is not a mobile-atom MD system.
+  struct UffHost
+  {
+    std::array<double,3> box{};
+    std::vector<double> sigma,epsilon,coeff;
+    std::vector<int> ids;
+    std::vector<unsigned char> skip;
+    std::vector<std::size_t> map;
+    std::size_t steps{};
+    double amplitude{};
+    bool gpu{},verify{};
+    std::size_t mdSteps{};
+    double dtFs{};
+    std::vector<double> mass;
+  };
+  // Fixed-cell, joint HMC experiments. All paths default to the original implementation.
+  bool uffGPUIntegrate{}, uffReuseEnergy{}, uffRollback{}, uffDeferEwald{}, uffDeferBare{}, uffGPUHostGuest{}, uffKeepSlots{};
+  std::shared_ptr<const UffHost> uffHost{};
+  void configureUFFHost(const std::string&,bool,std::size_t,double,bool,std::size_t,double);
+  double uffInternalEnergy() const;
+  void sampleUFFHost(RandomNumber&,std::size_t,bool);
   std::string mbxSettings{};
   double mbxFrameworkPermanentEnergy{};  // kcal/mol
   std::string mbxSettingsFilePath{};
@@ -669,7 +691,7 @@ export struct System
   /// The classical energy of the configuration, in full: the state the moves are proposed with.
   RunningEnergy computeClassicalEnergies(bool* overlap = nullptr);
   /// The sampled energy of the configuration, the classical overlap test of the framework included.
-  RunningEnergy computeMBXEnergies(bool* overlap = nullptr, std::span<double> mbxEnergyTerms = {});
+  RunningEnergy computeMBXEnergies(bool* overlap = nullptr, std::span<double> mbxEnergyTerms = {}, bool deferClassical = false, bool hmcGPU = false, bool probeHG = false);
   std::string writeMBXStatistics() const;
 
   double temperature{300.0};

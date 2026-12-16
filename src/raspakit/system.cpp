@@ -23,6 +23,9 @@ import double3x3x3;
 import simd_quatd;
 import cubic;
 import atom;
+import molecule;
+import vdwparameters;
+import double4;
 import framework;
 import component;
 import cbmc_statistics;
@@ -100,6 +103,46 @@ import property_conserved_energy_evolution;
 import minimization_cell_layout;
 #if !(defined(__has_include) && __has_include(<mdspan>))
 // import mdspan;
+#endif
+
+#include "mbx/uff_host.inc"
+#ifdef RASPA_UFF_CUDA
+extern "C" int raspa_uff_hg_endpoint(int,int,const double*,const int*,const double*,int,double,const double*,double*,int*) noexcept;
+namespace {
+bool fullJointHG(const ForceField& ff, const SimulationBox& box, std::span<const Atom> host,
+                 std::span<const Atom> gas, double& e, bool& hit){
+  const std::size_t nt=ff.pseudoAtoms.size(),n=host.size()+gas.size();
+  if(host.empty() || gas.empty() || n>1000000 || nt==0 || nt>256 || ff.cutOffFrameworkVDW!=10. || box.type!=SimulationBox::Type::Triclinic)return false;
+  std::vector<double> xyz,pair(4*nt*nt);
+  std::vector<int> types;
+  std::vector<bool> a(nt),b(nt);
+  xyz.reserve(n*3);types.reserve(n);
+  auto push=[&](const Atom& atom,std::vector<bool>& active){
+    if(atom.type>=nt || atom.scalingVDW!=1. || atom.groupId!=0)return false;
+    active[atom.type]=true;types.push_back(int(atom.type));
+    xyz.push_back(atom.position.x);xyz.push_back(atom.position.y);xyz.push_back(atom.position.z);
+    return true;
+  };
+  for(const auto& atom:host)if(!push(atom,a))return false;
+  for(const auto& atom:gas)if(!push(atom,b))return false;
+  for(std::size_t i=0;i<nt;++i)if(a[i])for(std::size_t j=0;j<nt;++j)if(b[j]){
+    const auto& p=ff(j,i);
+    if((p.type!=VDWParameters::Type::LennardJones && p.type!=VDWParameters::Type::Morse && p.type!=VDWParameters::Type::None) ||
+       p.shift!=0.)return false;
+    auto t=pair.data()+4*(j*nt+i);
+    t[0]=p.parameters.x;t[1]=p.parameters.y;t[2]=p.parameters.z;t[3]=double(int(p.type));
+  }
+  const auto& c=box.cell;const auto& d=box.inverseCell;
+  const double h[18]={c.ax,c.ay,c.az,c.bx,c.by,c.bz,c.cx,c.cy,c.cz,d.ax,d.ay,d.az,d.bx,d.by,d.bz,d.cx,d.cy,d.cz};
+  int rejected=0;
+  const int rc=raspa_uff_hg_endpoint(int(host.size()),int(n),xyz.data(),types.data(),pair.data(),int(nt),
+                                     ff.energyOverlapCriteria,h,&e,&rejected);
+  if(rc==-1 || rc==-2)return false;
+  if(rc || !isFiniteDouble(e))throw std::runtime_error(std::format("CUDA host-guest evaluation failed {}",rc));
+  hit=rejected!=0;
+  return true;
+}
+}
 #endif
 
 // construct System programmatically
@@ -2239,7 +2282,9 @@ void System::configureMBX(const std::string& path)
   buffer << input.rdbuf();
   std::string settings = std::move(buffer).str();
   if (!input || !buffer || settings.empty()) throw std::runtime_error("Could not read MBX settings");
-  if (framework && framework->hasMobileAtoms()) throw std::runtime_error("MBX requires a fixed framework");
+  if (framework && framework->hasMobileAtoms())
+    throw std::runtime_error("Native MD framework groups cannot be combined with MBX. For fixed-cell host MC "
+                             "provide a CIF snapshot and MBXFrameworkTopology instead of FrameworkDefinition.");
   mbxSettingsFilePath = path;
   mbxSettings = mbxSettingsWithOverrides(std::move(settings));
   refreshMBXFrameworkEnergy();
@@ -3324,12 +3369,12 @@ RunningEnergy System::computeTotalEnergies(bool* overlap, std::span<double> mbxE
   return usesMBX() ? computeMBXEnergies(overlap, mbxEnergyTerms) : computeClassicalEnergies(overlap);
 }
 
-RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEnergyTerms)
+RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEnergyTerms, bool deferClassical, bool hmcGPU, bool probeHG)
 {
   validateMBXComponentDefinitions();
   if (!mbxEnergyTerms.empty() && mbxEnergyTerms.size() != 7)
     throw std::invalid_argument("MBX energy decomposition requires a configured MBX system and seven terms");
-  if (fixedFrameworkStoredEik.empty())
+  if (!deferClassical && fixedFrameworkStoredEik.empty())
   {
     precomputeTotalRigidEnergy();
   }
@@ -3337,11 +3382,28 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
   const auto host = spanOfFrameworkAtoms();
   const auto guests = spanOfMoleculeAtoms();
   RunningEnergy result;
+  if (uffHost) result.frameworkInternal = uffInternalEnergy();
   Interactions::computeExternalFieldEnergy(hasExternalField, forceField, simulationBox, guests, result,
                                            externalFieldInterpolationGrid, overlap);
-  result.frameworkMoleculeVDW = Interactions::computeFrameworkMoleculeEnergy(
-                                    forceField, simulationBox, interpolationGrids, framework, host, guests, overlap)
-                                    .frameworkMoleculeVDW;
+  bool usedGPU=false,hitHG=false;
+#ifdef RASPA_UFF_CUDA
+  if(hmcGPU && uffHost && framework && !hasExternalField)
+    usedGPU=fullJointHG(forceField,simulationBox,host,guests,result.frameworkMoleculeVDW,hitHG);
+#endif
+  if(!usedGPU || (hmcGPU && probeHG)){
+    bool refHit=false;
+    const auto ref=Interactions::computeFrameworkMoleculeEnergy(forceField,simulationBox,interpolationGrids,
+                      framework,host,guests,&refHit).frameworkMoleculeVDW;
+    if(usedGPU){
+      const double diff=std::abs(ref-result.frameworkMoleculeVDW)*Units::EnergyToKCalPerMol;
+      std::println(std::cout,"ENDPOINT_GPU_CHECK N={} delta_kcal={:.10g} overlap={} cpu={}",guests.size()/3,diff,hitHG,refHit);
+      if(hitHG!=refHit || (!hitHG && !(diff<1.e-7)))throw std::runtime_error("HMC GPU host-guest mismatch");
+    }else{
+      result.frameworkMoleculeVDW=ref;hitHG=refHit;
+      if(hmcGPU)std::println(std::cout,"ENDPOINT_CPU_FALLBACK N={}",guests.size()/3);
+    }
+  }
+  if(overlap && hitHG)*overlap=true;
   result.tail = Interactions::computeFrameworkMoleculeTailEnergy(forceField, simulationBox, host, guests).tail;
   // The classical overlap between the molecules is no part of the sampled energy, but it is the support of the
   // chain: every move of a molecule refuses a trial with a pair above the overlap criterion, which keeps the
@@ -3358,7 +3420,7 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
   // that are this close with an exception, which ended the run where the move only had to be rejected).
   if (overlap && *overlap) return result;
   // The classical force field proposes the next trial with these reciprocal-space structure factors.
-  (void)Interactions::computeEwaldFourierEnergy(eik_x, eik_y, eik_z, eik_xy, fixedFrameworkStoredEik, storedEik,
+  if (!deferClassical) (void)Interactions::computeEwaldFourierEnergy(eik_x, eik_y, eik_z, eik_xy, fixedFrameworkStoredEik, storedEik,
                                                 forceField, simulationBox, components, numberOfMoleculesPerComponent,
                                                 guests, netChargeFramework, framework, host);
   std::array<double, 7> terms{};
@@ -4067,7 +4129,7 @@ std::pair<EnergyStatus, double3x3> System::computeMolecularPressureImpl(bool sym
       entry.CoulombicReal = EnergyDuDlambda(0.0, 0.0);
       entry.CoulombicFourier = EnergyDuDlambda(0.0, 0.0);
     }
-    status.frameworkEnergy = EnergyDuDlambda(0.0, 0.0);
+    status.frameworkEnergy = EnergyDuDlambda(uffInternalEnergy(), 0.0);
     // (the gradients take part in the atomic-to-molecular correction of the rigid molecules below)
     // With a rigid framework no pressure is reported: the gradients and virial of MBX (an evaluation of all its
     // terms with the framework as explicit charges, on the CPU) would be made for nothing at every sample. The
@@ -4723,7 +4785,12 @@ std::string System::writeMBXStatus() const
   };
   forEachMBXSettingOverride(mbxSettingOverrides, listOverride, listOverride);
   if (settingOverrides.empty()) settingOverrides = "none";
-  return std::format(
+  const std::string uffInfo = (uffHost && uffHost->mdSteps) ?
+      std::format("Joint HMC (UFF + rigid guests) | {} atoms, {} MD steps per attempt, dt {} fs, 1 attempt per equilibration cycle, {} attempts per production cycle, backend CUDA\n",
+                  uffHost->map.size(),uffHost->mdSteps,uffHost->dtFs,uffHost->steps) : uffHost ? std::format(
+      "Framework MC (UFF) | {} atoms, 1 attempt per equilibration cycle, {} attempts per production cycle, max displacement per axis {} A, backend {}\n",
+      uffHost->map.size(), uffHost->steps, uffHost->amplitude, uffHost->gpu ? "CUDA" : "CPU") : "";
+  return uffInfo + std::format(
       "MBX energy model\n"
       "===============================================================================\n"
       "Settings file: {}\n"

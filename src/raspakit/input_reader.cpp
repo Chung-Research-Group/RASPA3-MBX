@@ -5166,6 +5166,64 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
           current.mbxSettings = settings.dump();
         }
       }
+      if (value.contains("MBXFrameworkTopology"))
+      {
+        if (!ordinaryMC || jsonNumberOfSystems != 1 || !current.framework || !current.framework->rigid ||
+            current.components.size()!=1 || !current.components.front().rigid || effectiveBlockLength ||
+            hasExternalField || restartFromBinary || writeBinaryRestartEvery || plan.tune ||
+            !value.at("MBXFrameworkTopology").is_string() || !polarization.value_or(true) ||
+            !mutualInduction.value_or(true))
+          throw std::invalid_argument("MBXFrameworkTopology needs one fresh fixed-cell MC system, CIF, one rigid "
+                                      "species, mutual induction and WriteBinaryRestartEvery=0. No blocks or AutoTune.");
+        for (std::size_t m=0;m<std::to_underlying(Move::Types::Count);++m)
+        {
+          const auto mv=static_cast<Move::Types>(m);
+          if (mv==Move::Types::Translation || mv==Move::Types::Rotation || mv==Move::Types::Swap ||
+              mv==Move::Types::SwapCBMC || mv==Move::Types::ReinsertionCBMC) continue;
+          if (current.mc_moves_probabilities.getProbability(mv)>0.0 ||
+              current.components.front().mc_moves_probabilities.getProbability(mv)>0.0)
+            throw std::invalid_argument("Unsupported move with MBXFrameworkTopology");
+        }
+        for (const char* key : {"MBXGPUCBMCReusePacking","MBXGPUCBMCResidentGuests",
+                               "MBXGPUInductionWarmStart","MBXGPUInductionGraphReuse","MBXGPUFrameworkPairDifference",
+                               "MBXGPUCBMCTrialEnergies"})
+        {
+          if (cacheOption(key).value_or(false)) throw std::invalid_argument(std::string("Disable with host MC: ")+key);
+          value[key]=false;
+        }
+        std::filesystem::path file=value.at("MBXFrameworkTopology").get<std::string>();
+        if (file.is_relative()) file=inputDirectory/file;
+        if ((value.contains("MBXFrameworkAttempts") && !value.at("MBXFrameworkAttempts").is_number_unsigned()) ||
+            (value.contains("MBXFrameworkMaxDisplacement") && !value.at("MBXFrameworkMaxDisplacement").is_number()))
+          throw std::invalid_argument("Invalid MBX framework move parameters");
+        const bool doMD=value.contains("MBXFrameworkMDSteps");
+        current.uffGPUIntegrate=cacheOption("MBXGPUJointIntegration").value_or(false);
+        current.uffReuseEnergy=cacheOption("MBXHMCReuseUFFEnergy").value_or(false);
+        current.uffRollback=cacheOption("MBXHMCRollback").value_or(false);
+        current.uffDeferEwald=cacheOption("MBXHMCDeferEwald").value_or(false);
+        current.uffDeferBare=cacheOption("MBXHMCDeferBareHost").value_or(false);
+        current.uffGPUHostGuest=cacheOption("MBXGPUHMCHostGuest").value_or(false);
+        current.uffKeepSlots=cacheOption("MBXHMCReuseEngineSlots").value_or(false);
+        if(!doMD && (current.uffGPUHostGuest || current.uffKeepSlots || current.uffGPUIntegrate || current.uffReuseEnergy || current.uffRollback || current.uffDeferEwald || current.uffDeferBare))
+          throw std::invalid_argument("Joint HMC optimizations require MBXFrameworkMDSteps");
+        if(doMD!=value.contains("MBXFrameworkMDTimeStepFs") || (doMD &&
+           (!value.at("MBXFrameworkMDSteps").is_number_unsigned() || value.at("MBXFrameworkMDSteps").get<std::size_t>()==0 ||
+            !value.at("MBXFrameworkMDTimeStepFs").is_number() ||
+            !cacheOption("MBXGPUFrameworkInternal").value_or(false) ||
+            value.contains("MBXFrameworkMaxDisplacement"))))
+          throw std::invalid_argument("Use positive MD steps and timestep with GPU UFF, without local MC displacement");
+        current.configureUFFHost(file.string(),cacheOption("MBXGPUFrameworkInternal").value_or(false),
+                  value.contains("MBXFrameworkAttempts")?value.at("MBXFrameworkAttempts").get<std::size_t>():1uz,
+                  value.contains("MBXFrameworkMaxDisplacement")?value.at("MBXFrameworkMaxDisplacement").get<double>():0.03,
+                  cacheOption("MBXFrameworkVerify").value_or(false),
+                  doMD?value.at("MBXFrameworkMDSteps").get<std::size_t>():0uz,
+                  doMD?value.at("MBXFrameworkMDTimeStepFs").get<double>():0.0);
+      }
+      else if (value.contains("MBXFrameworkMDSteps") ||
+               value.contains("MBXGPUHMCHostGuest") || value.contains("MBXHMCReuseEngineSlots") || value.contains("MBXGPUJointIntegration") || value.contains("MBXHMCReuseUFFEnergy") || value.contains("MBXHMCRollback") || value.contains("MBXHMCDeferEwald") || value.contains("MBXHMCDeferBareHost") ||  value.contains("MBXFrameworkMDTimeStepFs") ||
+               value.contains("MBXGPUFrameworkInternal") || value.contains("MBXFrameworkAttempts") ||
+               value.contains("MBXFrameworkMaxDisplacement") || value.contains("MBXFrameworkVerify"))
+        throw std::invalid_argument("MBX framework options require MBXFrameworkTopology");
       plan.resolve(value, current, mbxTMMC, useChargesFrom, restartFromBinary);
       // The plan can move automatic flexible water back to the CPU after the input system was built.
       // Reread the resolved device choice, so that later checks, defaults and the restart record
@@ -8753,6 +8811,20 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "ExternalField",
     "UseMBX",
     "MBXSettingsFile",
+    "MBXFrameworkTopology",
+    "MBXFrameworkAttempts",
+    "MBXGPUHMCHostGuest",
+    "MBXHMCReuseEngineSlots",
+    "MBXGPUJointIntegration",
+    "MBXHMCReuseUFFEnergy",
+    "MBXHMCRollback",
+    "MBXHMCDeferEwald",
+    "MBXHMCDeferBareHost",
+    "MBXFrameworkMDSteps",
+    "MBXFrameworkMDTimeStepFs",
+    "MBXFrameworkMaxDisplacement",
+    "MBXGPUFrameworkInternal",
+    "MBXFrameworkVerify",
     "MBXMinimizationBoundary",
     "MinimizationAlgorithm",
     "MBXMinimizationGPUWater",

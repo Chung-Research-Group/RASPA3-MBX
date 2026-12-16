@@ -80,6 +80,23 @@ file(GLOB RASPAKIT_IXX_FILES
 add_library(${PROJECT_NAME} STATIC ${PCH_HEADER} ${PCH_SOURCE})
 set_target_properties(${PROJECT_NAME} PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 target_sources(${PROJECT_NAME} PRIVATE ${RASPAKIT_CPP_FILES})
+option(BUILD_MBX_UFF_CUDA "Build the optional CUDA evaluator for fixed-cell UFF framework Monte Carlo" OFF)
+if(BUILD_MBX_UFF_CUDA)
+  if(NOT BUILD_MBX)
+    message(FATAL_ERROR "BUILD_MBX_UFF_CUDA needs BUILD_MBX")
+  endif()
+  find_package(CUDAToolkit REQUIRED)
+  set(RASPA_UFF_ARCH "native" CACHE STRING "CUDA architecture for UFF framework MC")
+  set(uff_obj "${CMAKE_CURRENT_BINARY_DIR}/uff_host_gpu.o")
+  add_custom_command(OUTPUT "${uff_obj}"
+    COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -std=c++17 -O3 --fmad=false -Xcompiler=-fPIC
+            -arch=${RASPA_UFF_ARCH} -c "${CMAKE_CURRENT_SOURCE_DIR}/mbx/uff_host_gpu.cu" -o "${uff_obj}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mbx/uff_host_gpu.cu" "${CMAKE_CURRENT_SOURCE_DIR}/mbx/uff_md_forces.cuh" VERBATIM)
+  set_source_files_properties("${uff_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  target_sources(${PROJECT_NAME} PRIVATE "${uff_obj}")
+  set_property(SOURCE system.cpp APPEND PROPERTY COMPILE_DEFINITIONS RASPA_UFF_CUDA)
+  target_link_libraries(${PROJECT_NAME} PRIVATE CUDA::cudart)
+endif()
 target_sources(${PROJECT_NAME} PUBLIC FILE_SET CXX_MODULES FILES ${RASPAKIT_IXX_FILES})
 
 # The Metal backend of the spatial-decomposition device step (macOS only): the C++ module files of

@@ -2,7 +2,7 @@
 
 [Switch inventory](mbx-acceleration-audit.csv) · [Input guide](mbx-options.md) · [Preset implementation](../src/raspakit/mbx/acceleration_plan.inc)
 
-This static comparison covers 88 reference and 135 current MBX system inputs and 41 runtime environment controls. It compares the checkout with [`b89200a7`](https://github.com/iRASPA/RASPA3/commit/b89200a783322284cdf50aa8b0108a0ed9e3ab02). The inventory identifies 55 controls for which the preset can supply a value. A preset value may be false. Eligibility alone does not establish that a kernel ran or saved time.
+This static comparison covers 88 reference and 149 current MBX system inputs and 41 runtime environment controls. It compares the checkout with [`b89200a7`](https://github.com/iRASPA/RASPA3/commit/b89200a783322284cdf50aa8b0108a0ed9e3ab02). The inventory identifies 55 controls for which the preset can supply a value. A preset value may be false. Eligibility alone does not establish that a kernel ran or saved time.
 
 ## What changed
 
@@ -17,12 +17,20 @@ This static comparison covers 88 reference and 135 current MBX system inputs and
 | `MBXBlockClassicalReference` | absent | outside preset |
 | `MBXESPValidationEvery` | absent | outside preset |
 | `MBXESPWarningThreshold` | absent | outside preset |
+| `MBXFrameworkAttempts` | absent | outside preset |
+| `MBXFrameworkMDSteps` | absent | outside preset |
+| `MBXFrameworkMDTimeStepFs` | absent | outside preset |
+| `MBXFrameworkMaxDisplacement` | absent | outside preset |
+| `MBXFrameworkTopology` | absent | outside preset |
+| `MBXFrameworkVerify` | absent | outside preset |
 | `MBXGPUBulkCO2Electrostatics` | absent | outside preset |
 | `MBXGPUCO2DampingTable` | absent | preset |
 | `MBXGPUCO2PCGFusion` | absent | preset |
 | `MBXGPUCO2SplineReuse` | outside preset | preset |
 | `MBXGPUFP32DefectCorrection` | absent | outside preset |
 | `MBXGPUFlexibleWaterPressureVirial` | outside preset | preset |
+| `MBXGPUFrameworkInternal` | absent | outside preset |
+| `MBXGPUHMCHostGuest` | absent | outside preset |
 | `MBXGPUHylleraasEnergy` | absent | outside preset |
 | `MBXGPUInductionBlockCache` | absent | outside preset |
 | `MBXGPUInductionConditionalGraph` | absent | preset |
@@ -30,6 +38,7 @@ This static comparison covers 88 reference and 135 current MBX system inputs and
 | `MBXGPUInductionNeighborPreconditioner` | absent | outside preset |
 | `MBXGPUInductionPollInterval` | preset | preset guarded batching |
 | `MBXGPUInductionWarmStart` | absent | preset |
+| `MBXGPUJointIntegration` | absent | outside preset |
 | `MBXGPUOptimizedPMEInterpolation` | absent | preset |
 | `MBXGPUOverlapNonElectrostatics` | absent | outside preset |
 | `MBXGPURealSpaceCellList` | absent | outside preset |
@@ -51,6 +60,11 @@ This static comparison covers 88 reference and 135 current MBX system inputs and
 | `MBXGPUWaterPermanentPairReuse` | absent | preset bulk water |
 | `MBXGPUWaterPolarizableSitesOnly` | absent | preset bulk water |
 | `MBXGPUWaterTrialRollback` | absent | outside preset |
+| `MBXHMCDeferBareHost` | absent | outside preset |
+| `MBXHMCDeferEwald` | absent | outside preset |
+| `MBXHMCReuseEngineSlots` | absent | outside preset |
+| `MBXHMCReuseUFFEnergy` | absent | outside preset |
+| `MBXHMCRollback` | absent | outside preset |
 | `MBXLocalRealSpaceDispersion` | outside preset | preset |
 | `MBXMinimizationGPUWater` | absent | outside preset |
 | `MBXMinimizationGPUWaterDimer` | absent | outside preset |
