@@ -27,6 +27,12 @@ import interactions_framework_molecule;
 import interactions_external_field;
 import interactions_ewald;
 import mbx_engine;
+import finite_double;
+import atom_dynamics;
+import interactions_pair_kernel;
+
+// The whole-molecule orientation terms of the MBX target (angular Morse and Gaussian rows of the force field).
+#include "mbx/host_orientation.inc"
 
 namespace
 {
@@ -413,6 +419,15 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
   effectiveTempering =
       input.settings.temperingSpecified ? input.settings.tempering : (mobileFramework ? 0.5 : input.settings.tempering);
   const double betaBias = input.beta * effectiveTempering;
+  // The MBX target adds the orientation rows of the force field to each whole triatomic guest
+  // ('System::computeMBXEnergies'). Without them the map lacks the well of an angular-Morse site and keeps
+  // only its radial wall: the proposal would then avoid the sites the guests occupy.
+  const bool addOrientationTerms =
+      input.usesMBX && probeIsFullMolecule && templateAtoms.size() == 3uz &&
+      !input.forceField.orientationRows.empty() &&
+      static_cast<std::size_t>(templateAtoms[0].type) == input.forceField.orientationRows.front().center &&
+      static_cast<std::size_t>(templateAtoms[1].type) == input.forceField.orientationRows.front().terminal &&
+      static_cast<std::size_t>(templateAtoms[2].type) == input.forceField.orientationRows.front().terminal;
   std::vector<double> rawLogRho(totalVoxels, 0.0);
   std::vector<std::uint8_t> voxelValid(totalVoxels, 0u);
 
@@ -487,6 +502,10 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
           continue;
         }
         totalEnergy += fwEnergy->potentialEnergy();
+        if (addOrientationTerms)
+        {
+          totalEnergy += frameworkOrientation(input.forceField, input.superCellBox, input.frameworkAtoms, probe);
+        }
 
         if (useMBXBackend)
         {
@@ -499,7 +518,7 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
           const MBXEngine::Terms terms =
               localMBX.energy(input.mbxSettings, mbxHost, input.mbxFrameworkPermanentEnergy, localConfig, mbxOptions);
           const double mbxKcal = MBXEngine::retainedEnergy(terms, input.mbxFlexibleWater);
-          if (!std::isfinite(mbxKcal)) continue;
+          if (!isFiniteDouble(mbxKcal)) continue;
           totalEnergy += mbxKcal * Units::KCalPerMolToEnergy;
         }
         else if (evaluateClassicalEwaldFourier)
@@ -510,7 +529,7 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
           totalEnergy += fourierDiff.potentialEnergy();
         }
 
-        if (!std::isfinite(totalEnergy)) continue;
+        if (!isFiniteDouble(totalEnergy)) continue;
         localMinEnergy = localMinEnergy.has_value() ? std::min(*localMinEnergy, totalEnergy) : totalEnergy;
         logTerms.push_back(-betaBias * totalEnergy);
       }
@@ -570,7 +589,7 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
   accessibleVoxels = 0uz;
   for (std::size_t v = 0; v < totalVoxels; ++v)
   {
-    if (voxelValid[v] && std::isfinite(rawLogRho[v]))
+    if (voxelValid[v] && isFiniteDouble(rawLogRho[v]))
     {
       ++accessibleVoxels;
       maxLogRho = maxLogRho.has_value() ? std::max(*maxLogRho, rawLogRho[v]) : rawLogRho[v];
@@ -588,7 +607,7 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
   {
     for (std::size_t v = 0; v < totalVoxels; ++v)
     {
-      if (voxelValid[v] && std::isfinite(rawLogRho[v]))
+      if (voxelValid[v] && isFiniteDouble(rawLogRho[v]))
       {
         rhoRaw[v] = std::exp(rawLogRho[v] - *maxLogRho);
       }
