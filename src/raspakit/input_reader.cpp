@@ -5119,6 +5119,15 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       if (gpuMinimizationWaterTrimer || gpuPeriodicWater)
         current.mbxMinimizationGPUWaterTrimerCalls = std::make_shared<std::atomic_size_t>(0);
       auto& execution = current.mbxMCAcceleration;
+      if (value.contains("PrintHostGuestTerms"))
+      {
+        if (!value.at("PrintHostGuestTerms").is_boolean())
+          throw std::invalid_argument("PrintHostGuestTerms must be a boolean");
+        const bool enabled = value.at("PrintHostGuestTerms").get<bool>();
+        if (enabled && (!ordinaryMC || !useMBXCalculator || current.forceField.orientationRows.empty()))
+          throw std::invalid_argument("PrintHostGuestTerms requires an oriented MBX Monte Carlo framework");
+        execution.requested.emplace("PrintHostGuestTerms", enabled);
+      }
       if (useMBXCalculator)
       {
         // Derive the Hamiltonian marker only from Systems[]. Never allow a settings file
@@ -8601,6 +8610,10 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
   for (std::size_t i = 0; i < systems.size(); ++i)
   {
     const auto& system = systems[i];
+    if (!system.forceField.orientationRows.empty() &&
+        (!system.usesMBX() || (simulationType != SimulationType::MonteCarlo &&
+                             simulationType != SimulationType::EnergyEvaluation)))
+      throw std::runtime_error("Framework angular terms require MBX MonteCarlo or EnergyEvaluation");
     if (system.usesMBX() && simulationType == SimulationType::Minimization)
       system.validateMBXMinimization();
     else if (system.usesMBX() && simulationType != SimulationType::EnergyEvaluation)
@@ -8960,6 +8973,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "MBXPolarization",
     "MBXMutualInduction",
     "PrintEnergyTerms",
+    "PrintHostGuestTerms",
     "WriteEnergyLog",
     "ComputeZeroLoadingHeatOfAdsorption",
     "ComputeEnergyHistogram",

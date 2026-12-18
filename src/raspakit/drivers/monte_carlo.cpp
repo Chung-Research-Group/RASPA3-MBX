@@ -1330,6 +1330,9 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
   std::chrono::steady_clock::time_point t1, t2;
 
   requireOpenedOutput(outputToFiles, streams.size(), systems.size());
+  if (outputToFiles)
+    for (std::size_t i = 0; i < systems.size(); ++i)
+      systems[i].beginHostGuestLog(i, resumedSegment, resumedSegment ? currentCycle + 1 : 0);
   if (simulationStage == SimulationStage::Production) goto continueProductionStage;
   simulationStage = SimulationStage::Production;
   inductionFraction = {.enabled = inductionFraction.enabled};
@@ -1471,6 +1474,7 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
     {
       if (outputToFiles)
       {
+        system.writeHostGuestLog(currentCycle + 1);
         system.writeSampledPropertiesMC(system_id, currentCycle);
         if (printEvery && (currentCycle + 1uz) % printEvery == 0uz)
           system.writeProductionFrame(system_id, currentCycle + 1uz);

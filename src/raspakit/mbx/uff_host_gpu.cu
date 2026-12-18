@@ -230,6 +230,9 @@ extern "C" int raspa_uff_gpu_energy(int n,const double* xyz,const double* sig,
 
 // Deterministic proposal forces only. The Metropolis endpoint uses full MBX.
 namespace {
+// JointBodies guide-only layout (p0,p1,p2,type,p3,p4) in RASPA internal units.
+// Keep this separate from the four-column endpoint table below.
+constexpr int guidePairStride = 6;
 __global__ void rigidKickKernel(Host h,int nh,int n,const int* t,const double* q,
                                const double* pair,int nt,double el,double* out) {
   const int w=threadIdx.x/32,b=(blockDim.x/32)*blockIdx.x+w;
@@ -241,7 +244,7 @@ __global__ void rigidKickKernel(Host h,int nh,int n,const int* t,const double* q
     const double r2=r.dot(r);
     const bool gg=(j>=nh && b>=nh);
     if(r2>=(gg?196.:100.))continue;
-    const double *a=pair+4*(t[b]*nt+t[j]);
+    const double *a=pair+guidePairStride*(t[b]*nt+t[j]);
     const double ri=1./sqrt(r2);
     double c=0.;
     if(a[3]==3.) {
@@ -250,6 +253,14 @@ __global__ void rigidKickKernel(Host h,int nh,int n,const int* t,const double* q
     } else if(a[3]==1.) {
       const double s=a[1]*a[1]/r2, r6=s*s*s;
       c=24.*a[0]*r6*(2.*r6-1.)/r2;
+    } else if(a[3]==8. || a[3]==15.) {
+      // c = -U'(r)/r. For hydrated-ion-water, p4 < 0 gives a repulsive core.
+      const double inv2=1./r2,inv4=inv2*inv2,inv6=inv4*inv2;
+      if(a[3]==8.)
+        c=(12.*a[0]*inv6-6.*a[1])*inv6*inv2;
+      else
+        c=a[0]*a[1]*exp(-a[1]*(r2*ri))*ri -
+          (4.*a[2]*inv4+6.*a[4]*inv6+12.*a[5]*inv6*inv6)*inv2;
     }
     const double ar=.24*r2*ri;
     c+=el*q[b]*q[j]*(erfc(ar)+1.1283791670955126*ar*exp(-ar*ar))*ri/r2;
@@ -259,14 +270,14 @@ __global__ void rigidKickKernel(Host h,int nh,int n,const int* t,const double* q
   if(threadIdx.x%32==0){out[3*b]=x;out[3*b+1]=y;out[3*b+2]=z;}
 }
 }
-extern "C" int raspa_guest_kick(int nh,int n,const double* xyz,const int* t,const double* q,
+extern "C" int raspa_guest_kick_radial6(int nh,int n,const double* xyz,const int* t,const double* q,
  const double* pair,int nt,double el,const double* box,double* out) noexcept {
  if(n<nh||nh<=0||nt<=0||nt>256)return cudaErrorInvalidValue;
  thread_local std::unique_ptr<Scratch> joint;
  try{
    int device;check(cudaGetDevice(&device));
    if(!joint || joint->device!=device)joint=std::make_unique<Scratch>(device);
-   auto& s=*joint;s.xyz.upload(xyz,3ull*n);s.sig.update(q,n);s.coeff.update(pair,4ull*nt*nt);
+   auto& s=*joint;s.xyz.upload(xyz,3ull*n);s.sig.update(q,n);s.coeff.update(pair,guidePairStride*nt*nt);
    s.ids.update(t,n);s.partials.reserve(3ull*n);
    Host h{s.xyz.ptr,nullptr,nullptr,nullptr,nullptr,nullptr,box[0],box[1],box[2],n,-1};
    rigidKickKernel<<<(n+3)/4,128>>>(h,nh,n,s.ids.ptr,s.sig.ptr,s.coeff.ptr,nt,el,s.partials.ptr);
@@ -360,7 +371,7 @@ struct Buffers {
 } // namespace joint_vv
 }
 
-extern "C" int raspa_uff_joint_verlet(
+extern "C" int raspa_uff_joint_verlet_radial6(
     int nh,int ng,int nstep,double dt,double conv,double mg,double inertia,
     const double* mass,const double* sigma,const double* eps,const unsigned char* skip,
     int terms,const int* ids,const double* coeff,const double* box,
@@ -381,7 +392,7 @@ extern "C" int raspa_uff_joint_verlet(
     u.sig.update(sigma,nh);u.eps.update(eps,nh);u.skip.update(skip,size_t(nh)*nh);
     u.coeff.update(coeff,2ull*terms);u.partials.update(mass,nh);
     u.force.reserve(3ull*nh);
-    g.ids.update(typ,n);g.sig.update(charge,n);g.coeff.update(pair,4ull*nt*nt);
+    g.ids.update(typ,n);g.sig.update(charge,n);g.coeff.update(pair,guidePairStride*nt*nt);
     g.partials.reserve(3ull*n);
     u.xyz.upload(state,count);
     Host host{u.xyz.ptr,u.sig.ptr,u.eps.ptr,u.skip.ptr,u.ids.ptr,u.coeff.ptr,
@@ -482,7 +493,7 @@ __global__ void eval(int nh,const double* xyz,const int* typ,const double* pair,
 } // namespace
 
 // n counts all atoms, with nh host atoms first. pair is a full [nt][nt][4]
-// table in JointBodies order (x,y,z,type). box holds cell then inverseCell,
+// endpoint table (x,y,z,type). box holds cell then inverseCell,
 // each in column order ax,ay,az,bx,by,bz,cx,cy,cz. Only use outputs on rc=0.
 // rc=-1 means unsupported input, -2 means redo on CPU at a numeric boundary.
 extern "C" int raspa_uff_hg_endpoint(int nh,int n,const double* xyz,const int* typ,

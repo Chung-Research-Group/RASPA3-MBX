@@ -56,3 +56,51 @@ Each HMC proposal draws Gaussian momenta. A reversible velocity Verlet guide mov
 The host–guest CUDA endpoint supports unshifted 10 Å Lennard-Jones and Morse interactions at full coupling. Unsupported interactions and ambiguous cutoff cases use CPU evaluation. `MBXFrameworkVerify` enables repeated energy replay tests and writes `uff-perf.csv` in HMC mode. `uff-hmc.csv` records every joint proposal. Local host MC writes `uff-host.csv`. The host frames in `uff-host.xyz` precede each associated guest sweep. The guest restart alone cannot reproduce a moving host.
 
 For a short paired replay, enable `PrintEnergyTerms`, `MBXPerformanceSummary` and `MBXWriteProductionFrames`. Use the same seed, loaded coordinates and force field in two fresh run directories. Only vary the seven HMC switches. Run `python tests/mbx-tests/verify_joint_hmc.py BASE CANDIDATE` to check decisions, energies and saved coordinates. Agreement on one replay tests implementation consistency. It does not establish thermodynamic convergence.
+
+## Per-cycle energy components for the Mg and CO₂ model
+
+Add `"PrintHostGuestTerms": true` to the corresponding object in `Systems` to write
+`output/host_guest_terms.s0.csv` for system zero. For a supported system, omitting the
+option follows `PrintEnergyTerms`. Set it to `false` to disable only this output.
+`PrintEnergyTerms` continues to control the existing accepted-move file.
+
+The component CSV contains one retained state per production cycle, after the joint
+HMC proposals and the guest sweep. Cycle indices start at 1. Keep repeated states,
+including empty pores. Divide by the change in the mean **absolute molecule count**
+when estimating a differential energy. Dividing each sample by its instantaneous
+loading gives a different observable. The columns use kJ per mole of simulation boxes
+and include no kinetic term. Temperature and input pressure use K and Pa.
+
+| Columns (energy names end in `_kJ_mol`) | Contribution |
+| --- | --- |
+| `cycle,N,T_K,P_Pa` | Production cycle, retained CO₂ count, temperature and input pressure |
+| `Mg_Morse` | Mg–O angular Morse energy, including an optional angle-dependent equilibrium distance |
+| `Mg_wall_C,Mg_core_O,Mg_local` | Full radial Mg–C and Mg–O pair terms, plus the separate local Mg–O attraction |
+| `link_r12,link_r6,link_exp` | Signed linker inverse-power repulsion, dispersion and exponential repulsion |
+| `link_radial,link_P2` | Isotropic Gaussian correction and its second Legendre angular contribution |
+| `E2b,E3b,E4b,Edisp,Eelec_perm,Eelec_ind` | MBX terms as returned for the retained state. Electrostatic terms include the coupled field |
+| `U_host,hg_VDW,hg_tail,mbx_tot,U_total` | UFF host, sum of nine framework–guest terms, retained tail, MBX sum and total potential |
+| `hg_residual,mbx_residual,total_residual` | Stored energy minus the sum of the corresponding components |
+
+The first nine components sum to `hg_VDW`. The six MBX components sum to `mbx_tot`.
+Adding these sums to `U_host` and `hg_tail` recovers `U_total`. Count each once.
+The writer stops on a nonfinite residual or a magnitude above 1e-5 kJ/mol of boxes.
+A site assignment, orientational histogram or a separate host-only induction energy
+cannot be inferred from this file.
+
+Use one rigid C,O,O guest with the Mg angular Morse and explicit unshifted Final FF pair
+tables, full coupling and direct pair evaluation. The tested configuration has
+`MBXGPUFrameworkPairDifference`, `MBXGPUCBMCTrialEnergies` and `MBXGPUHMCHostGuest`
+off and no interpolation grids. It retains GPU MBX, host internal energies and joint
+integration. An explicit request rejects incompatible evaluation paths. An inherited
+request skips unsupported aggregate paths with a warning. The observer accumulates
+signed pair contributions during evaluation. It never initiates a coordinate pass for
+a logged sample. On binary continuation of a rigid system it reconstructs the
+diagnostics once. An existing CSV must end at the checkpoint. For a new segment use
+a separate directory and preserve the previous CSV.
+
+For a short Final FF replay use `MBXWriteProductionFrames`, then run
+`python tests/mbx-tests/verify_host_guest_terms.py CANDIDATE --reference BASE`.
+This NumPy check uses a short hexagonal P1 fixture and independently evaluates all nine
+terms on synchronized host and guest frames. The reference must have the same input,
+seed and accepted-move logging. The check also works without a reference.

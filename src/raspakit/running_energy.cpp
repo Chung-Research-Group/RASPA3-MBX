@@ -751,6 +751,7 @@ Archive<std::ifstream> &operator>>(Archive<std::ifstream> &archive, RunningEnerg
                                          location.file_name()));
   }
 
+  e.hostGuest.reset();
   archive >> e.externalFieldVDW;
   archive >> e.frameworkMoleculeVDW;
   archive >> e.moleculeMoleculeVDW;
