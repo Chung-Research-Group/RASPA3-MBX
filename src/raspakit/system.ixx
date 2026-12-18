@@ -2401,7 +2401,7 @@ export struct System
   std::string writeMBXStatus() const;
   void configureEnergyTermsLog(std::string filePath, bool append);
   void flushEnergyTermsLog() const;
-  void beginHostGuestLog(std::size_t systemId, bool resume, std::size_t completed);
+  void beginHostGuestLog(std::size_t systemId, bool resume, std::size_t completed, bool surrogateBlocks = false);
   void writeHostGuestLog(std::size_t cycle) const;
   void writeAcceptedEnergyLog(std::string_view moveType, std::size_t componentId, const RunningEnergy& totalEnergy,
                               std::span<const double> mbxTerms, double energyDifference,

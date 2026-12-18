@@ -1332,7 +1332,13 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
   requireOpenedOutput(outputToFiles, streams.size(), systems.size());
   if (outputToFiles)
     for (std::size_t i = 0; i < systems.size(); ++i)
-      systems[i].beginHostGuestLog(i, resumedSegment, resumedSegment ? currentCycle + 1 : 0);
+    {
+      // (a block in flight at a restart carries the reference it started with)
+      const bool surrogateBlocks = mbxBlockClock.candidate ? !mbxBlockClock.classicalReference
+                                                           : configuredGrandBlockLength(systems[i]) > 0 &&
+                                                                 !systems[i].mbxBlockClassicalReference.value_or(false);
+      systems[i].beginHostGuestLog(i, resumedSegment, resumedSegment ? currentCycle + 1 : 0, surrogateBlocks);
+    }
   if (simulationStage == SimulationStage::Production) goto continueProductionStage;
   simulationStage = SimulationStage::Production;
   inductionFraction = {.enabled = inductionFraction.enabled};
