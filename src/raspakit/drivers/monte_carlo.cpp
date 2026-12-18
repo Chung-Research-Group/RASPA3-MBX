@@ -1342,6 +1342,8 @@ void MonteCarlo::production(std::function<void()> call_back_function, std::size_
                                                                  !systems[i].mbxBlockClassicalReference.value_or(false);
       systems[i].beginHostGuestLog(i, resumedSegment, resumedSegment ? currentCycle + 1 : 0, surrogateBlocks);
     }
+  // The energy-bias maps adapt to a moving host until here. The sampled chain uses fixed proposal rules.
+  for (System& system : systems) system.fixEnergyBiasGridsForProduction();
   if (simulationStage == SimulationStage::Production) goto continueProductionStage;
   simulationStage = SimulationStage::Production;
   inductionFraction = {.enabled = inductionFraction.enabled};

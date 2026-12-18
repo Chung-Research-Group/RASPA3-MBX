@@ -5774,6 +5774,7 @@ Archive<std::ifstream>& System::readArchive(Archive<std::ifstream>& archive, Sys
   s.energyBiasReferenceBox = {};
   s.energyBiasFrameworkMovesSinceRebuild = 0;
   s.energyBiasRebuildCount = 0;
+  s.energyBiasGridsFixed = false;
 
   // Derived quantities: rebuild the aggregated tail-correction counts from the restored atoms, and
   // the temperature-dependent constants of the CBMC growth plans (lookahead-guide tables, base-coupling

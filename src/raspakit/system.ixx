@@ -1028,6 +1028,8 @@ export struct System
   SimulationBox energyBiasReferenceBox{};
   std::size_t energyBiasFrameworkMovesSinceRebuild{0};
   std::size_t energyBiasRebuildCount{0};
+  /// Set at the start of production: the maps then follow the host at every accepted move or not at all.
+  bool energyBiasGridsFixed{false};
 
   [[nodiscard]] bool hasCustomEnergyBiasConfig() const noexcept
   {
@@ -2766,6 +2768,9 @@ export struct System
   void createFrameworkInterpolationGrids(std::ostream& stream);
   void createEnergyBiasGrids(std::ostream& stream, bool verbose = true);
   void maybeRebuildEnergyBiasGridsAfterFrameworkMove();
+  /// Ends the adaptation of the maps to a moving host: one last rebuild from the current host, after which
+  /// 'maybeRebuildEnergyBiasGridsAfterFrameworkMove' rebuilds only with 'EnergyBiasRebuildEvery' 1.
+  void fixEnergyBiasGridsForProduction();
 
   /// The number of blocks the averages of the system are kept in.
   std::size_t numberOfBlocks() const { return averageEnergies.numberOfBlocks; }

@@ -976,6 +976,21 @@ void System::maybeRebuildEnergyBiasGridsAfterFrameworkMove()
 
   ++energyBiasFrameworkMovesSinceRebuild;
   const std::size_t rebuildEvery = energyBiasSettings.rebuildEveryFrameworkMoves.value_or(25uz);
+  // A map rebuilt now and then is a function of an earlier host, not of the current state. Each map by itself
+  // gives an exact insertion and deletion, but which map is in use is then correlated with the guests through the
+  // host they shared, and a choice among exact kernels that depends on the state does not keep the distribution.
+  // During production the map is therefore a function of the current host (rebuilt at every accepted move,
+  // 'EnergyBiasRebuildEvery' 1) or fixed as built at the start of production.
+  if (energyBiasGridsFixed)
+  {
+    if (rebuildEvery == 1uz)
+    {
+      std::ostringstream discard;
+      createEnergyBiasGrids(discard, false);
+      ++energyBiasRebuildCount;
+    }
+    return;
+  }
   bool shouldRebuild = (rebuildEvery > 0uz && energyBiasFrameworkMovesSinceRebuild >= rebuildEvery);
 
   // Also trigger an immediate rebuild if a large structural transition occurred (e.g. gate-opening / linker swing or
@@ -1017,6 +1032,21 @@ void System::maybeRebuildEnergyBiasGridsAfterFrameworkMove()
   }
 
   if (shouldRebuild)
+  {
+    std::ostringstream discard;
+    createEnergyBiasGrids(discard, false);
+    ++energyBiasRebuildCount;
+  }
+}
+
+void System::fixEnergyBiasGridsForProduction()
+{
+  if (energyBiasGridsFixed) return;
+  energyBiasGridsFixed = true;
+  const bool anyActive = std::ranges::any_of(
+      energyBiasGrids, [](const std::optional<EnergyBiasGrid>& g) { return g.has_value() && !g->empty(); });
+  // (a host that moved since the last rebuild: the fixed map starts from the equilibrated host)
+  if (anyActive && framework.has_value() && energyBiasFrameworkMovesSinceRebuild > 0uz)
   {
     std::ostringstream discard;
     createEnergyBiasGrids(discard, false);
