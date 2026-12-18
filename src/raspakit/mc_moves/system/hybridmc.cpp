@@ -240,7 +240,7 @@ std::optional<RunningEnergy> hybridMCMoveWithEngine(RandomNumber& random, System
   if (!overlap && random.uniform() < MC_Moves::boundedExp(-system.beta * deltaH))
   {
     system.mc_moves_statistics.addAccepted(move);
-    if (hasMovableFramework)
+    if (system.framework && system.framework->hasMobileAtoms())
     {
       system.maybeRebuildEnergyBiasGridsAfterFrameworkMove();
     }
