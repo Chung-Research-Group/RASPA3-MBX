@@ -218,7 +218,9 @@ System::System(ForceField forcefield, std::optional<SimulationBox> box, bool has
       averageRotationalTemperature(numberOfBlocks),
       averagePressure(numberOfBlocks),
       averageSimulationBox(numberOfBlocks),
-      interpolationGrids(forceField.pseudoAtoms.size() + 1, std::nullopt)
+      interpolationGrids(forceField.pseudoAtoms.size() + 1, std::nullopt),
+      componentEnergyBiasEnabled(c.size(), std::nullopt),
+      energyBiasGrids(c.size(), std::nullopt)
 {
   // What a system built in code (the Python interface, the tests) can get wrong and the input reader checks for
   // a file. A temperature of zero made beta infinite; the molecule counts were indexed per component whatever
@@ -248,9 +250,10 @@ System::System(ForceField forcefield, std::optional<SimulationBox> box, bool has
       }
     }
   };
-  for (const Component& component : components)
+  for (std::size_t compIdx = 0; compIdx < components.size(); ++compIdx)
   {
-    checkTypes(component.atoms, std::format("component '{}'", component.name));
+    checkTypes(components[compIdx].atoms, std::format("component '{}'", components[compIdx].name));
+    componentEnergyBiasEnabled[compIdx] = components[compIdx].useEnergyBias;
   }
   if (framework.has_value())
   {
@@ -370,11 +373,6 @@ System::System(ForceField forcefield, std::optional<SimulationBox> box, bool has
     {
       throw std::runtime_error(
           "[System]: ComputeZeroLoadingHeatOfAdsorption requires zero initial guest molecules");
-    }
-    if (framework.has_value() && framework->hasMobileAtoms())
-    {
-      throw std::runtime_error(
-          "[System]: ComputeZeroLoadingHeatOfAdsorption currently requires a rigid framework");
     }
     if (mc_moves_probabilities.getProbability(Move::Types::VolumeChange) > 0.0 ||
         mc_moves_probabilities.getProbability(Move::Types::AnisotropicVolumeChange) > 0.0)
@@ -1779,11 +1777,17 @@ void System::validateMBX() const
     throw std::invalid_argument("MBXMinimizationBoundary Cluster is supported only by Minimization");
   if (!mbxAvailable()) throw std::runtime_error("This system requires RASPA built with -DBUILD_MBX=ON");
   if (Units::unitSystem == Units::System::ReducedUnits) throw std::runtime_error("MBX requires physical RASPA units");
-  if ((framework && framework->hasMobileAtoms()) || forceField.computePolarization || !crossLinks.empty() ||
-      !polymerLinks.empty() || !reactions.list.empty() || propertyRadialDistributionFunction)
+  if (forceField.computePolarization || !crossLinks.empty() || !polymerLinks.empty() || !reactions.list.empty() ||
+      propertyRadialDistributionFunction)
     throw std::runtime_error(
-        "MBX requires a fixed host and supplies its own polarization. "
+        "MBX supplies its own polarization. "
         "Reactions, cross-links and force-based RDF sampling are unsupported.");
+  if (framework && framework->hasMobileAtoms())
+  {
+    if (mbxCBMCBlockLength.value_or(0) > 0 || mbxBlockGuestEwald.value_or(false))
+      throw std::runtime_error("MBXCBMCBlockLength and MBXBlockGuestEwald require a rigid framework");
+    if (!mbxPolarizationEnabled()) throw std::runtime_error("MBXPolarization=false requires a rigid framework");
+  }
   // (the overlap screen of the moves is the classical energy of the molecules with each other: without it a
   // molecule reaches the short distances where the polynomials of MBX are not meant to be used)
   if (forceField.omitInterInteractions)
@@ -1792,12 +1796,13 @@ void System::validateMBX() const
   if (!mbxMutualInduction)
   {
     // (a block proposes on the energy without mutual induction and decides on the one with it; hybrid Monte Carlo
-    // follows the gradients of the sampled energy and needs the direct-polarization hooks)
+    // follows the gradients of the sampled energy on rigid/bulk systems, whereas flexible frameworks integrate with
+    // the conservative classical guiding force field and decide on the exact MBX Hamiltonian)
     if (mbxCBMCBlockLength.value_or(0) > 0)
       throw std::runtime_error("'MBXCBMCBlockLength' needs the mutual induction: it is unsupported with "
                                "'MBXMutualInduction' false");
     if (mc_moves_probabilities.getProbability(Move::Types::HybridMC) > 0.0 &&
-        !MBXEngine::gradientsWithoutMutualInduction())
+        !(framework && framework->hasMobileAtoms()) && !MBXEngine::gradientsWithoutMutualInduction())
       throw std::runtime_error(
           "Move 'HybridMC' with 'MBXMutualInduction' false requires direct polarization "
           "gradients from MBX prepared by RASPA");
@@ -1918,7 +1923,7 @@ void System::validateMBXMinimization() const
   if (mbxCacheFrameworkField.value_or(false) || mbxReuseStateEnergy.value_or(false) ||
       mbxReuseFrameworkSiteFields.value_or(false) || mbxBlockGuestEwald.value_or(false) ||
       mbxBlockDuringEquilibration.value_or(false) || mbxDelayedAcceptanceInput.value_or(false) ||
-      mbxMCAcceleration.gpuCO2ESP || computeZeroLoadingHeatOfAdsorption)
+      mbxMCAcceleration.gpuCO2ESP || computeZeroLoadingHeatOfAdsorption || hasCustomEnergyBiasConfig())
     throw std::invalid_argument(
         "MC proposal, scalar cache and surrogate options cannot be used for native MBX minimization");
   for (const auto& [name, enabled] : mbxMCAcceleration.requested)
@@ -2282,9 +2287,6 @@ void System::configureMBX(const std::string& path)
   buffer << input.rdbuf();
   std::string settings = std::move(buffer).str();
   if (!input || !buffer || settings.empty()) throw std::runtime_error("Could not read MBX settings");
-  if (framework && framework->hasMobileAtoms())
-    throw std::runtime_error("Native MD framework groups cannot be combined with MBX. For fixed-cell host MC "
-                             "provide a CIF snapshot and MBXFrameworkTopology instead of FrameworkDefinition.");
   mbxSettingsFilePath = path;
   mbxSettings = mbxSettingsWithOverrides(std::move(settings));
   refreshMBXFrameworkEnergy();
@@ -2292,7 +2294,50 @@ void System::configureMBX(const std::string& path)
 
 void System::refreshMBXFrameworkEnergy()
 {
-  mbxFrameworkPermanentEnergy = framework ? mbx.bareHostEnergy(mbxSettings, mbxHost()) : 0.0;
+  if (!framework)
+  {
+    mbxFrameworkPermanentEnergy = 0.0;
+    mbxFrameworkPermanentEnergyValid = true;
+    mbxFrameworkEnergyHostCell = {};
+    mbxFrameworkEnergyHostXYZ.clear();
+    return;
+  }
+  const MBXEngine::Host currentHost = mbxHost();
+  mbxFrameworkPermanentEnergy = mbx.bareHostEnergy(mbxSettings, currentHost);
+  mbxFrameworkEnergyHostCell = currentHost.cell;
+  mbxFrameworkEnergyHostXYZ = currentHost.xyz;
+  mbxFrameworkPermanentEnergyValid = true;
+}
+
+void System::ensureCurrentMBXFrameworkEnergy(const MBXEngine::Host& currentHost) const
+{
+  if (uffHost)
+  {
+    return;
+  }
+  if (!framework)
+  {
+    mbxFrameworkPermanentEnergy = 0.0;
+    mbxFrameworkPermanentEnergyValid = true;
+    return;
+  }
+  if (mbxFrameworkPermanentEnergyValid && mbxFrameworkEnergyHostCell == currentHost.cell &&
+      mbxFrameworkEnergyHostXYZ == currentHost.xyz)
+  {
+    return;
+  }
+  if (!mbxFrameworkPermanentEnergyValid && !framework->hasMobileAtoms())
+  {
+    // Restored rigid-framework checkpoint: latch current host coordinates without re-evaluating bareHostEnergy.
+    mbxFrameworkEnergyHostCell = currentHost.cell;
+    mbxFrameworkEnergyHostXYZ = currentHost.xyz;
+    mbxFrameworkPermanentEnergyValid = true;
+    return;
+  }
+  mbxFrameworkPermanentEnergy = mbx.bareHostEnergy(mbxSettings, currentHost);
+  mbxFrameworkEnergyHostCell = currentHost.cell;
+  mbxFrameworkEnergyHostXYZ = currentHost.xyz;
+  mbxFrameworkPermanentEnergyValid = true;
 }
 
 MBXEngine::Host System::mbxHost() const
@@ -2731,6 +2776,7 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
           mbx.guestEwaldTrial(mbxConfiguration(spanOfMoleculeAtoms()), next, replacedMolecule, added);
     }
   }
+  ensureCurrentMBXFrameworkEnergy(host);
   const auto result = mbx.energy(mbxSettings, host, mbxFrameworkPermanentEnergy, next, options);
   if (terms) *terms = result;
   return MBXEngine::retainedEnergy(result, mbxFlexibleWater) / Units::EnergyToKCalPerMol;
@@ -3083,10 +3129,12 @@ RunningEnergy System::mbxGradients(std::span<const Atom> moleculeAtoms, std::spa
     throw std::invalid_argument("[MBX]: the gradients require an entry per atom of the molecules");
 
   const MBXEngine::Configuration configuration = mbxConfiguration(moleculeAtoms);
+  const MBXEngine::Host currentHost = mbxHost();
+  ensureCurrentMBXFrameworkEnergy(currentHost);
   std::vector<double> gradients(configuration.xyz.size());
   std::array<double, 9> virial{};
   const MBXEngine::Terms terms =
-      mbx.energyAndGradients(mbxSettings, mbxHost(), mbxFrameworkPermanentEnergy, configuration, gradients, virial,
+      mbx.energyAndGradients(mbxSettings, currentHost, mbxFrameworkPermanentEnergy, configuration, gradients, virial,
                              !mbxMutualInduction, strainDerivative != nullptr, mbxFlexibleWater);
   for (std::size_t i = 0; i < moleculeDynamics.size(); ++i)
   {
@@ -3383,6 +3431,17 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
   const auto guests = spanOfMoleculeAtoms();
   RunningEnergy result;
   if (uffHost) result.frameworkInternal = uffInternalEnergy();
+  if (framework && framework->hasMobileAtoms())
+  {
+    result += Interactions::computeFrameworkIntraMolecularEnergy(forceField, *framework, simulationBox, host);
+    if (forceField.useCharge)
+    {
+      EwaldStructureFactor frameworkOnlyEik{};
+      result += Interactions::computeEwaldFourierEnergy(
+          eik_x, eik_y, eik_z, eik_xy, fixedFrameworkStoredEik, frameworkOnlyEik, forceField, simulationBox, components,
+          numberOfMoleculesPerComponent, std::span<const Atom>{}, netChargeFramework, framework, host);
+    }
+  }
   Interactions::computeExternalFieldEnergy(hasExternalField, forceField, simulationBox, guests, result,
                                            externalFieldInterpolationGrid, overlap);
   bool usedGPU=false,hitHG=false;
@@ -4129,7 +4188,10 @@ std::pair<EnergyStatus, double3x3> System::computeMolecularPressureImpl(bool sym
       entry.CoulombicReal = EnergyDuDlambda(0.0, 0.0);
       entry.CoulombicFourier = EnergyDuDlambda(0.0, 0.0);
     }
-    status.frameworkEnergy = EnergyDuDlambda(uffInternalEnergy(), 0.0);
+    if (!(framework && framework->hasMobileAtoms()))
+    {
+      status.frameworkEnergy = EnergyDuDlambda(uffInternalEnergy(), 0.0);
+    }
     // (the gradients take part in the atomic-to-molecular correction of the rigid molecules below)
     // With a rigid framework no pressure is reported: the gradients and virial of MBX (an evaluation of all its
     // terms with the framework as explicit charges, on the CPU) would be made for nothing at every sample. The
@@ -5129,7 +5191,9 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
   const bool rigidDispTune = mc.gpuRigidWaterDispersionRebuilds || mc.autoTunePressure;
   // The host check schedule cannot be inferred from poll=0 and device convergence off.
   // v35 reserves the v34 payload for polarization OFF. Older readers must reject the new Hamiltonian.
-  const std::uint64_t archiveVersion = !s.mbxPolarizationEnabled()    ? 35
+  // v36 adds optional energy-biased insertion configuration while preserving v24-v35 for all other runs.
+  const std::uint64_t archiveVersion = s.hasCustomEnergyBiasConfig()  ? 36
+                                       : !s.mbxPolarizationEnabled()  ? 35
                                        : mc.gpuInductionBatchedChecks ? 34
                                        : rigidDispTune                ? 33
                                        : waterTrials                  ? 32
@@ -5382,6 +5446,11 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const System
             << mc.gpuWaterDimerWarps << mc.gpuWaterConcurrentPIP;
   if (archiveVersion >= 33) archive << mc.gpuRigidWaterDispersionRebuilds << mc.autoTunePressure;
   if (archiveVersion >= 34) archive << mc.gpuInductionBatchedChecks;
+  if (archiveVersion >= 36)
+  {
+    const bool permanentOnlyMBX = !s.mbxPolarizationEnabled();
+    archive << permanentOnlyMBX << s.energyBiasSettings << s.componentEnergyBiasEnabled;
+  }
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -5607,6 +5676,14 @@ Archive<std::ifstream>& System::readArchive(Archive<std::ifstream>& archive, Sys
   s.interpolationGrids =
       std::vector<std::optional<InterpolationEnergyGrid>>(s.forceField.pseudoAtoms.size() + 1, std::nullopt);
   s.externalFieldInterpolationGrid = std::nullopt;
+  s.energyBiasSettings = {};
+  s.energyBiasInputSpecified = false;
+  s.componentEnergyBiasEnabled.assign(s.components.size(), std::nullopt);
+  s.energyBiasGrids.assign(s.components.size(), std::nullopt);
+  s.energyBiasReferenceFrameworkPositions.clear();
+  s.energyBiasReferenceBox = {};
+  s.energyBiasFrameworkMovesSinceRebuild = 0;
+  s.energyBiasRebuildCount = 0;
 
   // Derived quantities: rebuild the aggregated tail-correction counts from the restored atoms, and
   // the temperature-dependent constants of the CBMC growth plans (lookahead-guide tables, base-coupling
@@ -5649,6 +5726,9 @@ Archive<std::ifstream>& System::readArchive(Archive<std::ifstream>& archive, Sys
   s.computeZeroLoadingHeatOfAdsorption = false;
   s.mbxSettings.clear();
   s.mbxFrameworkPermanentEnergy = 0.0;
+  s.mbxFrameworkPermanentEnergyValid = false;
+  s.mbxFrameworkEnergyHostCell = {};
+  s.mbxFrameworkEnergyHostXYZ.clear();
   s.mbxDelayedAcceptance = true;
   s.mbxMutualInduction = true;
   if (versionNumber >= 3)
@@ -5877,6 +5957,15 @@ Archive<std::ifstream>& System::readArchive(Archive<std::ifstream>& archive, Sys
   if (versionNumber >= 33) archive >> mc.gpuRigidWaterDispersionRebuilds >> mc.autoTunePressure;
   mc.gpuInductionBatchedChecks = false;
   if (versionNumber >= 34) archive >> mc.gpuInductionBatchedChecks;
+  if (versionNumber >= 36)
+  {
+    bool permanentOnlyMBX = false;
+    archive >> permanentOnlyMBX >> s.energyBiasSettings >> s.componentEnergyBiasEnabled;
+    if (permanentOnlyMBX && s.mbxPolarizationEnabled())
+      throw std::runtime_error("Missing permanent-only MBX setting in a version 36 System restart.");
+    if (s.componentEnergyBiasEnabled.size() != s.components.size())
+      s.componentEnergyBiasEnabled.resize(s.components.size(), std::nullopt);
+  }
   if (s.mbxMinimizationCluster && (!forMinimization || !s.usesMBX()))
     throw std::invalid_argument("An isolated MBX cluster checkpoint requires the minimization driver");
   if (versionNumber >= 3)

@@ -240,6 +240,10 @@ std::optional<RunningEnergy> hybridMCMoveWithEngine(RandomNumber& random, System
   if (!overlap && random.uniform() < MC_Moves::boundedExp(-system.beta * deltaH))
   {
     system.mc_moves_statistics.addAccepted(move);
+    if (hasMovableFramework)
+    {
+      system.maybeRebuildEnergyBiasGridsAfterFrameworkMove();
+    }
     // the adaptive HMC step size is a property of the move, not of the system (the MD drivers read 'timeStep')
     system.timeStep = savedTimeStep;
     finalEnergy.translationalKineticEnergy = trajectoryEnergy.translationalKineticEnergy;
@@ -423,12 +427,17 @@ std::optional<RunningEnergy> MC_Moves::hybridMCMove(RandomNumber& random, System
         trialFrameworkDynamics, &system.forceField, groupDataSpan, frameworkGroupDataSpan);
   }
 
-  // With MBX the trajectory follows the sampled energy: the terms the force field keeps, and the gradients of MBX.
+  // With MBX on a rigid framework or bulk box, the trajectory follows the retained classical VDW terms plus MBX
+  // guest gradients. On a flexible framework ('hasMovableFramework'), MBX does not differentiate with respect to
+  // external host charges, so the NVE proposal trajectory uses the full conservative classical force field (exact
+  // action-reaction between framework and guests, bonded + Coulomb + Ewald on mobile linkers), and the Metropolis
+  // acceptance test below decides on the exact MBX + flexible-framework Hamiltonian ('System::computeTotalEnergies').
+  const bool useMBXTrajectoryGradients = system.usesMBX() && !hasMovableFramework;
   const std::optional<ForceField> mbxRetainedForceField =
-      system.usesMBX() ? std::optional<ForceField>(system.mbxRetainedForceField()) : std::nullopt;
+      useMBXTrajectoryGradients ? std::optional<ForceField>(system.mbxRetainedForceField()) : std::nullopt;
   const ForceField& trajectoryForceField = mbxRetainedForceField ? *mbxRetainedForceField : system.forceField;
   Integrators::AdditionalGradients mbxGradients{};
-  if (system.usesMBX())
+  if (useMBXTrajectoryGradients)
   {
     mbxGradients = [&system, move](std::span<const Atom> atoms, std::span<AtomDynamics> dynamics)
     { return MC_Moves::timed(system, move, Move::Timing::MBX, [&] { return system.mbxGradients(atoms, dynamics); }); };
@@ -486,6 +495,11 @@ std::optional<RunningEnergy> MC_Moves::hybridMCMove(RandomNumber& random, System
     savedFrameworkDynamics.assign(frameworkDynamicsData.begin(), frameworkDynamicsData.end());
   }
 
+  const double savedMBXFrameworkPermanentEnergy = system.mbxFrameworkPermanentEnergy;
+  const bool savedMBXFrameworkPermanentEnergyValid = system.mbxFrameworkPermanentEnergyValid;
+  const std::array<double, 9> savedMBXFrameworkHostCell = system.mbxFrameworkEnergyHostCell;
+  const std::vector<double> savedMBXFrameworkHostXYZ = system.mbxFrameworkEnergyHostXYZ;
+
   // the old configuration, structure factors and electric field back into the system
   const auto restoreSavedConfiguration = [&]
   {
@@ -499,6 +513,10 @@ std::optional<RunningEnergy> MC_Moves::hybridMCMove(RandomNumber& random, System
       std::copy(savedFrameworkAtoms.begin(), savedFrameworkAtoms.end(), frameworkAtomData.begin());
       std::copy(savedFrameworkDynamics.begin(), savedFrameworkDynamics.end(), frameworkDynamicsData.begin());
     }
+    system.mbxFrameworkPermanentEnergy = savedMBXFrameworkPermanentEnergy;
+    system.mbxFrameworkPermanentEnergyValid = savedMBXFrameworkPermanentEnergyValid;
+    system.mbxFrameworkEnergyHostCell = savedMBXFrameworkHostCell;
+    system.mbxFrameworkEnergyHostXYZ = savedMBXFrameworkHostXYZ;
     system.storedEik = savedStoredEik;
     if (system.forceField.computePolarization)
     {
@@ -549,6 +567,10 @@ std::optional<RunningEnergy> MC_Moves::hybridMCMove(RandomNumber& random, System
   if (!overlap && random.uniform() < MC_Moves::boundedExp(-system.beta * deltaH))
   {
     system.mc_moves_statistics.addAccepted(move);
+    if (hasMovableFramework)
+    {
+      system.maybeRebuildEnergyBiasGridsAfterFrameworkMove();
+    }
 
     // The stored Ewald structure factors and the electric field already describe the new configuration. The
     // returned energy is the exact one (tail corrections, external field and polarization included); the caller

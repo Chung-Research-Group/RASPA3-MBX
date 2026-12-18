@@ -192,7 +192,13 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::deletionMove(RandomNu
     // factor of a strongly bound ion underflowed to zero before the prefactor could bring it back.
     const double intraCorrection = mbxSingleTest ? 0.0 : system.intraCoulombScalingEnergy(molecule);
     const double acceptanceEnergy = energyDifference.potentialEnergy() - intraCorrection;
-    const double logPhysical = logPreFactor - system.beta * acceptanceEnergy;
+    const EnergyBiasGrid* biasGrid = system.energyBiasGridForComponent(selectedComponent);
+    const std::size_t anchorIdx = component.startingBead < molecule.size() ? component.startingBead : 0uz;
+    const double logPositionalBiasOld =
+        (biasGrid && !molecule.empty())
+            ? biasGrid->logImportanceWeight(molecule[anchorIdx].position, system.simulationBox)
+            : 0.0;
+    const double logPhysical = logPreFactor - system.beta * acceptanceEnergy - logPositionalBiasOld;
     const double Pacc = MC_Moves::biasedAcceptance(logPhysical, 0.0).physical;
     std::size_t oldN = system.numberOfIntegerMoleculesPerComponent[selectedComponent];
 

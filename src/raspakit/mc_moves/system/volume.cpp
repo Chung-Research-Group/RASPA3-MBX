@@ -280,6 +280,7 @@ std::optional<RunningEnergy> MC_Moves::volumeMove(RandomNumber& random, System& 
   {
     // Move accepted: the system already holds the new box, positions, structure factors and electric field.
     system.mc_moves_statistics.addAccepted(move);
+    system.maybeRebuildEnergyBiasGridsAfterFrameworkMove();
     if (system.writeEnergyLog)
     {
       system.writeAcceptedEnergyLog("volume", std::numeric_limits<std::size_t>::max(), newTotalEnergy, logTerms,
@@ -366,6 +367,7 @@ std::optional<RunningEnergy> MC_Moves::anisotropicVolumeMove(RandomNumber& rando
                (pressureWork + (newTotalEnergy.potentialEnergy() - oldTotalEnergy.potentialEnergy())) * system.beta))
   {
     system.mc_moves_statistics.addAccepted(move);
+    system.maybeRebuildEnergyBiasGridsAfterFrameworkMove();
     return volumeEnergyDifference(newTotalEnergy, oldTotalEnergy);
   }
 

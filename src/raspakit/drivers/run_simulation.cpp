@@ -66,6 +66,9 @@ void runSimulation(InputReader& inputReader)
     bool minimizationGPUWater;
     unsigned minimizationWaterTerms;
     bool minimizationLBFGS;
+    EnergyBiasSettings energyBiasSettings;
+    bool energyBiasInputSpecified;
+    std::vector<std::optional<bool>> componentEnergyBiasEnabled;
   };
   std::vector<InputAcceleration> acceleration;
   if (inputReader.restartFromBinary)
@@ -97,7 +100,10 @@ void runSimulation(InputReader& inputReader)
            system.mbxMinimizationGPUWaterTrimerCalls && !system.mbxMinimizationGPUWater,
            system.mbxMinimizationGPUWater,
            system.mbxMinimizationWaterTerms,
-           system.mbxMinimizationLBFGS});
+           system.mbxMinimizationLBFGS,
+           system.energyBiasSettings,
+           system.energyBiasInputSpecified,
+           system.componentEnergyBiasEnabled});
     }
   }
   auto applyInputDevices = [&](std::vector<System>& systems)
@@ -639,6 +645,20 @@ void runSimulation(InputReader& inputReader)
           system.mbxBlockDuringEquilibration = options.blockDuringEquilibration;
         else if (options.blockLength == 0 && system.mbxBlockDuringEquilibration.value_or(false))
           system.mbxBlockDuringEquilibration = false;
+        if (options.energyBiasInputSpecified)
+        {
+          system.energyBiasSettings = options.energyBiasSettings;
+          system.energyBiasInputSpecified = true;
+        }
+        for (std::size_t compIdx = 0;
+             compIdx < std::min(system.componentEnergyBiasEnabled.size(), options.componentEnergyBiasEnabled.size());
+             ++compIdx)
+        {
+          if (options.componentEnergyBiasEnabled[compIdx].has_value())
+          {
+            system.componentEnergyBiasEnabled[compIdx] = options.componentEnergyBiasEnabled[compIdx];
+          }
+        }
       }
       system.cbmcDevice = inputReader.cbmcDevice;
     }

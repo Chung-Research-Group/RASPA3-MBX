@@ -65,6 +65,7 @@ import thermostat;
 import thermobarostat;
 import json;
 import interpolation_energy_grid;
+export import energy_bias_grid;
 import mc_cell_list;
 import spatial_decomposition_settings;
 import cbmc_grow_context;
@@ -144,7 +145,7 @@ export struct System
          bool useGPUPME = false, MBXSettingOverrides mbxSettingOverrides = {}, bool flexibleWater = false,
          bool gpuFlexibleWaterElectrostatics = false, bool forMBXMinimization = false);
 
-  std::uint64_t versionNumber{35};
+  std::uint64_t versionNumber{36};
 
   // Settings are captured when the input is read and carried in binary checkpoints.
   // The CIF snapshot stays fixed during each guest sweep. Framework MC has a separate
@@ -170,7 +171,10 @@ export struct System
   double uffInternalEnergy() const;
   void sampleUFFHost(RandomNumber&,std::size_t,bool);
   std::string mbxSettings{};
-  double mbxFrameworkPermanentEnergy{};  // kcal/mol
+  mutable double mbxFrameworkPermanentEnergy{};  // kcal/mol
+  mutable bool mbxFrameworkPermanentEnergyValid{false};
+  mutable std::array<double, 9> mbxFrameworkEnergyHostCell{};
+  mutable std::vector<double> mbxFrameworkEnergyHostXYZ{};
   std::string mbxSettingsFilePath{};
   std::optional<bool> mbxCacheFrameworkField;
   std::optional<bool> mbxReuseStateEnergy;
@@ -585,6 +589,7 @@ export struct System
   bool writeEnergyLog{false};
   bool computeZeroLoadingHeatOfAdsorption{false};
   void refreshMBXFrameworkEnergy();
+  void ensureCurrentMBXFrameworkEnergy(const MBXEngine::Host& currentHost) const;
   void validateMBXMonteCarloConfiguration(bool transitionMatrixDriver = false) const;
   static bool mbxAvailable() { return MBXEngine::available(); }
   bool usesMBX() const { return !mbxSettings.empty(); }
@@ -645,7 +650,7 @@ export struct System
   [[nodiscard]] bool hasMolecularPressure() const
   {
     return !usesMBX() ||
-           (!(framework && framework->rigid) && (mbxMutualInduction || MBXEngine::gradientsWithoutMutualInduction()));
+           (!framework.has_value() && (mbxMutualInduction || MBXEngine::gradientsWithoutMutualInduction()));
   }
   [[nodiscard]] std::string mbxPressureEstimator() const;
   [[nodiscard]] std::string mbxEffectiveTwoBodyRoute() const;
@@ -1010,6 +1015,41 @@ export struct System
 
   std::vector<std::optional<InterpolationEnergyGrid>> interpolationGrids;
   std::optional<InterpolationEnergyGrid> externalFieldInterpolationGrid;
+
+  EnergyBiasSettings energyBiasSettings{};
+  bool energyBiasInputSpecified{false};
+  std::vector<std::optional<bool>> componentEnergyBiasEnabled{};
+  std::vector<std::optional<EnergyBiasGrid>> energyBiasGrids{};
+  std::vector<double3> energyBiasReferenceFrameworkPositions{};
+  SimulationBox energyBiasReferenceBox{};
+  std::size_t energyBiasFrameworkMovesSinceRebuild{0};
+  std::size_t energyBiasRebuildCount{0};
+
+  [[nodiscard]] bool hasCustomEnergyBiasConfig() const noexcept
+  {
+    if (!energyBiasSettings.isDefault()) return true;
+    return std::ranges::any_of(componentEnergyBiasEnabled,
+                               [](const std::optional<bool>& flag) { return flag.has_value(); });
+  }
+
+  [[nodiscard]] bool componentUsesEnergyBias(std::size_t componentId) const noexcept
+  {
+    if (componentId < componentEnergyBiasEnabled.size() && componentEnergyBiasEnabled[componentId].has_value())
+    {
+      return *componentEnergyBiasEnabled[componentId];
+    }
+    return energyBiasSettings.enabled;
+  }
+
+  [[nodiscard]] const EnergyBiasGrid* energyBiasGridForComponent(std::size_t componentId) const noexcept
+  {
+    if (componentId < energyBiasGrids.size() && energyBiasGrids[componentId].has_value() &&
+        !energyBiasGrids[componentId]->empty())
+    {
+      return &(*energyBiasGrids[componentId]);
+    }
+    return nullptr;
+  }
 
   // Fractional molecules per component are stored in Move::Types enum order, then integer molecules.
   // Regions: SwapCFCMC (GC) -> SwapCBCFCMC (pair) -> PairSwapCFCMC -> PairSwapCBCFCMC -> GroupSwapCFCMC ->
@@ -2573,6 +2613,11 @@ export struct System
   std::pair<Molecule, std::vector<Atom>> equilibratedIdealGasMoleculeRandomInBox(RandomNumber& random,
                                                                                  std::size_t selectedComponent);
 
+  /// Same as 'equilibratedIdealGasMoleculeRandomInBox', but draws the starting-bead position from the component's
+  /// pretabulated EnergyBiasGrid when active, returning {molecule, atoms, logImportanceWeight}.
+  std::tuple<Molecule, std::vector<Atom>, double> equilibratedIdealGasMoleculeBiasedInBox(
+      RandomNumber& random, std::size_t selectedComponent);
+
   /**
    * \brief Samples an ideal-gas (isolated) internal conformation of a flexible molecule.
    *
@@ -2713,6 +2758,8 @@ export struct System
 
   void createExternalFieldInterpolationGrid(std::ostream& stream, std::size_t systemId);
   void createFrameworkInterpolationGrids(std::ostream& stream);
+  void createEnergyBiasGrids(std::ostream& stream, bool verbose = true);
+  void maybeRebuildEnergyBiasGridsAfterFrameworkMove();
 
   /// The number of blocks the averages of the system are kept in.
   std::size_t numberOfBlocks() const { return averageEnergies.numberOfBlocks; }

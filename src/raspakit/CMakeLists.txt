@@ -174,6 +174,12 @@ target_link_libraries(${PROJECT_NAME} PUBLIC structurekit symmetrykit mathkit fo
 find_path(FFTW3_INCLUDE_DIR fftw3.h PATHS /opt/homebrew/include /usr/local/include REQUIRED)
 target_include_directories(${PROJECT_NAME} PRIVATE ${FFTW3_INCLUDE_DIR})
 
+# Energy-bias grid tabulation screens out singular / non-finite probe energies with std::isfinite, which Clang/GCC
+# otherwise fold to 'true' under -ffast-math (-ffinite-math-only).
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
+  set_property(SOURCE energy_bias_grid.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-finite-math-only)
+endif()
+
 # The MBX many-body potentials: the 'mbx_engine' module is the only place that touches MBX. Its implementation
 # (mbx/engine.cpp) includes the MBX headers and calls the library the root CMakeLists.txt provides when BUILD_MBX
 # is set; mbx/unavailable.cpp refuses an MBX calculation otherwise.

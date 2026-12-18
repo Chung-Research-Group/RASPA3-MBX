@@ -16,6 +16,7 @@ import vdwparameters;
 import simulationbox;
 import units;
 import interpolation_energy_grid;
+import energy_bias_grid;
 import interactions_framework_molecule;
 import interactions_framework_molecule_grid;
 import interactions_intermolecular;
@@ -211,6 +212,7 @@ void System::createFrameworkInterpolationGrids(std::ostream& stream)
       std::print(stream,
                  "Framework interpolation grids are not used with 'ComputePolarization': the framework-molecule\n"
                  "interaction is evaluated pairwise together with the electric field.\n\n");
+      createEnergyBiasGrids(stream);
       return;
     }
 
@@ -224,6 +226,7 @@ void System::createFrameworkInterpolationGrids(std::ostream& stream)
                  "Framework interpolation grids are not used with the charge method '{}': the grids hold the real-space\n"
                  "Ewald term, and the framework-molecule interaction is evaluated pairwise.\n\n",
                  ForceField::chargeMethodName(forceField.chargeMethod));
+      createEnergyBiasGrids(stream);
       return;
     }
 
@@ -889,5 +892,134 @@ void System::createFrameworkInterpolationGrids(std::ostream& stream)
       std::print(stream, "\n");
       std::flush(stream);
     }
+  }
+
+  createEnergyBiasGrids(stream);
+}
+
+void System::createEnergyBiasGrids(std::ostream& stream, bool verbose)
+{
+  energyBiasGrids.assign(components.size(), std::nullopt);
+  energyBiasReferenceFrameworkPositions.clear();
+  energyBiasFrameworkMovesSinceRebuild = 0uz;
+
+  bool anyRequested = false;
+  for (std::size_t compId = 0; compId < components.size(); ++compId)
+  {
+    if (componentUsesEnergyBias(compId))
+    {
+      anyRequested = true;
+      break;
+    }
+  }
+  if (!anyRequested) return;
+
+  if (!framework.has_value())
+  {
+    throw std::runtime_error("[EnergyBiasGrid]: 'UseEnergyBias' requires a Framework system");
+  }
+
+  const std::span<const Atom> fwAtoms = spanOfFrameworkAtoms();
+  if (usesMBX())
+  {
+    ensureCurrentMBXFrameworkEnergy(mbxHost());
+  }
+
+  const MCCellList& fwCells = frameworkCellList();
+  const MCCellList* activeFwCellList = (fwCells.enabled && fwCells.valid) ? &fwCells : nullptr;
+  for (std::size_t compId = 0; compId < components.size(); ++compId)
+  {
+    if (!componentUsesEnergyBias(compId)) continue;
+    if (components[compId].atoms.empty()) continue;
+
+    EnergyBiasGrid grid{};
+    grid.build(stream, EnergyBiasGrid::BuildInput{.hasExternalField = hasExternalField,
+                                                  .forceField = forceField,
+                                                  .superCellBox = simulationBox,
+                                                  .framework = framework.value(),
+                                                  .frameworkAtoms = fwAtoms,
+                                                  .frameworkCellList = activeFwCellList,
+                                                  .interpolationGrids = interpolationGrids,
+                                                  .externalFieldInterpolationGrid = externalFieldInterpolationGrid,
+                                                  .allComponents = components,
+                                                  .componentId = compId,
+                                                  .netChargeFramework = netChargeFramework,
+                                                  .beta = beta,
+                                                  .usesMBX = usesMBX(),
+                                                  .mbxFlexibleWater = mbxFlexibleWater,
+                                                  .mbxSettings = mbxSettings,
+                                                  .mbxFrameworkPermanentEnergy = mbxFrameworkPermanentEnergy,
+                                                  .settings = energyBiasSettings,
+                                                  .hasDynamicFramework = static_cast<bool>(uffHost),
+                                                  .verbose = verbose});
+    energyBiasGrids[compId] = std::move(grid);
+  }
+
+  energyBiasReferenceBox = simulationBox;
+  energyBiasReferenceFrameworkPositions.resize(fwAtoms.size());
+  for (std::size_t i = 0; i < fwAtoms.size(); ++i)
+  {
+    energyBiasReferenceFrameworkPositions[i] = fwAtoms[i].position;
+  }
+
+  if (verbose)
+  {
+    std::flush(stream);
+  }
+}
+
+void System::maybeRebuildEnergyBiasGridsAfterFrameworkMove()
+{
+  const bool anyActive = std::ranges::any_of(
+      energyBiasGrids, [](const std::optional<EnergyBiasGrid>& g) { return g.has_value() && !g->empty(); });
+  if (!anyActive || !framework.has_value()) return;
+
+  ++energyBiasFrameworkMovesSinceRebuild;
+  const std::size_t rebuildEvery = energyBiasSettings.rebuildEveryFrameworkMoves.value_or(25uz);
+  bool shouldRebuild = (rebuildEvery > 0uz && energyBiasFrameworkMovesSinceRebuild >= rebuildEvery);
+
+  // Also trigger an immediate rebuild if a large structural transition occurred (e.g. gate-opening / linker swing or
+  // >= 5% volume change), unless both periodic and drift rebuilds were explicitly disabled.
+  if (!shouldRebuild && energyBiasReferenceBox.volume > 0.0)
+  {
+    const double relVolDiff =
+        std::abs(simulationBox.volume - energyBiasReferenceBox.volume) / energyBiasReferenceBox.volume;
+    if (rebuildEvery > 0uz && relVolDiff >= 0.05)
+    {
+      shouldRebuild = true;
+    }
+  }
+
+  if (!shouldRebuild && energyBiasSettings.rebuildRMSDrift > 0.0 && (framework->hasMobileAtoms() || uffHost))
+  {
+    const std::span<const Atom> fwAtoms = spanOfFrameworkAtoms();
+    if (fwAtoms.size() == energyBiasReferenceFrameworkPositions.size() && !fwAtoms.empty())
+    {
+      double sumSq = 0.0;
+      std::size_t mobileCount = 0uz;
+      const std::size_t fixedCount = uffHost ? 0uz : framework->numberOfFixedAtoms();
+      for (std::size_t i = fixedCount; i < fwAtoms.size(); ++i)
+      {
+        const double3 dr = simulationBox.applyPeriodicBoundaryConditions(fwAtoms[i].position -
+                                                                         energyBiasReferenceFrameworkPositions[i]);
+        sumSq += double3::dot(dr, dr);
+        ++mobileCount;
+      }
+      if (mobileCount > 0uz)
+      {
+        const double rmsDrift = std::sqrt(sumSq / static_cast<double>(mobileCount));
+        if (rmsDrift >= energyBiasSettings.rebuildRMSDrift)
+        {
+          shouldRebuild = true;
+        }
+      }
+    }
+  }
+
+  if (shouldRebuild)
+  {
+    std::ostringstream discard;
+    createEnergyBiasGrids(discard, false);
+    ++energyBiasRebuildCount;
   }
 }

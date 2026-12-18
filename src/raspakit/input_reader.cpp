@@ -2886,6 +2886,20 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
                       jsonNumberOfBlocks, jsonNumberOfLambdaBins, move_probabilities[i]);
       }
 
+      if (item.contains("UseEnergyBias"))
+      {
+        if (!item["UseEnergyBias"].is_boolean())
+        {
+          throw std::runtime_error(std::format("[Input reader]: 'UseEnergyBias' of component '{}' must be a boolean\n",
+                                               jsonComponents[0][componentId].name));
+        }
+        const bool compEnergyBias = item["UseEnergyBias"].get<bool>();
+        for (std::size_t i = 0; i != jsonNumberOfSystems; ++i)
+        {
+          jsonComponents[i][componentId].useEnergyBias = compEnergyBias;
+        }
+      }
+
       if (item.contains("StartingBead") && item["StartingBead"].is_number_integer())
       {
         std::size_t n = nonNegativeInteger(item, "StartingBead");
@@ -4378,6 +4392,179 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
         }
         computeZeroLoadingHeatOfAdsorption = value["ComputeZeroLoadingHeatOfAdsorption"].get<bool>();
       }
+
+      EnergyBiasSettings parsedEnergyBias{};
+      bool energyBiasSpecified = false;
+      if (value.contains("UseEnergyBias"))
+      {
+        if (!value["UseEnergyBias"].is_boolean())
+        {
+          throw std::runtime_error("[Input reader]: 'UseEnergyBias' must be a boolean");
+        }
+        parsedEnergyBias.enabled = value["UseEnergyBias"].get<bool>();
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasMode"))
+      {
+        if (!value["EnergyBiasMode"].is_string())
+        {
+          throw std::runtime_error(
+              "[Input reader]: 'EnergyBiasMode' must be a string ('Auto', 'Classical', 'MBX', or 'MBXFull')");
+        }
+        const std::string modeStr = value["EnergyBiasMode"].get<std::string>();
+        if (caseInSensStringCompare(modeStr, "Auto"))
+        {
+          parsedEnergyBias.mode = EnergyBiasMode::Auto;
+        }
+        else if (caseInSensStringCompare(modeStr, "Classical"))
+        {
+          parsedEnergyBias.mode = EnergyBiasMode::Classical;
+        }
+        else if (caseInSensStringCompare(modeStr, "MBX") || caseInSensStringCompare(modeStr, "MBXDirectPolarization") ||
+                 caseInSensStringCompare(modeStr, "DirectPolarization"))
+        {
+          parsedEnergyBias.mode = EnergyBiasMode::MBXDirectPolarization;
+        }
+        else if (caseInSensStringCompare(modeStr, "MBXFull"))
+        {
+          parsedEnergyBias.mode = EnergyBiasMode::MBXFull;
+        }
+        else
+        {
+          throw std::runtime_error(std::format(
+              "[Input reader]: unknown 'EnergyBiasMode' '{}'; expected 'Auto', 'Classical', 'MBX', or 'MBXFull'",
+              modeStr));
+        }
+        if (!useMBXCalculator && (parsedEnergyBias.mode == EnergyBiasMode::MBXDirectPolarization ||
+                                  parsedEnergyBias.mode == EnergyBiasMode::MBXFull))
+        {
+          throw std::runtime_error(
+              std::format("[Input reader]: 'EnergyBiasMode' '{}' requires 'UseMBX: true' in Systems[]", modeStr));
+        }
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasSpacing"))
+      {
+        if (!value["EnergyBiasSpacing"].is_number())
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasSpacing' must be a positive number [Angstrom]");
+        }
+        const double ebSpacing = value["EnergyBiasSpacing"].get<double>();
+        if (!isFiniteValue(ebSpacing) || !(ebSpacing > 0.0))
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasSpacing' must be positive and finite");
+        }
+        parsedEnergyBias.spacing = ebSpacing;
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasGridSize"))
+      {
+        if (!value["EnergyBiasGridSize"].is_array() || value["EnergyBiasGridSize"].size() != 3)
+        {
+          throw std::runtime_error(
+              "[Input reader]: 'EnergyBiasGridSize' must be an array of 3 positive integers [Nx, Ny, Nz]");
+        }
+        uint3 ebGridSize{};
+        for (int ebAxis = 0; ebAxis < 3; ++ebAxis)
+        {
+          if (!value["EnergyBiasGridSize"][static_cast<std::size_t>(ebAxis)].is_number_integer())
+          {
+            throw std::runtime_error("[Input reader]: 'EnergyBiasGridSize' entries must be positive integers");
+          }
+          const std::int64_t ebGridDim =
+              value["EnergyBiasGridSize"][static_cast<std::size_t>(ebAxis)].get<std::int64_t>();
+          if (ebGridDim < 1)
+          {
+            throw std::runtime_error("[Input reader]: 'EnergyBiasGridSize' entries must be at least 1");
+          }
+          ebGridSize[ebAxis] = static_cast<std::size_t>(ebGridDim);
+        }
+        parsedEnergyBias.gridSize = ebGridSize;
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasOrientations"))
+      {
+        if (!value["EnergyBiasOrientations"].is_number_integer())
+        {
+          throw std::runtime_error(
+              "[Input reader]: 'EnergyBiasOrientations' must be a non-negative integer (0 = auto)");
+        }
+        const std::int64_t nOrient = value["EnergyBiasOrientations"].get<std::int64_t>();
+        if (nOrient < 0)
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasOrientations' must be non-negative");
+        }
+        parsedEnergyBias.numberOfOrientations = static_cast<std::size_t>(nOrient);
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasTempering"))
+      {
+        if (!value["EnergyBiasTempering"].is_number())
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasTempering' must be a number in (0, 1]");
+        }
+        const double tempScale = value["EnergyBiasTempering"].get<double>();
+        if (!isFiniteValue(tempScale) || !(tempScale > 0.0) || tempScale > 1.0)
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasTempering' must lie in (0, 1]");
+        }
+        parsedEnergyBias.tempering = tempScale;
+        parsedEnergyBias.temperingSpecified = true;
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasFloor"))
+      {
+        if (!value["EnergyBiasFloor"].is_number())
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasFloor' must be a number in (0, 1]");
+        }
+        const double floorVal = value["EnergyBiasFloor"].get<double>();
+        if (!isFiniteValue(floorVal) || !(floorVal > 0.0) || floorVal > 1.0)
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasFloor' must lie in (0, 1]");
+        }
+        parsedEnergyBias.floorFraction = floorVal;
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasEnvelope"))
+      {
+        if (!value["EnergyBiasEnvelope"].is_boolean())
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasEnvelope' must be a boolean");
+        }
+        parsedEnergyBias.boundaryEnvelope = value["EnergyBiasEnvelope"].get<bool>();
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasRebuildEvery"))
+      {
+        if (!value["EnergyBiasRebuildEvery"].is_number_integer())
+        {
+          throw std::runtime_error(
+              "[Input reader]: 'EnergyBiasRebuildEvery' must be a non-negative integer (0 = static initial grid)");
+        }
+        const std::int64_t ebRebuildEvery = value["EnergyBiasRebuildEvery"].get<std::int64_t>();
+        if (ebRebuildEvery < 0)
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasRebuildEvery' must be non-negative");
+        }
+        parsedEnergyBias.rebuildEveryFrameworkMoves = static_cast<std::size_t>(ebRebuildEvery);
+        energyBiasSpecified = true;
+      }
+      if (value.contains("EnergyBiasRebuildDrift"))
+      {
+        if (!value["EnergyBiasRebuildDrift"].is_number())
+        {
+          throw std::runtime_error(
+              "[Input reader]: 'EnergyBiasRebuildDrift' must be a non-negative number [Angstrom] (0 = disabled)");
+        }
+        const double ebRebuildDrift = value["EnergyBiasRebuildDrift"].get<double>();
+        if (!isFiniteValue(ebRebuildDrift) || ebRebuildDrift < 0.0)
+        {
+          throw std::runtime_error("[Input reader]: 'EnergyBiasRebuildDrift' must be non-negative and finite");
+        }
+        parsedEnergyBias.rebuildRMSDrift = ebRebuildDrift;
+        energyBiasSpecified = true;
+      }
       if (value.contains("MBXSettingsFile") && !value["MBXSettingsFile"].is_string())
       {
         throw std::runtime_error("[Input reader]: 'MBXSettingsFile' must be a string path");
@@ -5111,6 +5298,12 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
             std::format("[Input reader]: system key 'Type' must have value 'Box' or 'Framework'\n"));
       }
       System& current = systems[systemId];
+      current.energyBiasSettings = parsedEnergyBias;
+      current.energyBiasInputSpecified = energyBiasSpecified;
+      if (current.hasCustomEnergyBiasConfig() && simulationType == SimulationType::Minimization)
+      {
+        throw std::invalid_argument("[Input reader]: Energy-bias insertion options cannot be used with Minimization");
+      }
       current.mbxMinimizationLBFGS = useLBFGS;
       current.mbxMinimizationGPUWater = gpuPeriodicWater;
       current.mbxMinimizationWaterTerms = gpuWaterTerms;
@@ -8962,6 +9155,16 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::system
     "PrintEnergyTerms",
     "WriteEnergyLog",
     "ComputeZeroLoadingHeatOfAdsorption",
+    "UseEnergyBias",
+    "EnergyBiasMode",
+    "EnergyBiasSpacing",
+    "EnergyBiasGridSize",
+    "EnergyBiasOrientations",
+    "EnergyBiasTempering",
+    "EnergyBiasFloor",
+    "EnergyBiasEnvelope",
+    "EnergyBiasRebuildEvery",
+    "EnergyBiasRebuildDrift",
     "ComputeEnergyHistogram",
     "SampleEnergyHistogramEvery",
     "WriteEnergyHistogramEvery",
@@ -9120,6 +9323,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::compon
     "WidomProbability",
     "CFCMC_WidomProbability",
     "CFCMC_CBMC_WidomProbability",
+    "UseEnergyBias",
     "CreateNumberOfMolecules",
     "StartingBead",
     "FugacityCoefficient",

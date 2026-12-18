@@ -49,9 +49,10 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::insertionMove(RandomN
   // Update swap insertion move counts.
   component.mc_moves_statistics.addTrial(move, 0);
 
-  // Generate a trial molecule with a random position inside the simulation box.
-  std::pair<Molecule, std::vector<Atom>> trialMolecule =
-      system.equilibratedIdealGasMoleculeRandomInBox(random, selectedComponent);
+  // Generate a trial molecule inside the simulation box (drawn from the energy-bias grid when enabled).
+  auto [placedMolecule, placedAtoms, logPositionalBias] =
+      system.equilibratedIdealGasMoleculeBiasedInBox(random, selectedComponent);
+  std::pair<Molecule, std::vector<Atom>> trialMolecule{std::move(placedMolecule), std::move(placedAtoms)};
 
   std::vector<double3> electricFieldMoleculeNew(trialMolecule.second.size());
   std::vector<double3> electricFieldNeighborDelta;
@@ -199,7 +200,8 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::insertionMove(RandomN
   // factor of a strongly bound ion overflowed on its own, and a prefactor of zero times that is not a number.
   const double intraCorrection = mbxSingleTest ? 0.0 : system.intraCoulombScalingEnergy(trialMolecule.second);
   const double acceptanceEnergy = energyDifference.potentialEnergy() + intraCorrection;
-  double Pacc = MC_Moves::biasedAcceptance(preFactor, -system.beta * acceptanceEnergy, 0.0).physical;
+  double Pacc =
+      MC_Moves::biasedAcceptance(preFactor, -system.beta * acceptanceEnergy + logPositionalBias, 0.0).physical;
   std::size_t oldN = system.numberOfIntegerMoleculesPerComponent[selectedComponent];
 
   // Calculate acceptance probability and bias from the transition matrix.
