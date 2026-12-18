@@ -563,8 +563,10 @@ export struct RunningEnergy
   // The disengaged case allocates no heap storage and performs no component arithmetic.
   enum HGIndex : std::size_t
   {
-    MgWall, MgCore, LinkR12, LinkR6, LinkExp, MgMorse, MgLocal, LinkRadial, LinkP2,
-    MBX2, MBX3, MBX4, MBXDisp, MBXPerm, MBXInd, HGCount
+    XWall, XCore, LinkR12, LinkR6, LinkExp, XMorse, XLocal, LinkRadial, LinkP2,
+    MBX2, MBX3, MBX4, MBXDisp, MBXPerm, MBXInd,
+    // Projections of the two MBX terms above. Never add them to either energy sum.
+    HGPerm, IndHostField, IndSolver, MissingFields, HGCount
   };
   using HGValues = std::array<double, HGCount>;
   std::optional<HGValues> hostGuest{};

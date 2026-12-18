@@ -18,6 +18,7 @@ import stringutils;
 import int3;
 import uint3;
 import double3;
+import skelement;
 import double3x3;
 import double3x3x3;
 import simd_quatd;
@@ -2155,7 +2156,7 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
     if (log)
     {
       auto& v = result.hostGuestValues();
-      for (std::size_t i = RunningEnergy::MgMorse; i <= RunningEnergy::LinkP2; ++i) v[i] -= removed[i];
+      for (std::size_t i = RunningEnergy::XMorse; i <= RunningEnergy::LinkP2; ++i) v[i] -= removed[i];
     }
     result.frameworkMoleculeVDW += delta;
     if (const char* trace = std::getenv("RASPA_VERIFY_ORIENTATION"); trace && std::string_view(trace)=="1")
@@ -2191,6 +2192,8 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   // another rejected proposal or pressure probe. The live atoms here still represent the parent.
   auto& diagnostics = mbx.statistics;
   auto& sink = energyTermsLogSink;
+  MBXEngine::FieldSplit split;
+  auto* splitOutput = result.hostGuest ? &split : nullptr;
   std::array<double, 7> loggedTerms{};
   if (result.hostGuest && !terms) terms = &loggedTerms;
   const auto recordMBXDifference = [&] {
@@ -2201,6 +2204,7 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
       const auto k = RunningEnergy::MBX2 + i - 1;
       (*result.hostGuest)[k] = (*terms)[i] / Units::EnergyToKCalPerMol - (*runningEnergies.hostGuest)[k];
     }
+    recordFieldComponents(*result.hostGuest, split, &*runningEnergies.hostGuest);
   };
   const auto trace = [&](std::size_t previousSamples, std::size_t previousSolves)
   {
@@ -2307,7 +2311,8 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
     try
     {
       window.pending =
-          mbxEnergyPrepared(component, replacedMolecule, trial, terms, false, &window.host, &window.kept, &moveKey);
+          mbxEnergyPrepared(component, replacedMolecule, trial, terms, false, &window.host, &window.kept, &moveKey,
+                            splitOutput);
     }
     catch (...)
     {
@@ -2328,7 +2333,8 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   const auto previousSamples = diagnostics.espEnergy.samples;
   const auto previousPairs = diagnostics.espDeltaU.samples;
   const auto previousSolves = diagnostics.experimentalPCGSolves;
-  result.mbxEnergy = mbxEnergy(component, replacedMolecule, trial, terms) - oldMBXEnergy;
+  result.mbxEnergy = mbxEnergyPrepared(component, replacedMolecule, trial, terms, false, nullptr, nullptr,
+                                       nullptr, splitOutput) - oldMBXEnergy;
   recordMBXDifference();
   if (mbxMCAcceleration.espValidationEvery) checkTrial(previousSamples, oldMBXEnergy);
   trace(previousPairs, previousSolves);
@@ -2600,7 +2606,6 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
 double System::mbxEnergy(std::size_t component, std::optional<std::size_t> replacedMolecule,
                          std::span<const Atom> trial, std::array<double, 7>* terms, bool directPolarizationOnly) const
 {
-  Raspa27Scope p27_mbx_call("mbx_call");
   return mbxEnergyPrepared(component, replacedMolecule, trial, terms, directPolarizationOnly, nullptr, nullptr);
 }
 
@@ -2696,9 +2701,12 @@ MBXEngine::Options System::mbxScalarOptions(bool directPolarizationOnly) const
 double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_t> replacedMolecule,
                                  std::span<const Atom> trial, std::array<double, 7>* terms, bool directPolarizationOnly,
                                  const MBXEngine::Host* preparedHost, const MBXEngine::Configuration* prepared,
-                                 const MBXWarmKey* warm) const
+                                 const MBXWarmKey* warm, MBXEngine::FieldSplit* split) const
 {
+  std::optional<Raspa27Scope> call;
+  if (!prepared) call.emplace("mbx_call");
   auto options = mbxScalarOptions(directPolarizationOnly);
+  options.fieldSplit = split;
   std::optional<MBXEngine::Host> freshHost;
   std::optional<MBXEngine::Configuration> freshConfiguration;
   const auto& host = preparedHost ? *preparedHost : freshHost.emplace(mbxHost());
@@ -3491,10 +3499,16 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
                                                 forceField, simulationBox, components, numberOfMoleculesPerComponent,
                                                 guests, netChargeFramework, framework, host);
   std::array<double, 7> terms{};
-  result.mbxEnergy = mbxEnergy(0, {}, {}, mbxEnergyTerms.empty() && !result.hostGuest ? nullptr : &terms);
+  MBXEngine::FieldSplit split;
+  auto* logged = mbxEnergyTerms.empty() && !result.hostGuest ? nullptr : &terms;
+  result.mbxEnergy = mbxEnergyPrepared(0, {}, {}, logged, false, nullptr, nullptr, nullptr,
+                                       result.hostGuest ? &split : nullptr);
   if (result.hostGuest)
+  {
     for (std::size_t i = 1; i < terms.size(); ++i)
       (*result.hostGuest)[RunningEnergy::MBX2 + i - 1] = terms[i] / Units::EnergyToKCalPerMol;
+    recordFieldComponents(*result.hostGuest, split);
+  }
   if (!mbxEnergyTerms.empty()) std::ranges::copy(terms, mbxEnergyTerms.begin());
   return result;
 }

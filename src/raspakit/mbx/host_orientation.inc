@@ -50,8 +50,8 @@ double frameworkOrientation(const ForceField& ff, const SimulationBox& box, std:
         {
           const auto d = box.applyPeriodicBoundaryConditions(site.position-gas[i+k].position);
           const auto b = k==1 ? co1 : co2;
-          auto term = angular(d, b, *t.morse, parts ? &(*parts)[RunningEnergy::MgMorse] : nullptr,
-                              parts ? &(*parts)[RunningEnergy::MgLocal] : nullptr);
+          auto term = angular(d, b, *t.morse, parts ? &(*parts)[RunningEnergy::XMorse] : nullptr,
+                              parts ? &(*parts)[RunningEnergy::XLocal] : nullptr);
           energy += term.energy;
           if (strain)
           {

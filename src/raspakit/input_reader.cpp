@@ -5124,7 +5124,8 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
         if (!value.at("PrintHostGuestTerms").is_boolean())
           throw std::invalid_argument("PrintHostGuestTerms must be a boolean");
         const bool enabled = value.at("PrintHostGuestTerms").get<bool>();
-        if (enabled && (!ordinaryMC || !useMBXCalculator || current.forceField.orientationRows.empty()))
+        if (enabled && (!ordinaryMC || !useMBXCalculator) &&
+            std::ranges::any_of(current.forceField.orientationRows, [](const auto& row) { return row.angular; }))
           throw std::invalid_argument("PrintHostGuestTerms requires an oriented MBX Monte Carlo framework");
         execution.requested.emplace("PrintHostGuestTerms", enabled);
       }
