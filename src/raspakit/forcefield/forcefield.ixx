@@ -88,7 +88,17 @@ export struct ForceField
     RectangleZ = 16
   };
 
-  std::uint64_t versionNumber{1};  ///< Version number of the force field format.
+  // Rows address (host, central guest site, equivalent terminal guest sites).
+  // Coefficients are in internal energy units. Empty tables switch off this correction.
+  struct OrientationRow
+  {
+    std::size_t host{}, center{}, terminal{};
+    bool angular{};
+    std::array<double, 13> p{};  // [10..12] optional dr0, cos(theta_c), width in cosine
+    bool operator==(const OrientationRow&) const = default;
+  };
+  std::vector<OrientationRow> orientationRows{};
+  std::uint64_t versionNumber{3};  ///< Version number of the force field format.
 
   std::vector<VDWParameters>
       data{};  ///< Interaction parameters between pseudo-atoms; size is numberOfPseudoAtoms squared.

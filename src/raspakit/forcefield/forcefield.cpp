@@ -486,6 +486,68 @@ ForceField::ForceField(std::string filePath)
     }
   }
 
+  // Anisotropic terms belong to the whole trial molecule. Do not put
+  // them in the radial pair table or in the classical CBMC weights.
+  for (bool angular : {true, false})
+  {
+    const char* key = angular ? "FrameworkMoleculeAngularMorse" : "FrameworkMoleculeOrientation";
+    if (!parsed_data.contains(key)) continue;
+    const auto& section = parsed_data.at(key);
+    if (!section.is_object()) throw std::runtime_error(std::format("{} requires an object", key));
+    for (const auto& [field, ignored] : section.items())
+      if (field != "Enabled" && field != "Terms")
+        throw std::runtime_error(std::format("{} unknown field {}", key, field));
+    if (!section.value("Enabled", true)) continue;
+    const auto& terms = section.at("Terms");
+    if (!terms.is_array() || terms.empty()) throw std::runtime_error(std::format("{} needs Terms", key));
+    for (const auto& item : terms)
+    {
+      const auto& names = item.at("names");
+      const auto& params = item.at("parameters");
+      if (!names.is_array() || names.size() != 3 || !params.is_array() || (angular ? (params.size()!=10 && params.size()!=13) : params.size()!=5))
+        throw std::runtime_error(std::format("Invalid {} row", key));
+      auto type = [&](std::size_t i) {
+        const auto name = names.at(i).get<std::string>();
+        auto found = findPseudoAtom(name);
+        if (!found) throw std::runtime_error(std::format("{} unknown type {}", key, name));
+        return *found;
+      };
+      OrientationRow row{type(0), type(1), type(2), angular, {}};
+      auto& p = row.p;
+      for (std::size_t i = 0; i < params.size(); ++i)
+      {
+        if (!params.at(i).is_number()) throw std::runtime_error("Non-numeric orientation parameter");
+        p[i] = params.at(i).get<double>();
+        if (!isFiniteValue(p[i])) throw std::runtime_error("Nonfinite orientation parameter");
+      }
+      // If supplied, the optional shift only changes the angular Morse radius.
+      const bool useShift = item.value("AngleDependentR0", angular && params.size()==13);
+      if (item.contains("AngleDependentR0") && !angular)
+        throw std::runtime_error("AngleDependentR0 is only supported on angular Morse terms");
+      if (useShift && params.size()!=13)
+        throw std::runtime_error("AngleDependentR0 requires dr0 [A], center cosine and width in cosine");
+      if (angular && params.size()==13)
+      {
+        if (!(std::abs(p[11])<=1 && p[12]>0 && isFiniteValue(1.0/p[12]) &&
+              p[2]+p[10]>0 && p[2]+p[10]<p[9] && p[2]<p[9]))
+          throw std::runtime_error("Invalid angular Morse shift, cosine center or width");
+        if (!useShift || p[10]==0) p[10]=p[11]=p[12]=0.0;
+      }
+      if (row.center == row.terminal || (angular ?
+          !(p[0]>=0 && p[1]>0 && p[2]>0 && p[3]>=0 && std::abs(p[4])<=1 &&
+            p[6]>=0 && p[7]>=0 && p[8]>=0 && p[9]>0) :
+          !(p[0]>0 && p[1]>0 && p[4]>0)))
+        throw std::runtime_error(std::format("{} invalid type, length or shape", key));
+      p[angular ? 0 : 2] *= Units::KelvinToEnergy;
+      p[angular ? 5 : 3] *= Units::KelvinToEnergy;
+      for (const auto& prev : orientationRows)
+        if (prev.host == row.host && prev.center == row.center && prev.terminal == row.terminal &&
+            prev.angular == angular && (angular || (prev.p[0] == p[0] && prev.p[1] == p[1])))
+          throw std::runtime_error(std::format("Duplicate {} basis for {}", key, names.dump()));
+      orientationRows.push_back(row);
+    }
+  }
+
   const std::string chargeMethodString = parsed_data.value("ChargeMethod", "Ewald");
   if (caseInSensStringCompare(chargeMethodString, "None"))
   {
@@ -1858,7 +1920,10 @@ std::string_view ForceField::chargeMethodName(ChargeMethod method)
 
 Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const ForceField& f)
 {
-  archive << f.versionNumber;
+  // Keep v1/v2 archives byte compatible unless the distance shift is active.
+  const std::uint64_t orientationVersion = f.orientationRows.empty() ? 1u :
+      (std::ranges::any_of(f.orientationRows, [](const auto& row) { return row.angular && row.p[10]!=0.0; }) ? 3u : 2u);
+  archive << orientationVersion;
 
   archive << f.data;
   archive << f.data14;
@@ -1905,6 +1970,15 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const ForceF
   archive << f.settings;
   // the mixing rule, used again whenever the pair tables are re-mixed after a restart
   archive << f.mixingRule;
+  if (!f.orientationRows.empty())
+  {
+    archive << f.orientationRows.size();
+    for (const auto& row : f.orientationRows)
+    {
+      archive << row.host << row.center << row.terminal << row.angular;
+      for (std::size_t i=0; i<(orientationVersion>=3 ? 13u : 10u); ++i) archive << row.p[i];
+    }
+  }
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -1968,6 +2042,27 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ForceField& 
 
   archive >> f.settings;
   archive >> f.mixingRule;
+  f.orientationRows.clear();
+  if (versionNumber >= 2)
+  {
+    std::size_t n{};
+    archive >> n;
+    if (n > 100000) throw std::runtime_error("Bad orientation row count in restart");
+    f.orientationRows.resize(n);
+    for (auto& row : f.orientationRows)
+    {
+      archive >> row.host >> row.center >> row.terminal >> row.angular;
+      if (std::max({row.host, row.center, row.terminal}) >= f.pseudoAtoms.size())
+        throw std::runtime_error("Invalid orientation type in restart");
+      for (std::size_t i=0; i<(versionNumber>=3 ? 13u : 10u); ++i) archive >> row.p[i];
+      const auto& p = row.p;
+      if (p[10] != 0.0 && !(row.angular && std::abs(p[11])<=1.0 &&
+          p[12]>0 && p[12]<=std::numeric_limits<double>::max() &&
+          1.0/p[12]<=std::numeric_limits<double>::max() && p[2]+p[10]>0 &&
+          p[2]+p[10]<p[9] && p[2]<p[9]))
+        throw std::runtime_error("Invalid angular Morse shift in restart");
+    }
+  }
 
 #if DEBUG_ARCHIVE
   std::uint64_t magicNumber;
@@ -1996,7 +2091,7 @@ bool ForceField::operator==(const ForceField& other) const
       useCharge != other.useCharge || omitEwaldFourier != other.omitEwaldFourier ||
       chargeMethod != other.chargeMethod || !(settings == other.settings) || data14.size() != other.data14.size() ||
       truncationMethod != other.truncationMethod || switchingDistance != other.switchingDistance ||
-      cmapMaps != other.cmapMaps || mixingRule != other.mixingRule ||
+      orientationRows != other.orientationRows || cmapMaps != other.cmapMaps || mixingRule != other.mixingRule ||
       reciprocalIntegerCutOffSquared != other.reciprocalIntegerCutOffSquared ||
       reciprocalCutOffSquared != other.reciprocalCutOffSquared ||
       // what else changes the energy: the polarization terms, the omitted interactions and the external field
@@ -2049,6 +2144,8 @@ const std::set<std::string, ForceField::InsensitiveCompare> ForceField::options 
     "PseudoAtoms",
     "SelfInteractions",
     "BinaryInteractions",
+    "FrameworkMoleculeAngularMorse",
+    "FrameworkMoleculeOrientation",
     "EwaldPrecision",
     "EwaldParameters",
     "ExternalFieldGridFileName",

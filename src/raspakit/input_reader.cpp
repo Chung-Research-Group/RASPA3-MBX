@@ -8601,6 +8601,10 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
   for (std::size_t i = 0; i < systems.size(); ++i)
   {
     const auto& system = systems[i];
+    if (!system.forceField.orientationRows.empty() &&
+        (!system.usesMBX() || (simulationType != SimulationType::MonteCarlo &&
+                             simulationType != SimulationType::EnergyEvaluation)))
+      throw std::runtime_error("Framework angular terms require MBX MonteCarlo or EnergyEvaluation");
     if (system.usesMBX() && simulationType == SimulationType::Minimization)
       system.validateMBXMinimization();
     else if (system.usesMBX() && simulationType != SimulationType::EnergyEvaluation)
