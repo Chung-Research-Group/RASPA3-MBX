@@ -743,6 +743,9 @@ template <Images Mode>
                                      std::span<const Atom> atoms) noexcept
 {
   if (!backgroundFullyCoupled) return false;
+  // the lane kernel sums a neighbourhood without visiting its pairs one by one; the companion log of the host-guest
+  // components (System::beginHostGuestLog) is recorded per framework pair, in the generic kernel
+  if (!forceField.logMorseSite.empty()) return false;
   const std::size_t types = forceField.numberOfPseudoAtoms;
   if (types == 0 || forceField.data.size() < types * types) return false;
 
