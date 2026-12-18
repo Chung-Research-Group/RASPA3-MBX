@@ -27,7 +27,7 @@ void recordFieldComponents(RunningEnergy::HGValues& v, const MBXEngine::FieldSpl
 
 // The general energy log enables the companion on supported Final FF inputs.
 // Explicit requests are checked strictly. Do not label uninterpretable pairs as XDM.
-void System::beginHostGuestLog(std::size_t id, bool resume, std::size_t completed)
+void System::beginHostGuestLog(std::size_t id, bool resume, std::size_t completed, bool surrogateBlocks)
 {
   auto& stream = energyTermsLogSink.hostGuestStream;
   stream.reset();
@@ -48,6 +48,9 @@ void System::beginHostGuestLog(std::size_t id, bool resume, std::size_t complete
   if (hasExternalField || forceField.mbxGPUCBMCTrialEnergies || forceField.gpuFrameworkPairDifference ||
       std::ranges::any_of(interpolationGrids, [](const auto& grid){ return grid.has_value(); }))
     return unsupported("direct framework pair sums without grids, external fields or GPU-only trial sums");
+  // The inner moves of a surrogate MBX block retain the terms of its reference model.
+  // Only the total is replaced at the exact end point.
+  if (surrogateBlocks) return unsupported("exact MBX terms at each accepted move, without surrogate MBX CBMC blocks");
 
   const auto& ff = forceField;
   const auto& guest = ff.orientationRows.front();
