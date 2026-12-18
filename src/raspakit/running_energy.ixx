@@ -335,6 +335,7 @@ export struct RunningEnergy
     polarization = 0.0;
     mbxEnergy = 0.0;
     frameworkInternal = 0.0;
+    hostGuest.reset();
     dudlambdaVDW.fill(0.0);
     dudlambdaCharge.fill(0.0);
     dudlambdaEwald.fill(0.0);
@@ -375,6 +376,7 @@ export struct RunningEnergy
     polarization += b.polarization;
     mbxEnergy += b.mbxEnergy;
     frameworkInternal += b.frameworkInternal;
+    addHostGuest(b);
     for (std::size_t i = 0; i < maximumNumberOfDUDlambdaGroups; ++i)
     {
       dudlambdaVDW[i] += b.dudlambdaVDW[i];
@@ -420,6 +422,7 @@ export struct RunningEnergy
     polarization -= b.polarization;
     mbxEnergy -= b.mbxEnergy;
     frameworkInternal -= b.frameworkInternal;
+    addHostGuest(b, -1.0);
     for (std::size_t i = 0; i < maximumNumberOfDUDlambdaGroups; ++i)
     {
       dudlambdaVDW[i] -= b.dudlambdaVDW[i];
@@ -466,6 +469,7 @@ export struct RunningEnergy
     v.polarization = -polarization;
     v.mbxEnergy = -mbxEnergy;
     v.frameworkInternal = -frameworkInternal;
+    v.addHostGuest(*this, -1.0);
     for (std::size_t i = 0; i < maximumNumberOfDUDlambdaGroups; ++i)
     {
       v.dudlambdaVDW[i] = -dudlambdaVDW[i];
@@ -511,6 +515,7 @@ export struct RunningEnergy
     polarization *= b;
     mbxEnergy *= b;
     frameworkInternal *= b;
+    if (hostGuest) for (double& value : *hostGuest) value *= b;
     for (std::size_t i = 0; i < maximumNumberOfDUDlambdaGroups; ++i)
     {
       dudlambdaVDW[i] *= b;
@@ -554,6 +559,30 @@ export struct RunningEnergy
   double intraCoul;                   ///< Intramolecular Coulomb energy.
   double crossLink;                   ///< Cross-link bonded energy (inter-molecular bonds, junction bends, formation energies).
   double tail;                        ///< Tail correction energy for van der Waals interactions.
+  // A diagnostic mirror of the retained state. Never included in potentialEnergy().
+  // The disengaged case allocates no heap storage and performs no component arithmetic.
+  enum HGIndex : std::size_t
+  {
+    XWall, XCore, LinkR12, LinkR6, LinkExp, XMorse, XLocal, LinkRadial, LinkP2,
+    MBX2, MBX3, MBX4, MBXDisp, MBXPerm, MBXInd,
+    // Projections of the two MBX terms above. Never add them to either energy sum.
+    HGPerm, IndHostField, IndSolver, MissingFields, HGCount
+  };
+  using HGValues = std::array<double, HGCount>;
+  std::optional<HGValues> hostGuest{};
+  HGValues& hostGuestValues() noexcept
+  {
+    if (!hostGuest) hostGuest.emplace(HGValues{});
+    return *hostGuest;
+  }
+
+  void addHostGuest(const RunningEnergy& rhs, double factor = 1.0) noexcept
+  {
+    if (!rhs.hostGuest) return;
+    auto& values = hostGuestValues();
+    for (std::size_t i = 0; i < HGCount; ++i) values[i] += factor * (*rhs.hostGuest)[i];
+  }
+
   double frameworkInternal{};         ///< Separate host potential in RASPA units, excluding host-guest interactions.
   double mbxEnergy{};                 ///< Retained many-body guest and host electrostatic energy.
   double polarization;                ///< Energy contribution from polarization effects.
@@ -612,6 +641,8 @@ export inline RunningEnergy operator+(const RunningEnergy& a, const RunningEnerg
   m.polarization = a.polarization + b.polarization;
   m.mbxEnergy = a.mbxEnergy + b.mbxEnergy;
   m.frameworkInternal = a.frameworkInternal + b.frameworkInternal;
+  m.hostGuest = a.hostGuest;
+  m.addHostGuest(b);
   for (std::size_t i = 0; i < maximumNumberOfDUDlambdaGroups; ++i)
   {
     m.dudlambdaVDW[i] = a.dudlambdaVDW[i] + b.dudlambdaVDW[i];
@@ -658,6 +689,8 @@ export inline RunningEnergy operator-(const RunningEnergy& a, const RunningEnerg
   m.polarization = a.polarization - b.polarization;
   m.mbxEnergy = a.mbxEnergy - b.mbxEnergy;
   m.frameworkInternal = a.frameworkInternal - b.frameworkInternal;
+  m.hostGuest = a.hostGuest;
+  m.addHostGuest(b, -1.0);
   for (std::size_t i = 0; i < maximumNumberOfDUDlambdaGroups; ++i)
   {
     m.dudlambdaVDW[i] = a.dudlambdaVDW[i] - b.dudlambdaVDW[i];
@@ -703,6 +736,7 @@ export inline RunningEnergy operator*(double a, const RunningEnergy b)
   m.polarization = a * b.polarization;
   m.mbxEnergy = a * b.mbxEnergy;
   m.frameworkInternal = a * b.frameworkInternal;
+  m.addHostGuest(b, a);
   for (std::size_t i = 0; i < maximumNumberOfDUDlambdaGroups; ++i)
   {
     m.dudlambdaVDW[i] = a * b.dudlambdaVDW[i];
@@ -749,6 +783,7 @@ export inline RunningEnergy operator*(const RunningEnergy a, double b)
   m.polarization = b * a.polarization;
   m.mbxEnergy = b * a.mbxEnergy;
   m.frameworkInternal = b * a.frameworkInternal;
+  m.addHostGuest(a, b);
   for (std::size_t i = 0; i < maximumNumberOfDUDlambdaGroups; ++i)
   {
     m.dudlambdaVDW[i] = b * a.dudlambdaVDW[i];

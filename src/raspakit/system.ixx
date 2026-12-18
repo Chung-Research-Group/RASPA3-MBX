@@ -637,7 +637,7 @@ export struct System
   double mbxEnergyPrepared(std::size_t component, std::optional<std::size_t> replacedMolecule,
                            std::span<const Atom> trial, std::array<double, 7>* terms, bool directPolarizationOnly,
                            const MBXEngine::Host* host, const MBXEngine::Configuration* next,
-                           const MBXWarmKey* warm = nullptr) const;
+                           const MBXWarmKey* warm = nullptr, MBXEngine::FieldSplit* split = nullptr) const;
 
   /// The direct polarization of the configuration in kcal/mol: the induced energy of dipoles that follow the field
   /// of the permanent charges alone. The induced energy of MBX minus this is the mutual induction.
@@ -788,6 +788,8 @@ export struct System
     std::string filePath{};
     bool headerWritten{false};
     std::unique_ptr<std::ofstream> widomStream{};
+    std::unique_ptr<std::ofstream> hostGuestStream{};
+    std::string hostGuestElement{};
     std::string widomFilePath{};
     bool widomHeaderWritten{false};
 
@@ -803,6 +805,8 @@ export struct System
       filePath.clear();
       headerWritten = false;
       widomStream.reset();
+      hostGuestStream.reset();
+      hostGuestElement.clear();
       widomFilePath.clear();
       widomHeaderWritten = false;
       return *this;
@@ -2437,6 +2441,8 @@ export struct System
   std::string writeMBXStatus() const;
   void configureEnergyTermsLog(std::string filePath, bool append);
   void flushEnergyTermsLog() const;
+  void beginHostGuestLog(std::size_t systemId, bool resume, std::size_t completed, bool surrogateBlocks = false);
+  void writeHostGuestLog(std::size_t cycle) const;
   void writeAcceptedEnergyLog(std::string_view moveType, std::size_t componentId, const RunningEnergy& totalEnergy,
                               std::span<const double> mbxTerms, double energyDifference,
                               double acceptanceProbability) const;

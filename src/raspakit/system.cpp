@@ -18,6 +18,7 @@ import stringutils;
 import int3;
 import uint3;
 import double3;
+import skelement;
 import double3x3;
 import double3x3x3;
 import simd_quatd;
@@ -105,6 +106,8 @@ import minimization_cell_layout;
 // import mdspan;
 #endif
 
+#include "mbx/host_orientation.inc"
+#include "mbx/host_guest_log.inc"
 #include "mbx/uff_host.inc"
 #ifdef RASPA_UFF_CUDA
 extern "C" int raspa_uff_hg_endpoint(int,int,const double*,const int*,const double*,int,double,const double*,double*,int*) noexcept;
@@ -1943,6 +1946,18 @@ void System::validateMBXMinimization() const
 
 void System::validateMBXComponentDefinitions(bool allowFlexible) const
 {
+  if (!forceField.orientationRows.empty())
+  {
+    if (!usesMBX() || !framework || components.size()!=1 || !components.front().rigid ||
+        components.front().definedAtoms.size()!=3 || mbxCBMCBlockLength.value_or(0)!=0 || allowFlexible)
+      throw std::invalid_argument("Orientational host terms require a single rigid triatomic MBX guest, a framework and m=0");
+    const auto& a = components.front().definedAtoms;
+    for (const auto& row : forceField.orientationRows)
+      if (a[0].first.type!=row.center || a[1].first.type!=row.terminal || a[2].first.type!=row.terminal ||
+          row.p[row.angular ? 9 : 4] > forceField.cutOffFrameworkVDW ||
+          !std::ranges::any_of(spanOfFrameworkAtoms(),[&](const Atom& site){return site.type==row.host;}))
+        throw std::invalid_argument("Invalid framework angular site mapping or cutoff");
+  }
   if (!usesMBX()) return;
   if (mbxFlexibleWater && (components.size() != 1 || components.front().name != "h2o" || components.front().rigid))
     throw std::invalid_argument("MBXFlexibleWater requires one flexible h2o component in MBX order O,H,H.");
@@ -2131,6 +2146,42 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   result.externalFieldVDW = shortRange.externalFieldVDW;
   result.externalFieldCharge = shortRange.externalFieldCharge;
   result.frameworkMoleculeVDW = shortRange.frameworkMoleculeVDW;
+  if (!forceField.orientationRows.empty())
+  {
+    const auto old = replacedMolecule ? spanOfMolecule(component,*replacedMolecule) : std::span<const Atom>{};
+    const auto host = spanOfFrameworkAtoms();
+    const bool log = !forceField.logMorseSite.empty();
+    if (log) result.hostGuest = shortRange.hostGuest;
+    RunningEnergy::HGValues removed{};
+    const double addedEnergy = frameworkOrientation(forceField, simulationBox, host, trial, {}, nullptr,
+                                                   log ? &result.hostGuestValues() : nullptr);
+    const double oldEnergy = frameworkOrientation(forceField, simulationBox, host, old, {}, nullptr,
+                                                 log ? &removed : nullptr);
+    const double delta = addedEnergy - oldEnergy;
+    if (log)
+    {
+      auto& v = result.hostGuestValues();
+      for (std::size_t i = RunningEnergy::XMorse; i <= RunningEnergy::LinkP2; ++i) v[i] -= removed[i];
+    }
+    result.frameworkMoleculeVDW += delta;
+    if (const char* trace = std::getenv("RASPA_VERIFY_ORIENTATION"); trace && std::string_view(trace)=="1")
+    {
+      const auto gas = spanOfMoleculeAtoms();
+      std::vector<Atom> next(gas.begin(),gas.end());
+      if (replacedMolecule)
+      {
+        const auto offset=old.data()-gas.data();
+        next.erase(next.begin()+offset,next.begin()+offset+3);
+      }
+      next.insert(next.end(),trial.begin(),trial.end());
+      const double full = frameworkOrientation(forceField,simulationBox,host,next) -
+                          frameworkOrientation(forceField,simulationBox,host,gas);
+      const double err = std::abs(full-delta)*Units::EnergyToKCalPerMol;
+      std::println(std::cout,"ORIENTATION_CHECK old={} new={} delta_kcal={:.14g} error_kcal={:.12g}",
+                   old.size(),trial.size(),delta*Units::EnergyToKCalPerMol,err);
+      if (!(err<1.e-8)) throw std::runtime_error("Inconsistent orientation trial energy");
+    }
+  }
   // Translation, rotation and regrowth preserve the number and type of sites in the box.
   if (!replacedMolecule || trial.empty())
   {
@@ -2146,6 +2197,20 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   // another rejected proposal or pressure probe. The live atoms here still represent the parent.
   auto& diagnostics = mbx.statistics;
   auto& sink = energyTermsLogSink;
+  MBXEngine::FieldSplit split;
+  auto* splitOutput = result.hostGuest ? &split : nullptr;
+  std::array<double, 7> loggedTerms{};
+  if (result.hostGuest && !terms) terms = &loggedTerms;
+  const auto recordMBXDifference = [&] {
+    if (!result.hostGuest) return;
+    if (!runningEnergies.hostGuest) throw std::runtime_error("Missing retained host-guest energy breakdown");
+    for (std::size_t i = 1; i < terms->size(); ++i)
+    {
+      const auto k = RunningEnergy::MBX2 + i - 1;
+      (*result.hostGuest)[k] = (*terms)[i] / Units::EnergyToKCalPerMol - (*runningEnergies.hostGuest)[k];
+    }
+    recordFieldComponents(*result.hostGuest, split, &*runningEnergies.hostGuest);
+  };
   const auto trace = [&](std::size_t previousSamples, std::size_t previousSolves)
   {
     // Trace the actual molecular trial, including pinned evaluations, without altering its energy path.
@@ -2251,7 +2316,8 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
     try
     {
       window.pending =
-          mbxEnergyPrepared(component, replacedMolecule, trial, terms, false, &window.host, &window.kept, &moveKey);
+          mbxEnergyPrepared(component, replacedMolecule, trial, terms, false, &window.host, &window.kept, &moveKey,
+                            splitOutput);
     }
     catch (...)
     {
@@ -2261,6 +2327,7 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
     }
     std::copy(saved.begin(), saved.end(), xyz);
     result.mbxEnergy = *window.pending - *window.retained;
+    recordMBXDifference();
     if (mbxMCAcceleration.espValidationEvery) checkTrial(previousSamples, *window.retained);
     trace(previousPairs, previousSolves);
     return result;
@@ -2271,7 +2338,9 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
   const auto previousSamples = diagnostics.espEnergy.samples;
   const auto previousPairs = diagnostics.espDeltaU.samples;
   const auto previousSolves = diagnostics.experimentalPCGSolves;
-  result.mbxEnergy = mbxEnergy(component, replacedMolecule, trial, terms) - oldMBXEnergy;
+  result.mbxEnergy = mbxEnergyPrepared(component, replacedMolecule, trial, terms, false, nullptr, nullptr,
+                                       nullptr, splitOutput) - oldMBXEnergy;
+  recordMBXDifference();
   if (mbxMCAcceleration.espValidationEvery) checkTrial(previousSamples, oldMBXEnergy);
   trace(previousPairs, previousSolves);
   return result;
@@ -2582,7 +2651,6 @@ System::MBXGuestEwaldGap System::mbxGuestEwaldGap() const
 double System::mbxEnergy(std::size_t component, std::optional<std::size_t> replacedMolecule,
                          std::span<const Atom> trial, std::array<double, 7>* terms, bool directPolarizationOnly) const
 {
-  Raspa27Scope p27_mbx_call("mbx_call");
   return mbxEnergyPrepared(component, replacedMolecule, trial, terms, directPolarizationOnly, nullptr, nullptr);
 }
 
@@ -2678,9 +2746,12 @@ MBXEngine::Options System::mbxScalarOptions(bool directPolarizationOnly) const
 double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_t> replacedMolecule,
                                  std::span<const Atom> trial, std::array<double, 7>* terms, bool directPolarizationOnly,
                                  const MBXEngine::Host* preparedHost, const MBXEngine::Configuration* prepared,
-                                 const MBXWarmKey* warm) const
+                                 const MBXWarmKey* warm, MBXEngine::FieldSplit* split) const
 {
+  std::optional<Raspa27Scope> call;
+  if (!prepared) call.emplace("mbx_call");
   auto options = mbxScalarOptions(directPolarizationOnly);
+  options.fieldSplit = split;
   std::optional<MBXEngine::Host> freshHost;
   std::optional<MBXEngine::Configuration> freshConfiguration;
   const auto& host = preparedHost ? *preparedHost : freshHost.emplace(mbxHost());
@@ -3452,13 +3523,14 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
   if(!usedGPU || (hmcGPU && probeHG)){
     bool refHit=false;
     const auto ref=Interactions::computeFrameworkMoleculeEnergy(forceField,simulationBox,interpolationGrids,
-                      framework,host,guests,&refHit).frameworkMoleculeVDW;
+                      framework,host,guests,&refHit);
+    result.hostGuest = ref.hostGuest;
     if(usedGPU){
-      const double diff=std::abs(ref-result.frameworkMoleculeVDW)*Units::EnergyToKCalPerMol;
+      const double diff=std::abs(ref.frameworkMoleculeVDW-result.frameworkMoleculeVDW)*Units::EnergyToKCalPerMol;
       std::println(std::cout,"ENDPOINT_GPU_CHECK N={} delta_kcal={:.10g} overlap={} cpu={}",guests.size()/3,diff,hitHG,refHit);
       if(hitHG!=refHit || (!hitHG && !(diff<1.e-7)))throw std::runtime_error("HMC GPU host-guest mismatch");
     }else{
-      result.frameworkMoleculeVDW=ref;hitHG=refHit;
+      result.frameworkMoleculeVDW=ref.frameworkMoleculeVDW;hitHG=refHit;
       if(hmcGPU)std::println(std::cout,"ENDPOINT_CPU_FALLBACK N={}",guests.size()/3);
     }
   }
@@ -3478,12 +3550,24 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
   // A configuration with an overlap is refused by the move that asked: MBX is not given it (it can refuse sites
   // that are this close with an exception, which ended the run where the move only had to be rejected).
   if (overlap && *overlap) return result;
+  if (!forceField.orientationRows.empty())
+    result.frameworkMoleculeVDW += frameworkOrientation(forceField, simulationBox, host, guests, {}, nullptr,
+        forceField.logMorseSite.empty() ? nullptr : &result.hostGuestValues());
   // The classical force field proposes the next trial with these reciprocal-space structure factors.
   if (!deferClassical) (void)Interactions::computeEwaldFourierEnergy(eik_x, eik_y, eik_z, eik_xy, fixedFrameworkStoredEik, storedEik,
                                                 forceField, simulationBox, components, numberOfMoleculesPerComponent,
                                                 guests, netChargeFramework, framework, host);
   std::array<double, 7> terms{};
-  result.mbxEnergy = mbxEnergy(0, {}, {}, mbxEnergyTerms.empty() ? nullptr : &terms);
+  MBXEngine::FieldSplit split;
+  auto* logged = mbxEnergyTerms.empty() && !result.hostGuest ? nullptr : &terms;
+  result.mbxEnergy = mbxEnergyPrepared(0, {}, {}, logged, false, nullptr, nullptr, nullptr,
+                                       result.hostGuest ? &split : nullptr);
+  if (result.hostGuest)
+  {
+    for (std::size_t i = 1; i < terms.size(); ++i)
+      (*result.hostGuest)[RunningEnergy::MBX2 + i - 1] = terms[i] / Units::EnergyToKCalPerMol;
+    recordFieldComponents(*result.hostGuest, split);
+  }
   if (!mbxEnergyTerms.empty()) std::ranges::copy(terms, mbxEnergyTerms.begin());
   return result;
 }
@@ -4192,6 +4276,10 @@ std::pair<EnergyStatus, double3x3> System::computeMolecularPressureImpl(bool sym
     {
       status.frameworkEnergy = EnergyDuDlambda(uffInternalEnergy(), 0.0);
     }
+    if (!forceField.orientationRows.empty())
+      status.frameworkComponentEnergy(0,0).VanDerWaals += EnergyDuDlambda(
+          frameworkOrientation(forceField,simulationBox,spanOfFrameworkAtoms(),moleculeAtoms,
+                               pressureDynamics,&pressureInfo.second),0.0);
     // (the gradients take part in the atomic-to-molecular correction of the rigid molecules below)
     // With a rigid framework no pressure is reported: the gradients and virial of MBX (an evaluation of all its
     // terms with the framework as explicit charges, on the CPU) would be made for nothing at every sample. The
@@ -5049,6 +5137,8 @@ void System::flushEnergyTermsLog() const
       throw std::runtime_error(std::format("Unable to flush accepted energies to '{}'", energyTermsLogSink.filePath));
   }
   if (energyTermsLogSink.widomStream) std::flush(*energyTermsLogSink.widomStream);
+  if (auto& f = energyTermsLogSink.hostGuestStream; f && !f->flush())
+    throw std::runtime_error("Failed to flush host-guest components");
 }
 
 void System::writeAcceptedEnergyLog(std::string_view moveType, std::size_t componentId,

@@ -66,11 +66,13 @@ extern "C" unsigned long long raspa_generated_pip_gradient_calls() noexcept __at
 #include "local_water_clusters.hpp"
 #include "potential/electrostatics/helpme.h"
 #include "tools/math_tools.h"
+#include "tools/constants.h"
 #ifdef BUILD_MBX_GPU_PME
 #include "gpu-pme/batched_induction_checks.h"
 #include "gpu-pme/co2_spline_reuse.h"
 #include "gpu-pme/molecular_pcg.h"
 #if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
+extern "C" __attribute__((weak)) double* mbx_gpu_co2_exchange_field_split(double*) noexcept;
 extern "C" __attribute__((weak)) void mbx_gpu_full_scf_counters(unsigned long long*, unsigned long long*) noexcept;
 #endif
 #include "gpu-pme/solver_switches.h"
@@ -820,7 +822,8 @@ void ensureHostField(MBXEngine& engine)
 }
 
 /// Gives the electrostatic sites of 'mbx' (the virtual ones included) the potential and field of the host.
-void applyHostField(MBXEngine& engine, bblock::System& mbx, bool reuseSiteFields, bool& systemAtFault)
+void applyHostField(MBXEngine& engine, bblock::System& mbx, bool reuseSiteFields, bool& systemAtFault,
+                    std::vector<double>* externalField)
 {
   Raspa27Scope p27_detail("framework_site_fields_CPU");
   systemAtFault = false;  // the mesh and its samples are made without changing 'mbx'
@@ -856,6 +859,7 @@ void applyHostField(MBXEngine& engine, bblock::System& mbx, bool reuseSiteFields
     std::copy_n(values.begin() + 1, 3, field.begin() + static_cast<std::ptrdiff_t>(3 * i));
   }
   systemAtFault = true;
+  if (externalField) *externalField = field;
   mbx.SetExternalElectrostaticPotentialAndFieldInSites(std::move(phi), std::move(field));
   // a rejected trial can supply the same positions again: the sites of the latest evaluation are kept
   std::sort(nextSites.begin(), nextSites.end(), byKey);
@@ -1031,6 +1035,37 @@ struct FrameworkRequest
 {
   bool reuseSites;
   bool& systemAtFault;
+  std::vector<double>* externalField;
+};
+
+// Full CUDA electrostatics bypasses MBX's native dipole arrays. Install an
+// optional output only for this call and restore the previous thread-local target.
+struct FieldSplitScope
+{
+  double values[2]{std::numeric_limits<double>::quiet_NaN(), 0.0};
+  using Exchange = double* (*)(double*) noexcept;
+  Exchange exchange{};
+  double* previous{};
+  bool cpuDipolesSafe{true};
+
+  explicit FieldSplitScope([[maybe_unused]] bool requested, [[maybe_unused]] bool mayUseCUDA)
+  {
+#if defined(BUILD_MBX_GPU_PME) && defined(MBX_HAS_RASPA_MC_ELECTROSTATICS)
+    if (!requested || !mayUseCUDA) return;
+    cpuDipolesSafe = false;
+#if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
+    if (mbx_gpu_co2_exchange_field_split)
+    {
+      exchange = mbx_gpu_co2_exchange_field_split;
+      previous = exchange(values);
+      cpuDipolesSafe = true;  // A full CO2 solve now always reports its own scalar.
+    }
+#endif
+#endif
+  }
+  FieldSplitScope(const FieldSplitScope&) = delete;
+  FieldSplitScope& operator=(const FieldSplitScope&) = delete;
+  ~FieldSplitScope() { if (exchange) exchange(previous); }
 };
 
 /// The terms of the system of 'slot'; MBX starts every term from zeroed gradients and virial, so these are added
@@ -1223,7 +1258,7 @@ MBXEngine::Terms evaluate(MBXEngine& engine, Slot& slot, double bareHostEnergy, 
                  }
                  // The scoped probe stopped before MBX could use a missing or out-of-date CPU field.
                  ++engine.statistics.gpuFrameworkFallbacks;
-                 applyHostField(engine, mbx, framework->reuseSites, framework->systemAtFault);
+                 applyHostField(engine, mbx, framework->reuseSites, framework->systemAtFault, framework->externalField);
                }
 #endif
 #if defined(BUILD_MBX_GPU_PME) && defined(MBX_HAS_RASPA_MC_ELECTROSTATICS)
@@ -1848,11 +1883,13 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
 #endif
   }
   if (hostGuestPermanent) *hostGuestPermanent = 0.0;
+  if (options.fieldSplit) *options.fieldSplit = {};
   if (options.guestEwaldPermanent) ++statistics.guestEwaldCalls;
   // (before the answer for no molecules: runs without coordinates are not that)
   requireCoordinates(configuration);
   if (configuration.xyz.empty())
   {
+    if (options.fieldSplit) options.fieldSplit->valid = true;
     if (performanceTracking) ++(options.withoutInduction ? statistics.perfEmptySurrogate : statistics.perfEmptyExact);
     return {};
   }
@@ -1908,6 +1945,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
                              {
                                return entry.hostField == options.hostField && entry.gpuFramework == gpuFramework &&
                                       entry.molecularPCG == molecularPCG && entry.bareHostEnergy == bareHostEnergy &&
+                                      (!options.fieldSplit || entry.fieldSplit.has_value()) &&
                                       entry.localModes == localModes && entry.configuration == configuration;
                              });
     if (known != remembered.end())
@@ -1915,6 +1953,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
       std::rotate(remembered.begin(), known, known + 1);
       ++(options.withoutInduction ? statistics.surrogateHits : statistics.exactHits);
       if (hostGuestPermanent) *hostGuestPermanent = remembered.front().hostGuestPermanent;
+      if (options.fieldSplit) *options.fieldSplit = *remembered.front().fieldSplit;
       Terms known_terms = remembered.front().terms;
       // the reference of the caller, which is not part of what the configuration is remembered by
       if (options.guestEwaldPermanent) known_terms[PermanentElectrostatics] = *options.guestEwaldPermanent;
@@ -2020,8 +2059,11 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
         (!slot.localWaterEligible || !raspa_water_clusters::gpuDimerEnergies))
       throw std::invalid_argument(
           "GPU water dimers require supported MB-pol local water clusters and the water-dimer CUDA companion");
+    const bool splitFields = options.fieldSplit && hostMode == Slot::HostMode::Field && !facts.permanentOnly;
+    std::vector<double> externalField;
+    auto* capture = splitFields ? &externalField : nullptr;
     if (hostMode == Slot::HostMode::Field && !gpuFramework)
-      applyHostField(*this, slot.system, options.reuseSiteFields, systemAtFault);
+      applyHostField(*this, slot.system, options.reuseSiteFields, systemAtFault, capture);
     ++(options.withoutInduction ? statistics.surrogateCalls : statistics.exactCalls);
 #ifdef BUILD_MBX_GPU_PME
     // The guest-Ewald surrogate supplies its own permanent energy. Every other nonempty,
@@ -2070,7 +2112,8 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     if (raspa_mbx_gpu_reciprocal_dispersion_counts) raspa_mbx_gpu_reciprocal_dispersion_counts(beginRecipDisp.data());
     if (raspa_packed_terms_counters) raspa_packed_terms_counters(beginPacked.data());
     if (mbx_gpu_solver_diagnostic_counters) mbx_gpu_solver_diagnostic_counters(beginSolver.data());
-    const FrameworkRequest request{options.reuseSiteFields, systemAtFault};
+    const FrameworkRequest request{options.reuseSiteFields, systemAtFault, capture};
+    FieldSplitScope fieldScope(splitFields, options.gpuPME && !slot.genericElectrostatics);
     terms = evaluate(*this, slot, bareHostEnergy, {}, nullptr, options.guestEwaldPermanent,
                      hostMode == Slot::HostMode::Field && gpuFramework ? &request : nullptr);
     if (raspa_mbx_local_real_dispersion_counts)
@@ -2161,6 +2204,39 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     if (options.guestEwaldPermanent) ++statistics.guestEwaldSkipped;
     if (hostMode == Slot::HostMode::Field)
       hostContribution = 2.0 * slot.system.GetPermanentElectrostaticEnergyExternalFieldContribution();
+    if (options.fieldSplit && !options.guestEwaldPermanent)
+    {
+      // MBX counts half of the permanent cross energy in its external-field getter.
+      // Attribute -mu(total).E/2 by field source. This shares the mixed response,
+      // and does not represent a second solve with the framework removed.
+      auto& part = *options.fieldSplit;
+      part.permanentHostGuest = hostContribution;
+      part.valid = host.charges.empty() || (hostMode == Slot::HostMode::Field && facts.permanentOnly);
+      if (splitFields)
+      {
+        const double scale = options.withoutInduction ? firstStepOfTheDipoles : 1.0;
+        if (isFiniteDouble(fieldScope.values[0]))
+        {
+          part.inducedByHostField = fieldScope.values[0] / scale;
+          part.solverCorrection = fieldScope.values[1] / scale;
+          part.valid = true;
+        }
+        else if (fieldScope.cpuDipolesSafe && !externalField.empty())
+        {
+          std::vector<double> permanent, induced;
+          slot.system.GetDipoles(permanent, induced);
+          if (induced.size() == externalField.size())
+          {
+            double product = 0.0;
+            for (std::size_t i = 0; i < induced.size(); ++i) product += induced[i] * externalField[i];
+            part.inducedByHostField = -0.5 * constants::COULOMB * product / scale;
+            part.valid = true;
+          }
+        }
+      }
+      if (!isFiniteDouble(part.inducedByHostField) || !isFiniteDouble(part.solverCorrection))
+        throw std::runtime_error("Nonfinite MBX field decomposition");
+    }
 #ifdef BUILD_MBX_GPU_PME
     if (options.gpuWaterESP && waterESPEvaluations() - waterESPBefore != 1)
       throw std::runtime_error("Water ESP was requested but did not run exactly once. No PME fallback allowed.");
@@ -2200,7 +2276,8 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
   {
     if (remembered.size() >= maximumNumberOfMemos) remembered.pop_back();
     remembered.insert(remembered.begin(), Memo{configuration, terms, options.hostField, hostContribution,
-                                               bareHostEnergy, gpuFramework, molecularPCG, localModes});
+                                               bareHostEnergy, gpuFramework, molecularPCG, localModes,
+                                               options.fieldSplit ? std::optional{*options.fieldSplit} : std::nullopt});
   }
   if (hostGuestPermanent) *hostGuestPermanent = hostContribution;
   if (options.withoutInduction)

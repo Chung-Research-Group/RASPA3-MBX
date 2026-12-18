@@ -1,14 +1,19 @@
 #ifdef RASPA_UFF_CUDA
-extern "C" int raspa_uff_joint_verlet(
+extern "C" int raspa_uff_joint_verlet_radial6(
     int,int,int,double,double,double,double,const double*,const double*,const double*,const unsigned char*,
     int,const int*,const double*,const double*,int,const int*,const double*,const double*,double,
     double*,double*,double*) noexcept;
-extern "C" int raspa_guest_kick(int,int,const double*,const int*,const double*,const double*,int,double,const double*,double*) noexcept;
+extern "C" int raspa_guest_kick_radial6(int,int,const double*,const int*,const double*,const double*,int,double,const double*,double*) noexcept;
 #endif
 namespace {
 // Free SO(3) drift with a constant isotropic auxiliary inertia. This includes the
 // redundant axial motion without dividing by the vanishing axial inertia.
 struct JointBodies {
+  // Guide-only layout (p0,p1,p2,type,p3,p4), independent of the endpoint table.
+  // Omitted angular terms are included in the exact Metropolis energy.
+  static constexpr std::size_t pairStride = 6;
+  static_assert(int(VDWParameters::Type::LennardJones)==1 && int(VDWParameters::Type::Morse)==3 &&
+                int(VDWParameters::Type::Potential12_6)==8 && int(VDWParameters::Type::HydratedIonWater)==15);
   std::size_t nh{},ng{},nt{};
   double mass{},inertia{};
   std::vector<double3> com,vel,omega;
@@ -24,11 +29,12 @@ struct JointBodies {
     const auto& c=s.components[0];mass=c.totalMass;
     inertia=std::max({c.inertiaVector.x,c.inertiaVector.y,c.inertiaVector.z});
     if(!(mass>0. && inertia>0.))throw std::runtime_error("invalid HMC inertia");
-    xyz.resize((nh+3*ng)*3);frc.resize(xyz.size());pair.resize(4*nt*nt);
+    xyz.resize((nh+3*ng)*3);frc.resize(xyz.size());pair.resize(pairStride*nt*nt);
     for(std::size_t i=0;i<nt;i++)for(std::size_t j=0;j<nt;j++){
       const auto& a=s.forceField(i,j);
-      auto p=pair.data()+4*(i*nt+j);
+      auto p=pair.data()+pairStride*(i*nt+j);
       p[0]=a.parameters.x;p[1]=a.parameters.y;p[2]=a.parameters.z;p[3]=double(int(a.type));
+      p[4]=a.parameters.w;p[5]=a.parameters2.x;
     }
     auto add=[&](const Atom& a){
       if(a.type>=nt)throw std::runtime_error("invalid joint force type");
@@ -55,7 +61,7 @@ struct JointBodies {
   void force(const System::UffHost& u,const std::vector<double>& p,std::vector<double>& host) {
     std::copy(p.begin(),p.end(),xyz.begin());
 #ifdef RASPA_UFF_CUDA
-    int rc=raspa_guest_kick(int(nh),int(nh+ng*3),xyz.data(),typ.data(),charge.data(),pair.data(),int(nt),
+    int rc=raspa_guest_kick_radial6(int(nh),int(nh+ng*3),xyz.data(),typ.data(),charge.data(),pair.data(),int(nt),
                            Units::CoulombicConversionFactor,u.box.data(),frc.data());
     if(rc)throw std::runtime_error(std::format("Joint force failure {}",rc));
 #else
@@ -78,9 +84,12 @@ struct JointBodies {
           d[0]-=u.box[0]*std::nearbyint(d[0]/u.box[0]);d[2]-=u.box[2]*std::nearbyint(d[2]/u.box[2]);
           double r=std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
           if(r>=((k>=nh&&j>=nh)?14.:10.))continue;
-          auto a=pair.data()+4*(typ[k]*nt+typ[j]);
+          auto a=pair.data()+pairStride*(typ[k]*nt+typ[j]);
           if(a[3]==3.){const double w=std::exp(a[1]*(a[2]-r));energy+=a[0]*(w*w-2.*w);}
           if(a[3]==1.){const double w=std::pow(a[1]/r,6.);energy+=4.*a[0]*w*(w-1.);}
+          if(a[3]==8.)energy+=a[0]/std::pow(r,12.)-a[1]/std::pow(r,6.);
+          if(a[3]==15.)energy+=a[0]*std::exp(-a[1]*r)-a[2]/std::pow(r,4.)-
+                              a[4]/std::pow(r,6.)-a[5]/std::pow(r,12.);
           energy+=Units::CoulombicConversionFactor*charge[k]*charge[j]*std::erfc(.24*r)/r;
         }
         return energy;
@@ -197,7 +206,7 @@ UffHmcInfo uffProposal(const System::UffHost& u,RandomNumber& rng,double betaHos
       auto b=body(i);pack(b,g.com[i]);pack(b+3,g.vel[i]);pack(b+6,g.omega[i]);
       const auto& q=g.orientation[i];b[9]=q.ix;b[10]=q.iy;b[11]=q.iz;b[12]=q.r;
     }
-    const int rc=raspa_uff_joint_verlet(
+    const int rc=raspa_uff_joint_verlet_radial6(
        int(g.nh),int(g.ng),int(u.mdSteps),dt,conv,g.mass,g.inertia,u.mass.data(),
        u.sigma.data(),u.epsilon.data(),u.skip.data(),int(u.ids.size()/5),u.ids.data(),
        u.coeff.data(),u.box.data(),int(g.nt),g.typ.data(),g.charge.data(),g.pair.data(),
