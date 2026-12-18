@@ -98,6 +98,11 @@ export struct ForceField
     bool operator==(const OrientationRow&) const = default;
   };
   std::vector<OrientationRow> orientationRows{};
+
+  // Output-only lookup installed at production entry for the oriented, fully coupled guest.
+  // Immutable during trial evaluation, including parallel CBMC. No Hamiltonian or archive change.
+  std::vector<bool> logMorseSite{};
+  std::size_t logCenterType{};
   std::uint64_t versionNumber{3};  ///< Version number of the force field format.
 
   std::vector<VDWParameters>

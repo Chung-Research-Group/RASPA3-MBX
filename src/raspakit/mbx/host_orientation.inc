@@ -8,7 +8,7 @@ namespace
 {
 double frameworkOrientation(const ForceField& ff, const SimulationBox& box, std::span<const Atom> host,
                             std::span<const Atom> gas, std::span<AtomDynamics> derivatives = {},
-                            double3x3* strain = nullptr)
+                            double3x3* strain = nullptr, RunningEnergy::HGValues* parts = nullptr)
 {
   if (ff.orientationRows.empty() || gas.empty()) return 0.0;
   if (gas.size()%3 || (strain && derivatives.size()!=gas.size()))
@@ -50,7 +50,8 @@ double frameworkOrientation(const ForceField& ff, const SimulationBox& box, std:
         {
           const auto d = box.applyPeriodicBoundaryConditions(site.position-gas[i+k].position);
           const auto b = k==1 ? co1 : co2;
-          auto term = angular(d,b,*t.morse);
+          auto term = angular(d, b, *t.morse, parts ? &(*parts)[RunningEnergy::MgMorse] : nullptr,
+                              parts ? &(*parts)[RunningEnergy::MgLocal] : nullptr);
           energy += term.energy;
           if (strain)
           {
@@ -65,7 +66,8 @@ double frameworkOrientation(const ForceField& ff, const SimulationBox& box, std:
       if (double3::dot(r,r)>=t.rmax2) continue;
       for (const auto& g : t.radial)
       {
-        const auto term = orient(r,axis,g);
+        const auto term = orient(r, axis, g, parts ? &(*parts)[RunningEnergy::LinkRadial] : nullptr,
+                                 parts ? &(*parts)[RunningEnergy::LinkP2] : nullptr);
         energy += term.energy;
         if (strain)
         {

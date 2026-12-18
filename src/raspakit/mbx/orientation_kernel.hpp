@@ -64,7 +64,8 @@ RASPA_ORIENTATION_HD inline PairResult<V> gradients(V u, V v, double r, double s
 // Evaluate once per terminal site. With arguments Mg-O and C-O the Mg
 // gradient is first, the C gradient second and the O gradient minus their sum.
 template <class V>
-RASPA_ORIENTATION_HD inline PairResult<V> angular(V mgMinusO, V cMinusO, const AngularMorse& p)
+RASPA_ORIENTATION_HD inline PairResult<V> angular(V mgMinusO, V cMinusO, const AngularMorse& p,
+                                                  double* morseSum = nullptr, double* localSum = nullptr)
 {
   const double r2 = V::dot(mgMinusO, mgMinusO);
   if (r2 >= p.cutoff * p.cutoff) return {};
@@ -86,6 +87,8 @@ RASPA_ORIENTATION_HD inline PairResult<V> angular(V mgMinusO, V cMinusO, const A
   const double prefactor = p.D * std::exp(-p.kappa * d * d) * x;
   const double morse = prefactor * (x - 2.0);
   const double local = p.A == 0.0 ? 0.0 : -p.A * std::exp(-p.beta * (r - p.rref) - p.localKappa * d * d);
+  if (morseSum) *morseSum += morse;
+  if (localSum) *localSum += local;
   const double morseDr = 2.0 * p.a * prefactor * (1.0 - x);
   const double dr = morseDr - p.beta * local;
   // Only the Morse part depends on the shifted radius. At fixed r its
@@ -98,7 +101,8 @@ RASPA_ORIENTATION_HD inline PairResult<V> angular(V mgMinusO, V cMinusO, const A
 // One Gaussian basis function per linker atom and guest molecule. The
 // gradients for linker,C,O1,O2 are first,-first,second,-second respectively.
 template <class V>
-RASPA_ORIENTATION_HD inline PairResult<V> orient(V linkerMinusC, V o1MinusO2, const Gaussian& p)
+RASPA_ORIENTATION_HD inline PairResult<V> orient(V linkerMinusC, V o1MinusO2, const Gaussian& p,
+                                                 double* radialSum = nullptr, double* p2Sum = nullptr)
 {
   const double r2 = V::dot(linkerMinusC, linkerMinusC);
   if (r2 >= p.cutoff * p.cutoff) return {};
@@ -111,6 +115,8 @@ RASPA_ORIENTATION_HD inline PairResult<V> orient(V linkerMinusC, V o1MinusO2, co
   const double t = (r - p.r0) / p.sigma;
   const double g = std::exp(-0.5 * t * t);
   const double energy = g * (p.a0 + p.a2 * (1.5 * c * c - 0.5));
+  if (radialSum) *radialSum += g * p.a0;
+  if (p2Sum) *p2Sum += g * p.a2 * (1.5 * c * c - 0.5);
   return Detail::gradients(u, v, r, s, c, energy, -t * energy / p.sigma, 3.0 * c * g * p.a2);
 }
 }  // namespace OrientationKernel

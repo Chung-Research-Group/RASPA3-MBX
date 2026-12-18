@@ -783,6 +783,7 @@ export struct System
     std::string filePath{};
     bool headerWritten{false};
     std::unique_ptr<std::ofstream> widomStream{};
+    std::unique_ptr<std::ofstream> hostGuestStream{};
     std::string widomFilePath{};
     bool widomHeaderWritten{false};
 
@@ -798,6 +799,7 @@ export struct System
       filePath.clear();
       headerWritten = false;
       widomStream.reset();
+      hostGuestStream.reset();
       widomFilePath.clear();
       widomHeaderWritten = false;
       return *this;
@@ -2397,6 +2399,8 @@ export struct System
   std::string writeMBXStatus() const;
   void configureEnergyTermsLog(std::string filePath, bool append);
   void flushEnergyTermsLog() const;
+  void beginHostGuestLog(std::size_t systemId, bool resume, std::size_t completed);
+  void writeHostGuestLog(std::size_t cycle) const;
   void writeAcceptedEnergyLog(std::string_view moveType, std::size_t componentId, const RunningEnergy& totalEnergy,
                               std::span<const double> mbxTerms, double energyDifference,
                               double acceptanceProbability) const;
