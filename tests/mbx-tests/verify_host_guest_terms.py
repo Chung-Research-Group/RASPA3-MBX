@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 import numpy as np
 
-HG = 'Mg_wall_C Mg_core_O link_r12 link_r6 link_exp Mg_Morse Mg_local link_radial link_P2'.split()
+HG = 'X_wall_C X_core_O link_r12 link_r6 link_exp X_Morse X_local link_radial link_P2'.split()
 MB = 'E2b E3b E4b Edisp Eelec_perm Eelec_ind'.split()
 CONV = 1.6605402e-27 * 1e4 * 6.0221419947e23 / 1000.0
 R = 8.314464919e-3
@@ -74,6 +74,7 @@ def independent(ff, unit, types, host, gas):
     c, o1, o2 = gas.transpose(1,0,2)
     axis = mic(o1-c) - mic(o2-c)
     cut = ff['CutOffFrameworkVDW']
+    centers = {r['names'][0] for r in ff['FrameworkMoleculeAngularMorse']['Terms']}
     for entry in ff['BinaryInteractions']:
         kind, guest = entry['names']
         p = entry['parameters']
@@ -93,7 +94,7 @@ def independent(ff, unit, types, host, gas):
             else:
                 check(entry['type'] == 'lennard-jones', entry['type'])
                 v = 4*p[0]*np.array([((p[1]/r)**12).sum(), -((p[1]/r)**6).sum(), 0])
-            if kind == 'Mg1':
+            if kind in centers:
                 result[int(guest == 'Oco2')] += sum(v)
             else:
                 result[2:5] += v
@@ -107,12 +108,14 @@ def independent(ff, unit, types, host, gas):
             r = dist[idx]
             oc = mic(c - pos)[idx[1]]
             x = (dr[idx]*oc).sum(1)/(r*np.linalg.norm(oc,axis=1))
-            shift = opt[0]*np.exp(-0.5*((x-opt[1])/opt[2])**2) if opt else 0.
+            shift = opt[0]*np.exp(-0.5*((x-opt[1])/opt[2])**2) if opt and entry.get('AngleDependentR0', True) else 0.
             y = np.exp(-a*(r-r0-shift))
             result[5] += (D*((1-y)**2-1)*np.exp(-k*(x-c0)**2)).sum()
             result[6] -= (A*np.exp(-b*(r-d)-t*(x-c0)**2)).sum()
+    orientation = ff.get('FrameworkMoleculeOrientation', {})
+    basis = orientation.get('Terms', []) if orientation.get('Enabled', True) else []
     for kind in set(types):
-        terms = [p['parameters'] for p in ff['FrameworkMoleculeOrientation']['Terms'] if p['names'][0] == kind]
+        terms = [p['parameters'] for p in basis if p['names'][0] == kind]
         if not terms:
             continue
         dr = mic(host[types == kind,None] - c)
@@ -140,15 +143,21 @@ def verify(d, ref=None):
     counts_file = d/'number_of_molecules_evolution/number_of_molecules_evolution.s0.txt'
     if counts_file.exists():
         check(count == list(map(int,counts_file.read_text().split()))[-n:], 'N mismatch')
+    centers = {r['names'][0] for r in ff['FrameworkMoleculeAngularMorse']['Terms']}
+    elements = {p['element'] for p in ff['PseudoAtoms'] if p['name'] in centers}
+    check({r['X_element'] for r in data} == elements and len(elements)==1, 'Wrong X element')
+    check(all(r['field_split_valid']=='1' for r in data), 'Expected a separate framework field')
     vals = {key[:-len(SUF)]:np.array([float(row[key]) for row in data]) for key in data[0] if key.endswith(SUF)}
     check(all(np.isfinite(v).all() for v in vals.values()), 'Non-finite energy')
     checks = dict(HG=vals['hg_VDW']-sum(vals[k] for k in HG),
                   MBX=vals['mbx_tot']-sum(vals[k] for k in MB),
+                  permanent=vals['Eelec_perm']-vals['Eperm_hg']-vals['Eperm_gg'],
+                  induction=vals['Eelec_ind']-vals['Eind_host_field']-vals['Eind_guest_field']-vals['Eind_solver'],
                   total=vals['U_total']-vals['U_host']-vals['hg_tail']-vals['hg_VDW']-vals['mbx_tot'])
     err = {k:float(max(abs(v))) for k,v in checks.items()}
     saved = {k:float(max(abs(vals[k+'_residual']))) for k in ('hg','mbx','total')}
     check(max(*err.values(),*saved.values())<1e-7, 'Energy residual')
-    for k in HG+MB:
+    for k in HG+MB+['Eperm_hg','Eperm_gg','Eind_host_field','Eind_guest_field','Eind_solver']:
         check(np.all(abs(vals[k][np.array(count)==0]) < 1e-7), 'N=0: '+k)
     info = dict(seed=cfg['RandomSeed'], prod=n, N=count, residual=err, logged_residual=saved)
     if (d/'uff-hmc.csv').exists():
@@ -218,9 +227,47 @@ def verify(d, ref=None):
     return info
 
 
+def check_field_derivatives(minus, mid, plus, step=1e-4):
+    """Fixed coordinates, all CIF charges scaled by 1-step, 1, 1+step. Use converged mutual induction."""
+    dirs = minus, mid, plus
+    check(0 < step < 1, 'Bad perturbation')
+    cfg = [js(p/'simulation.json') for p in dirs]
+    check(cfg[0] == cfg[1] == cfg[2], 'Mismatched simulation inputs')
+    model = cfg[1]['Components'][0]['Name']
+    for key in ['force_field.json', 'mbx.json', model+'.json']:
+        check(len({(p/key).read_bytes() for p in dirs}) == 1, 'Mismatched '+key)
+    cif = cfg[1]['Systems'][0]['Name']+'.cif'
+    lines = [[s.split() for s in (p/cif).read_text().splitlines() if 'Uiso' in s] for p in dirs]
+    check(len({str([r[:-1] for r in group]) for group in lines}) == 1, 'Nonmatching frameworks')
+    charges = np.array([[float(r[-1]) for r in group] for group in lines])
+    check(np.any(charges[1]) and np.allclose(charges, np.array([1-step,1,1+step])[:,None]*charges[1],
+          atol=1e-11, rtol=0), 'Incorrect framework charge scaling')
+    check(all(not (p/'uff-hmc.csv').exists() for p in dirs), 'Use a rigid host for this test')
+    observations = [rows(p/LOG) for p in dirs]
+    errors = []
+    for group in zip(*observations, strict=True):
+        frames = [js(p/'production_frames'/f"s0-c{int(r['cycle']):06}.json") for p,r in zip(dirs,group)]
+        if any(r['field_split_valid'] != '1' for r in group) or not int(group[1]['N']):
+            continue
+        if any(f[model] != frames[1][model] or f['SimulationBox'] != frames[1]['SimulationBox'] for f in frames):
+            continue
+        def derivative(term):
+            return (float(group[2][term+SUF]) - float(group[0][term+SUF])) / (2*step)
+        errors.append([derivative('Eelec_perm')-float(group[1]['Eperm_hg'+SUF]),
+                       0.5*derivative('Eelec_ind')-float(group[1]['Eind_host_field'+SUF])])
+    check(len(errors)>0, 'No matched nonempty configurations')
+    err = np.abs(errors).max(axis=0)
+    check(max(err)<1e-6, f'Charge derivative error {err} kJ/mol')
+    return dict(matched=len(errors), permanent_max_abs=float(err[0]), induction_max_abs=float(err[1]))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run', type=Path)
     parser.add_argument('--reference', type=Path)
+    parser.add_argument('--charge-scan', nargs=2, type=Path, metavar=('MINUS','PLUS'))
     args = parser.parse_args()
-    print(json.dumps(verify(args.run,args.reference),indent=2))
+    result = verify(args.run,args.reference)
+    if args.charge_scan:
+        result['field_check'] = check_field_derivatives(args.charge_scan[0],args.run,args.charge_scan[1])
+    print(json.dumps(result,indent=2))

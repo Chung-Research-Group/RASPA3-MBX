@@ -30,7 +30,7 @@ inline void recordFrameworkPair(RunningEnergy& sum, const ForceField& ff, std::s
   auto& v = sum.hostGuestValues();
   if (ff.logMorseSite[host])
   {
-    v[guest == ff.logCenterType ? E::MgWall : E::MgCore] += sign * energy;
+    v[guest == ff.logCenterType ? E::XWall : E::XCore] += sign * energy;
     return;
   }
   const auto& p = ff(host, guest);

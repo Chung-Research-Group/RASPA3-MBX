@@ -88,6 +88,13 @@ export struct MBXEngine
       throw std::invalid_argument("MBXGPUCompactDimerList requires MBXGPUDimerList");
   }
 
+  // Optional diagnostic in kcal/mol. Splits use one common set of induced dipoles.
+  struct FieldSplit
+  {
+    double permanentHostGuest{}, inducedByHostField{}, solverCorrection{};
+    bool valid{};
+  };
+
   struct Options
   {
     /// Leave the mutual induction out: the dipoles follow the field of the permanent charges alone (the direct
@@ -191,6 +198,7 @@ export struct MBXEngine
     const double* espMeshCell{};
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
+    FieldSplit* fieldSplit{};  ///< Caller-owned output for this scalar evaluation only.
     using LocalEnergyModes = std::array<bool, 77>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
@@ -520,6 +528,7 @@ export struct MBXEngine
     bool gpuFramework{false};    ///< Whether CUDA framework sampling was requested for this evaluation.
     bool molecularPCG{false};    ///< Finite solver tolerance makes the SCF energy depend on the Krylov method.
     Options::LocalEnergyModes localModes{};
+    std::optional<FieldSplit> fieldSplit{};
   };
   /// The last configurations of each energy model (full, direct polarization, incremental Ewald), the latest first.
   std::array<std::vector<Memo>, 3> memo{};
