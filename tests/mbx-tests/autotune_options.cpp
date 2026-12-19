@@ -248,7 +248,7 @@ TEST(mbx_autotune_options, reject_incompatible_system_versions_before_reading_pa
 {
   TemporaryDirectory dir;
   const auto path = dir.path() / "unsupported.bin";
-  for (const std::uint64_t version : {18u, 25u, 26u, 27u, 28u, 29u, 36u})
+  for (const std::uint64_t version : {18u, 25u, 26u, 27u, 28u, 29u, 37u})
   {
     SCOPED_TRACE(version);
     {
