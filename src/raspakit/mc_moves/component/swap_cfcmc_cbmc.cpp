@@ -77,7 +77,13 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::swapMove_CFCMC_CBMC(R
 
   // Store old lambda values and bin index
   std::size_t oldBin = lambda.currentBin;
-  double deltaLambda = lambda.delta;
+  const auto coupling = [&](std::size_t bin)
+  {
+    // A BET occupancy scout can retain physical couplings with TMMC disabled.
+    if (!system.tmmc.lambdaGrid.empty() && selectedComponent == system.tmmcComponent())
+      return system.tmmc.coupling(bin, lambda.delta);
+    return lambda.delta * static_cast<double>(bin);
+  };
 
   // Get maximum allowed change in lambda for this move
   double maxChange = component.mc_moves_statistics.getMaxChange(move, 2);
@@ -88,7 +94,9 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::swapMove_CFCMC_CBMC(R
   // would skip states and break the three-neighbor C recursion.
   if (recordsLambdaChain(system, selectedComponent, insertionDisabled, deletionDisabled))
   {
-    selectedNewBin = static_cast<std::make_signed_t<std::size_t>>(oldBin) + (random.uniform() < 0.5 ? 1 : -1);
+    const bool up = random.uniform() < 0.5;
+    selectedNewBin = static_cast<std::make_signed_t<std::size_t>>(oldBin) + (up ? 1 : -1);
+    system.tmmc.recordLambdaAttempt(system.numberOfIntegerMoleculesPerComponent[selectedComponent], oldBin, up);
   }
 
   // Store the current number of integer molecules
@@ -127,7 +135,7 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::swapMove_CFCMC_CBMC(R
     // Calculate the new bin index and lambda value
     std::size_t newBin =
         static_cast<std::size_t>(selectedNewBin - std::make_signed_t<std::size_t>(lambda.numberOfSamplePoints));
-    double newLambda = deltaLambda * static_cast<double>(newBin);
+    double newLambda = coupling(newBin);
 
     // Update move statistics for insertion move
     component.mc_moves_statistics.addTrial(move, 0);
@@ -538,7 +546,7 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::swapMove_CFCMC_CBMC(R
       // Calculate new bin and lambda value
       std::size_t newBin =
           static_cast<std::size_t>(selectedNewBin + std::make_signed_t<std::size_t>(lambda.numberOfSamplePoints));
-      double newLambda = deltaLambda * static_cast<double>(newBin);
+      double newLambda = coupling(newBin);
 
       // Update the new fractional molecule with the new lambda
       std::uint8_t groupId = system.components[selectedComponent].lambdaGC.dUdlambdaGroupId;
@@ -799,7 +807,7 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::swapMove_CFCMC_CBMC(R
 
     // Calculate new bin and lambda value
     std::size_t newBin = static_cast<std::size_t>(selectedNewBin);
-    double newLambda = deltaLambda * static_cast<double>(newBin);
+    double newLambda = coupling(newBin);
 
     component.mc_moves_statistics.addTrial(move, 2);
     if (widomForm) component.mc_moves_statistics.addTrial(Move::Types::WidomCBCFCMC);
@@ -951,7 +959,8 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::swapMove_CFCMC_CBMC(R
     // the exponents are held to the range of a double (see 'biasedAcceptance'): the decoupled fractional molecule
     // of bin 0 overlaps freely, and coupling it one bin can gain more energy than an exponential holds
     const MC_Moves::BiasedAcceptance hopAcceptance = MC_Moves::biasedAcceptance(energyTerm, biasTerm);
-    const double physicalPacc = std::min(1.0, hopAcceptance.physical);
+    // The local reference rescales the raw ratio. Both matrices clip independently in updateMatrix.
+    const double physicalPacc = hopAcceptance.physical;
     const double tmmcBias = chain ? system.tmmc.biasFactor(oldN, oldN, newBin, oldBin) : 1.0;
     const double3 hopPacc =
         lambdaHopTMMCPacc(system, selectedComponent, insertionDisabled, deletionDisabled, newBin, oldBin, physicalPacc);

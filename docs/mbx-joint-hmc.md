@@ -1,6 +1,6 @@
 # Fixed-cell UFF framework sampling with MBX
 
-This experimental mode updates the host before each guest sweep. It supports one fixed-cell Monte Carlo system with one rigid adsorbate species, a CIF with charges, and MBX mutual induction. Joint hybrid Monte Carlo (HMC) currently requires a rigid triatomic guest. The initial test used CO₂. The framework is a rigid snapshot only during the guest sweep. The UFF topology remains fixed throughout.
+This experimental mode updates the host before each guest sweep. It supports one fixed-cell Monte Carlo system with one rigid adsorbate species (1 to 32 sites for Joint HMC), an X-aligned periodic CIF (orthorhombic, monoclinic, hexagonal or triclinic) whose cell is reduced (`|bx| <= ax/2`, `|cx| <= ax/2`, `|cy| <= by/2`) and whose three perpendicular widths exceed 20 Å, with charges, and MBX mutual induction. The initial test used CO₂. The framework is a rigid snapshot only during the guest sweep. The UFF topology remains fixed throughout.
 
 ## Build and input
 
@@ -28,15 +28,15 @@ An example addition to a compatible MBX `Systems[]` entry follows. This example 
 }
 ```
 
-The seven execution controls from `MBXGPUJointIntegration` through `MBXHMCReuseEngineSlots` default to false. See the [switch inventory](mbx-acceleration-audit.csv) for the role of each option. Disable GPU CBMC trial energies, resident guest data, repeated CBMC packing, GPU framework pair differences, induction warm starts and graph reuse. The host changes invalidate the static-host assumptions of those paths.
+The seven execution controls from `MBXGPUJointIntegration` through `MBXHMCReuseEngineSlots` default to false when `MBXAcceleration` is omitted or `Custom`. Under `"MBXAcceleration": "Auto"` with `MBXFrameworkMDSteps` (joint HMC) and a build with `-DBUILD_MBX_UFF_CUDA=ON`, RASPA enables `MBXGPUFrameworkInternal`, `MBXGPUJointIntegration`, `MBXHMCReuseUFFEnergy`, `MBXHMCRollback`, `MBXHMCDeferEwald` and `MBXHMCDeferBareHost` (the last two with `MBXCache: Auto`), and `MBXGPUHMCHostGuest` unless `PrintHostGuestTerms` is explicitly `true`. Explicit values always win. Local host MC keeps the CPU evaluator. `MBXFrameworkMDTimeStepFs` supports positive timesteps up to 5.0 fs. Optional controls `MBXFrameworkEquilibrationAttempts` (integer $\ge 0$, default `1` in HMC mode and `MBXFrameworkAttempts` in local host MC; `0` freezes the host during equilibration), `MBXFrameworkTrace` (boolean, default `true`; `false` disables per-attempt `uff-hmc.csv`/`uff-host.csv` rows), and `MBXFrameworkWriteEvery` (integer $\ge 0$, default `10`; `0` disables `uff-host.xyz` coordinate snapshots) control equilibration effort and buffered file I/O. See the [switch inventory](mbx-acceleration-audit.csv) for the role of each option. Static-host GPU CBMC trial energies, resident guest data, buffered transfers, repeated CBMC packing, GPU framework pair differences, induction warm starts and graph reuse are automatically kept disabled with `MBXFrameworkTopology`.
 
-To select local host MC, omit both MD keys and the seven HMC switches. Set `MBXFrameworkMaxDisplacement` to the half-width of the Cartesian trial displacement in Å (default 0.03, maximum 0.25). In this mode `MBXFrameworkAttempts` counts random single-atom proposals under the UFF energy before one correction for all other energy changes. The CPU implementation can evaluate UFF without CUDA.
+To select local host MC, omit both MD keys and the seven HMC switches. Set `MBXFrameworkMaxDisplacement` to the half-width of the Cartesian trial displacement in Å (default 0.03, maximum 2.5). In this mode `MBXFrameworkAttempts` (and `MBXFrameworkEquilibrationAttempts` during equilibration) counts random single-atom proposals under the UFF energy before one correction for all other energy changes. The CPU implementation can evaluate UFF without CUDA.
 
 ## Topology file
 
 The input is whitespace-delimited text in the following order. All indices start at zero. Energy units are kcal/mol, lengths are Å and charges are elementary charges.
 
-1. Supply `n a h c` for the framework atom count and the cell vectors `(a,0,0), (-a/2,h,0), (0,0,c)`. All three lengths must exceed 20 Å. The box must match the expanded CIF. The implementation supports at most 16,384 framework atoms.
+1. Supply `n a_perp b_perp c_perp` (or crystallographic edge lengths `n a b c`) for the framework atom count and the X-aligned cell columns `(ax,0,0), (bx,by,0), (cx,cy,cz)` of the expanded CIF. The cell must be reduced as described above and all three perpendicular widths must exceed 20 Å, so that the sequential image reduction is the minimum image for the 10 Å host cutoff. The box must match the expanded CIF. The implementation supports at most 16,384 framework atoms.
 2. Supply one row `type x y z charge sigma epsilon` per host atom. The integer type must be nonnegative. The loader matches CIF atoms by periodic position and charge. The host–host LJ interaction uses geometric mixing for both parameters and a 10 Å cutoff. Host partial charges enter the host–guest MBX treatment. The internal UFF potential contains no host–host Coulomb sum.
 3. Supply the count of excluded host LJ pairs followed by one `i j` row per distinct exclusion.
 4. Supply the number of bonded terms followed by `kind i j k l K p`. Fill unused indices with -1. Supply the full prefactor K, including any symmetry or one-half factors. The implementation evaluates these terms directly.
@@ -51,11 +51,36 @@ The input is whitespace-delimited text in the following order. All indices start
 
 ## Acceptance and checks
 
-Each HMC proposal draws Gaussian momenta. A reversible velocity Verlet guide moves the host and translates and rotates the rigid guests using an isotropic auxiliary rotational inertia. The guide includes UFF and classical pair forces. Its pair cutoffs are 10 Å for host–guest and 14 Å for guest–guest forces, with screened electrostatics at 0.24 Å⁻¹. The guide defines the proposal. Acceptance uses the full target energy change including MBX polarization, the host internal energy and the host–guest pair terms, plus the kinetic energy change. The code restores rejected configurations. Count rejected states when accumulating equilibrium statistics. Resampling momenta and exchanging molecules preclude a continuous dynamical interpretation.
+Each HMC proposal draws Gaussian momenta. A reversible velocity Verlet guide moves the host and translates and rotates the rigid guests using an isotropic auxiliary rotational inertia, reconstructing exact rigid-body Cartesian positions from `(centerOfMassPosition, orientation)` and body-frame reference offsets at every drift step (zero rigid-body drift). On CUDA, immutable UFF topology arrays are cached by topology generation ID without repeated host `memcmp` scans, and an adaptive-skin Verlet neighbor list accelerates host nonbonded pair forces with automatic on-device drift detection. The neighbor list changes the summation order of guide forces at the rounding level only. It never enters the acceptance energy. The guide includes UFF and classical pair forces. Its pair cutoffs are 10 Å for host–guest and 14 Å for guest–guest forces, with screened electrostatics at 0.24 Å⁻¹. The guide defines the proposal. Acceptance uses the full target energy change including MBX polarization, the host internal energy and the host–guest pair terms, plus the kinetic energy change. The code restores rejected configurations. Count rejected states when accumulating equilibrium statistics. Resampling momenta and exchanging molecules preclude a continuous dynamical interpretation.
 
 The host–guest CUDA endpoint supports unshifted 10 Å Lennard-Jones and Morse interactions at full coupling. Unsupported interactions and ambiguous cutoff cases use CPU evaluation. `MBXFrameworkVerify` enables repeated energy replay tests and writes `uff-perf.csv` in HMC mode. `uff-hmc.csv` records every joint proposal. Local host MC writes `uff-host.csv`. The host frames in `uff-host.xyz` precede each associated guest sweep. The guest restart alone cannot reproduce a moving host.
 
 For a short paired replay, enable `PrintEnergyTerms`, `MBXPerformanceSummary` and `MBXWriteProductionFrames`. Use the same seed, loaded coordinates and force field in two fresh run directories. Only vary the seven HMC switches. Run `python tests/mbx-tests/verify_joint_hmc.py BASE CANDIDATE` to check decisions, energies and saved coordinates. Agreement on one replay tests implementation consistency. It does not establish thermodynamic convergence.
+
+## Angular Morse cutoffs
+
+Each `FrameworkMoleculeAngularMorse.Terms` entry lists the framework site,
+guest center and guest terminal in `names`. The first ten values in
+`parameters` are `[D, a, r0, kappa, c0, A, beta, rref, localKappa, cutoff]`.
+Energies use K, lengths use Å and inverse lengths use Å⁻¹. The angle is at
+the terminal site, with `c0` expressed as a cosine.
+
+| Values | Extra parameters | Effect |
+|---|---|---|
+| 10 | None | Truncate the angular interaction at the cutoff. |
+| 11 | `switchOn` in Å | Smooth both angular energy terms from this radius to the cutoff. |
+| 13 | `dr0, centerCos, widthCos` | Apply the angle-dependent equilibrium distance to the Morse term. |
+| 14 | `dr0, centerCos, widthCos, switchOn` | Combine the angle-dependent equilibrium distance with smooth cutoff switching. |
+
+Alternatively, supply `"SwitchOn": 3.25` and/or `"ShiftParameters": [dr0, centerCos, widthCos]` as named fields on the term object alongside a 10-, 11- or 13-value `parameters` array (do not duplicate the same parameter both inline and by name). Switching requires `0 < switchOn < cutoff`. For example, a row with cutoff `5.0` and `switchOn` `3.25` retains the full interaction through 3.25 Å and reaches zero at 5 Å. Within this interval, set `t = (r - switchOn) / (cutoff - switchOn)`.
+The multiplier $S(t) = 1 - 10t^3 + 15t^4 - 6t^5$ applies to both `X_Morse`
+and `X_local`, including their separate log entries. The radial gradient
+includes the derivative of $S$. Radial pair and linker terms keep their own
+cutoffs.
+
+A force field with any switched row (11-value, 14-value, or `"SwitchOn"`) uses binary archive version 4. All other
+inputs retain their previous v1–v3 layouts. Restart from the same build when using
+an experimental binary that stored the switch radius in a custom v3 layout.
 
 ## Per-cycle energy components for angular Morse sites
 
@@ -72,7 +97,7 @@ The first type in each active angular Morse row defines X. For example, an entry
 `PseudoAtoms` entry supplies `element`, so the value of `X_element` is `Mg`.
 Column names remain the same when the element changes. Multiple X types with the
 same element are summed. Each system supports a single X element and a single
-rigid C,O,O guest species. X types and linker types must be disjoint.
+rigid triatomic `AB2` guest species (with one center and two equivalent terminal sites in any atom order, such as CO₂ in `C,O,O` order). X types and linker types must be disjoint, and X sites also accept unshifted radial Morse or Buckingham wall potentials. Under `"MBXAcceleration": "Auto"`, incompatible GPU-only trial reductions (`MBXGPUFrameworkPairDifference`, `MBXGPUCBMCTrialEnergies`, `MBXGPUHMCHostGuest`) are automatically kept off when `PrintHostGuestTerms` is explicitly `true`, and explicit incompatibilities are rejected during startup setup before equilibration. An inherited request through `PrintEnergyTerms` keeps the GPU paths and skips the component CSV with a warning, as before.
 
 The CSV contains one retained state per production cycle, after the joint HMC
 proposals and the guest sweep. Cycle indices start at 1. Keep repeated states,

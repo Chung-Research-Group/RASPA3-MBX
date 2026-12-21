@@ -14,6 +14,7 @@ import cmap_potential;
 import json;
 import simulationbox;
 import potential_ewald_real_space_table;
+import mbx_cbmc_options;
 export import forcefield_settings;
 
 /**
@@ -95,6 +96,7 @@ export struct ForceField
     std::size_t host{}, center{}, terminal{};
     bool angular{};
     std::array<double, 13> p{};  // [10..12] optional dr0, cos(theta_c), width in cosine
+    double switchOn{};  // Optional start of the angular taper, independent of the three distance-shift parameters.
     bool operator==(const OrientationRow&) const = default;
   };
   std::vector<OrientationRow> orientationRows{};
@@ -103,7 +105,7 @@ export struct ForceField
   // Immutable during trial evaluation, including parallel CBMC. No Hamiltonian or archive change.
   std::vector<bool> logMorseSite{};
   std::size_t logCenterType{};
-  std::uint64_t versionNumber{3};  ///< Version number of the force field format.
+  std::uint64_t versionNumber{4};  ///< Version number of the force field format.
 
   std::vector<VDWParameters>
       data{};  ///< Interaction parameters between pseudo-atoms; size is numberOfPseudoAtoms squared.
@@ -166,16 +168,7 @@ export struct ForceField
   /// only accurate to about 1e-6, so tests that finite-difference the energy against a closed-form Hessian through
   /// heavy cancellation need the exact evaluation. Not serialized.
   bool useEwaldRealSpaceTable{true};
-  // Execution policies from the current input, including when resuming from a binary restart.
-  std::optional<bool> mbxParallelCO2CBMC;
-  bool mbxGPUCBMCTrialEnergies{false};
-  bool mbxGPUCBMCResidentGuests{false};
-  bool mbxGPUCBMCBufferedTransfers{false};
-  bool gpuFrameworkPairDifference{};
-  bool gpuCBMCReusePacking{};
-  bool mbxGPUCBMCTrialGeometry{};
-  bool mbxGPUCBMCInlineRotations{};
-  bool mbxProfileCBMC{false};
+  MBXCBMCOptions mbxCBMC{};  ///< How the CBMC trials of an MBX system are evaluated. Not serialized.
 
   bool useCharge{true};          ///< Indicates if charges are used in calculations.
   bool omitEwaldFourier{false};  ///< If true, omits the Fourier component in Ewald summation.

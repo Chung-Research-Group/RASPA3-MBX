@@ -71,12 +71,14 @@ export struct ReweightedHistogramParameters
   std::size_t reweightingNumberOfPressures{100};
   /// Max |Δg_i| for WHAM free-energy self-consistency (default matches common practice).
   double whamTolerance{1.0e-6};
-  /// Maximum WHAM free-energy iterations for the pooled and per-block solves.
+  /// Maximum WHAM free-energy iterations for the pooled and leave-one-block-out solves.
   std::size_t whamMaximumIterations{1000000};
   /// Cap on unbiased GCMC occupancy scouts (BET auto N_max and WHAM ladder probes).
   std::size_t betScoutMaximumCycles{15000};
   bool computeBET{false};
   std::optional<std::size_t> randomSeed{};
+  /// End the equilibration when the bias has converged; 'numberOfEquilibrationCycles' is then the limit.
+  bool automaticEquilibration{false};
 };
 
 /// One point of a WHAM-reweighted isotherm, after the analysis has run.
@@ -117,10 +119,20 @@ export struct ReweightedHistogram
     double energy;                    ///< Potential energy U [internal energy units].
     std::uint32_t numberOfMolecules;  ///< Molecule count N of the single adsorbate component.
     std::uint32_t block;              ///< Block index (for the per-block error estimation).
+    double weight{1.0};               ///< Number of production cycles the sample counts for.
 
     friend Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const Sample& s);
     friend Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, Sample& s);
   };
+
+  /**
+   * \brief Merges the samples of the last block that have the same molecule count and lie in one energy cell.
+   *
+   * The merged sample has the summed weight and the mean energy. With a fractional molecule every inner step at
+   * lambda = 0 is a sample; the merging bounds the memory, and the size of the restart file, by the number of
+   * cells that were visited.
+   */
+  static void mergeSamplesOfLastBlock(std::vector<Sample>& samples, double energyCellWidth);
 
   ReweightedHistogram() = delete;
   ReweightedHistogram(const ReweightedHistogram&) = delete;
@@ -143,7 +155,7 @@ export struct ReweightedHistogram
                       ReweightedHistogramParameters parameters = {});
 
   /// Version number for serialization.
-  std::uint64_t versionNumber{1};
+  std::uint64_t versionNumber{2};
 
   RandomNumber random;  ///< Random number generator (seeding + swap acceptance).
 
@@ -151,6 +163,9 @@ export struct ReweightedHistogram
   std::size_t numberOfPreInitializationCycles;  ///< Number of pre-initialization cycles.
   std::size_t numberOfInitializationCycles;     ///< Number of initialization cycles.
   std::size_t numberOfEquilibrationCycles;      ///< Number of equilibration cycles.
+  /// The equilibration ends when the bias has converged. 'numberOfEquilibrationCycles' is the limit until then,
+  /// and becomes the number of cycles that were done.
+  bool automaticEquilibration{false};
 
   std::size_t printEvery;               ///< Frequency of printing status reports.
   std::size_t optimizeMCMovesEvery;     ///< Frequency of optimizing MC moves.
@@ -169,7 +184,7 @@ export struct ReweightedHistogram
   std::size_t reweightingNumberOfPressures;  ///< Number of log-spaced pressures of the reweighted isotherms.
   /// Max |Δg_i| between successive WHAM free-energy iterates for convergence.
   double whamTolerance{1.0e-6};
-  /// Maximum WHAM free-energy iterations for the pooled and per-block solves.
+  /// Maximum WHAM free-energy iterations for the pooled and leave-one-block-out solves.
   std::size_t whamMaximumIterations{1000000};
   /// Cap on unbiased GCMC occupancy scouts (BET auto N_max and WHAM ladder probes).
   std::size_t betScoutMaximumCycles{15000};
@@ -217,9 +232,10 @@ export struct ReweightedHistogram
   bool whamConverged{true};
   double whamResidual{0.0};
   std::size_t whamIterations{0};
-  std::size_t whamUnconvergedBlocks{0};
+  std::size_t whamUnconvergedBlocks{0};   ///< Solves with one block left out that did not converge.
+  std::size_t whamDisconnectedBlocks{0};  ///< Blocks whose state points do not overlap within the block.
 
-  /// Per-block WHAM solves that failed the residual tolerance test (0-based production windows).
+  /// The WHAM solves with one block left out that failed (the 0-based production block that was left out).
   struct UnconvergedBlock
   {
     std::size_t index{};
@@ -284,6 +300,11 @@ export struct ReweightedHistogram
    */
   void run();
 
+  /// Whether the bias has converged in every replica: the end of an automatic equilibration.
+  bool equilibrationHasConverged() const;
+  /// Reports how an automatic equilibration ended.
+  void writeAutomaticEquilibration();
+
   /**
    * \brief Sets up the replicas, output files and interpolation grids.
    */
@@ -299,6 +320,11 @@ export struct ReweightedHistogram
    * \brief One Monte Carlo cycle of a single replica.
    */
   void performReplicaCycle(std::size_t replicaId, SimulationStage stage, std::size_t currentBlock);
+
+  /**
+   * \brief Appends the (N, U) pair of the current configuration of a replica, which counts for 'weight' cycles.
+   */
+  void recordReweightingSample(std::size_t replicaId, std::size_t block, double weight);
 
   /**
    * \brief One sweep of configuration-swap attempts, alternating between the temperature and the

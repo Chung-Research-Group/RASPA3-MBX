@@ -15,7 +15,7 @@
 namespace OrientationKernel
 {
 // Callers convert energy coefficients to a common unit and supply minimum-image
-// displacements. The cutoff is unshifted. Radial pair terms are evaluated separately.
+// displacements. Radial pair terms are evaluated separately.
 struct AngularMorse
 {
   double D, a, r0, kappa, c0;
@@ -24,6 +24,7 @@ struct AngularMorse
   // Gaussian shift of the Morse equilibrium distance in cosine space.
   // Amplitude in length units. The local exponential keeps its original center.
   double shift{}, shiftCos{}, shiftWidth{1.0};
+  double switchOn{};  // Zero keeps the original unshifted cutoff.
 };
 
 struct Gaussian
@@ -87,15 +88,28 @@ RASPA_ORIENTATION_HD inline PairResult<V> angular(V mgMinusO, V cMinusO, const A
   const double prefactor = p.D * std::exp(-p.kappa * d * d) * x;
   const double morse = prefactor * (x - 2.0);
   const double local = p.A == 0.0 ? 0.0 : -p.A * std::exp(-p.beta * (r - p.rref) - p.localKappa * d * d);
-  if (morseSum) *morseSum += morse;
-  if (localSum) *localSum += local;
   const double morseDr = 2.0 * p.a * prefactor * (1.0 - x);
   const double dr = morseDr - p.beta * local;
   // Only the Morse part depends on the shifted radius. At fixed r its
   // additional derivative is -(dU_M/dr) (d r_eq/dc).
   double dc = -2.0 * d * (p.kappa * morse + p.localKappa * local);
   if (p.shift != 0.0) dc -= morseDr * dEquilibriumDc;
-  return Detail::gradients(u, v, r, s, c, morse + local, dr, dc);
+  const double energy = morse + local;
+  if (p.switchOn > 0.0 && r > p.switchOn)
+  {
+    // Quintic switch with zero first and second derivatives at both boundaries.
+    const double width = p.cutoff - p.switchOn;
+    const double t = (r - p.switchOn) / width;
+    const double q = 1.0 - t;
+    const double sw = q * q * q * (1.0 + t * (3.0 + 6.0 * t));
+    const double dsw = -30.0 * t * t * q * q / width;
+    if (morseSum) *morseSum += sw * morse;
+    if (localSum) *localSum += sw * local;
+    return Detail::gradients(u, v, r, s, c, sw * energy, sw * dr + dsw * energy, sw * dc);
+  }
+  if (morseSum) *morseSum += morse;
+  if (localSum) *localSum += local;
+  return Detail::gradients(u, v, r, s, c, energy, dr, dc);
 }
 
 // One Gaussian basis function per linker atom and guest molecule. The

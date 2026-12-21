@@ -41,6 +41,10 @@ void TransitionMatrix::initialize()
   }
 
   const std::size_t numberOfChainStates = this->numberOfChainStates();
+  if (!directCBMC.empty()) directCBMC.assign(numberOfMoleculeStates(), double3{});
+  lambdaAttempts.clear();
+  localFugacityRatio.clear();
+  localCMatrix.clear();
   cmatrix.assign(numberOfChainStates, double3(0.0, 0.0, 0.0));
   // the bias is a logarithm (biasFactor is exp(bias[new] - bias[old]) and the rebuild sets bias = -ln Pi): it
   // starts at zero, like ln Pi
@@ -66,15 +70,8 @@ void TransitionMatrix::initialize()
 //   rescale every row by the same move-mix factor, which cancels in the detailed-balance ratio.
 // 1D-N CFCMC lambda hop: double3(0.0, 0.0, 0.0) — skip (integer N is unchanged).
 // (N, λ) chain: a lambda hop is a real ±1 step and is recorded like insertion/deletion.
-void TransitionMatrix::updateMatrix(double3 Pacc, std::size_t oldN)
+static void addAcceptance(double3& row, double3 Pacc)
 {
-  updateMatrix(Pacc, oldN, currentLambdaBin);
-}
-
-void TransitionMatrix::updateMatrix(double3 Pacc, std::size_t oldN, std::size_t oldLambdaBin)
-{
-  if (!doTMMC || joint) return;
-
   if (Pacc.x == 0.0 && Pacc.y == 0.0 && Pacc.z == 0.0) return;
 
   // A non-finite entry (an acceptance that overflowed, or inf * 0) would poison the row for the rest of the run:
@@ -99,10 +96,59 @@ void TransitionMatrix::updateMatrix(double3 Pacc, std::size_t oldN, std::size_t 
 
   Pacc.clamp(0.0, 1.0);
 
+  row += Pacc;
+}
+
+// Count the proposal before any overlap, growth failure or boundary rejection.
+// A zero acceptance in the collection matrix alone cannot identify its direction.
+void TransitionMatrix::recordLambdaAttempt(std::size_t oldN, std::size_t oldBin, bool up)
+{
+  if (lambdaAttempts.empty()) return;
+  const auto i = chainIndex(oldN, oldBin);
+  if (i >= lambdaAttempts.size()) return;
+  ++(up ? lambdaAttempts[i].z : lambdaAttempts[i].x);
+}
+
+void TransitionMatrix::recordDirectCBMC(double3 acceptance, std::size_t oldN)
+{
+  if (!doTMMC || joint || currentLambdaBin != 0uz || oldN < minMacrostate || oldN - minMacrostate >= directCBMC.size())
+    return;
+  addAcceptance(directCBMC[oldN - minMacrostate], acceptance);
+}
+
+void TransitionMatrix::updateMatrix(double3 Pacc, std::size_t oldN)
+{
+  updateMatrix(Pacc, oldN, currentLambdaBin);
+}
+
+void TransitionMatrix::updateMatrix(double3 Pacc, std::size_t oldN, std::size_t oldLambdaBin)
+{
+  if (!doTMMC || joint) return;
+
   const std::size_t index = chainIndex(oldN, oldLambdaBin);
   if (index >= cmatrix.size()) return;
 
-  cmatrix[index] += Pacc;
+  addAcceptance(cmatrix[index], Pacc);
+  if (localCMatrix.empty()) return;
+
+  // Use the original Metropolis ratio, before clipping and before the
+  // sampling bias. The reverse proposal on a link uses the reciprocal
+  // multiplier. A failed trial still contributes a full stay.
+  if (Pacc.z > 0.0)
+  {
+    // The raw ratio can reach exp(700). Test for saturation before
+    // rescaling so even the most favorable proposals stay finite.
+    const double ratio = localFugacityRatio[index + 1uz];
+    Pacc.z = Pacc.z >= 1.0 / ratio ? 1.0 : Pacc.z * ratio;
+    Pacc.y = 1.0 - Pacc.z;
+  }
+  else if (Pacc.x > 0.0)
+  {
+    const double ratio = localFugacityRatio[index];
+    Pacc.x = Pacc.x >= ratio ? 1.0 : Pacc.x / ratio;
+    Pacc.y = 1.0 - Pacc.x;
+  }
+  addAcceptance(localCMatrix[index], Pacc);
 };
 
 void TransitionMatrix::updateHistogram(std::size_t N, std::size_t lambdaBin)
@@ -200,7 +246,7 @@ double TransitionMatrix::biasFactor(std::size_t newN, std::size_t oldN, std::siz
 };
 
 // From Vince Shen's pseudo code//
-void TransitionMatrix::adjustBias()
+void TransitionMatrix::adjustBias(BiasUpdate update, bool write)
 {
   if (!doTMMC || !useBias || !useTMBias) return;
 
@@ -208,7 +254,7 @@ void TransitionMatrix::adjustBias()
   // it is a division by zero)
   if (updateTMEvery == 0uz || (numberOfSteps % updateTMEvery != 0) || numberOfSteps == 0) return;
 
-  recomputeLnPiAndBias();
+  recomputeLnPiAndBias(update, write);
 };
 
 // Errington/Shen hybrid, second half: Wang-Landau explores the window, the transition-matrix bias
@@ -235,7 +281,7 @@ void TransitionMatrix::switchToTMBias()
   recomputeLnPiAndBias();
 };
 
-void TransitionMatrix::recomputeLnPiAndBias()
+void TransitionMatrix::recomputeLnPiAndBias(BiasUpdate update, bool write)
 {
   numberOfUpdates++;
 
@@ -267,8 +313,7 @@ void TransitionMatrix::recomputeLnPiAndBias()
   // x: -1; y: 0; z: +1//
   for (std::size_t i = minVisitedN; i < maxVisitedN; i++)
   {
-    const double forwardTotal = cmatrix[i].x + cmatrix[i].y + cmatrix[i].z;
-    const double reverseTotal = cmatrix[i + 1].x + cmatrix[i + 1].y + cmatrix[i + 1].z;
+    const auto [forwardTotal, reverseTotal] = linkDenominators(cmatrix, lambdaAttempts, i);
     if (linkSupported(i))
     {
       const double forward = std::log(cmatrix[i].z) - std::log(forwardTotal);
@@ -330,10 +375,10 @@ void TransitionMatrix::recomputeLnPiAndBias()
     // paid for: outside the sampled range this ln pi is flat by construction (the loops above fill it with
     // the value at the edge), so the walker would lose the very gradient that carries it into the states
     // the collection matrix has not reached yet.
-    if (!useWangLandau) bias[i] = -lnpi[i];
+    if (update == BiasUpdate::Adapt && !useWangLandau) bias[i] = -lnpi[i];
   }
 
-  writeStatistics();
+  if (write) writeStatistics();
 };
 
 // Reset the collection matrix and the visit histogram but keep the bias (including the
@@ -347,6 +392,9 @@ void TransitionMatrix::clearStatisticsKeepBias()
 
   numberOfSteps = 0;
   numberOfUpdates = 0;
+  std::fill(lambdaAttempts.begin(), lambdaAttempts.end(), double3{});
+  std::fill(directCBMC.begin(), directCBMC.end(), double3{});
+  std::ranges::fill(localCMatrix, double3{});
   std::fill(cmatrix.begin(), cmatrix.end(), double3(0.0, 0.0, 0.0));
   std::fill(histogram.begin(), histogram.end(), 0uz);
   // ln Pi belongs to the statistics that were dropped (the bias is kept on its own): left in place it was written
@@ -364,6 +412,9 @@ void TransitionMatrix::clearCMatrix()
   numberOfSteps = 0;
   numberOfUpdates = 0;
   double3 temp = {0.0, 0.0, 0.0};
+  std::fill(lambdaAttempts.begin(), lambdaAttempts.end(), double3{});
+  std::fill(directCBMC.begin(), directCBMC.end(), double3{});
+  std::ranges::fill(localCMatrix, double3{});
   std::fill(cmatrix.begin(), cmatrix.end(), temp);
   std::fill(histogram.begin(), histogram.end(), 0.0);
   std::fill(lnpi.begin(), lnpi.end(), 0.0);
@@ -469,6 +520,7 @@ void TransitionMatrix::writeStatistics()
 {
   if (joint)
   {
+    if (!joint->equilibration) joint->recomputeProductionLnPi();
     joint->writeStatistics(statisticsFileName);
     return;
   }
@@ -549,7 +601,13 @@ void TransitionMatrix::writeStatistics()
       std::print(textTMMCFile, "#            directions; lnpi is carried flat across an unsupported link, and its\n");
       std::print(textTMMCFile, "#            differences are estimates only inside one segment; -1: not visited)\n");
       std::print(textTMMCFile, "# the chain ends at (maximum, 0): the window bounds are integer states\n");
-      std::print(textTMMCFile, "N k CM[-1] CM[0] CM[1] bias lnpi Forward_lnpi Reverse_lnpi histogram segment\n");
+      if (!lambdaAttempts.empty())
+      {
+        std::print(textTMMCFile, "# column 12: attempts[-1]\n");
+        std::print(textTMMCFile, "# column 13: attempts[+1]\n");
+      }
+      std::print(textTMMCFile, "N k CM[-1] CM[0] CM[1] bias lnpi Forward_lnpi Reverse_lnpi histogram segment{}\n",
+                 lambdaAttempts.empty() ? "" : " attempts[-1] attempts[+1]");
       const std::size_t nLambda = lambdaBinCount();
       for (std::size_t j = minMacrostate; j < maxMacrostate + 1; j++)
       {
@@ -557,9 +615,12 @@ void TransitionMatrix::writeStatistics()
         {
           const std::size_t index = chainIndex(j, k);
           if (index >= cmatrix.size()) continue;
-          std::print(textTMMCFile, "{} {} {} {} {} {} {} {} {} {} {}\n", j, k, cmatrix[index].x, cmatrix[index].y,
+          std::print(textTMMCFile, "{} {} {} {} {} {} {} {} {} {} {}", j, k, cmatrix[index].x, cmatrix[index].y,
                      cmatrix[index].z, bias[index], lnpi[index], forward_lnpi[index], reverse_lnpi[index],
                      histogram[index], segment[index]);
+          if (!lambdaAttempts.empty())
+            std::print(textTMMCFile, " {} {}", lambdaAttempts[index].x, lambdaAttempts[index].z);
+          std::print(textTMMCFile, "\n");
         }
       }
     }
@@ -601,6 +662,11 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const Transi
   archive << m.numberOfLambdaBins;
   archive << m.currentLambdaBin;
   archive << m.joint;
+  archive << m.directCBMC;
+  archive << m.lambdaGrid;
+  archive << m.lambdaAttempts;
+  archive << m.localFugacityRatio;
+  archive << m.localCMatrix;
 
 #if DEBUG_ARCHIVE
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
@@ -652,6 +718,36 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, TransitionMa
   archive >> m.numberOfLambdaBins;
   archive >> m.currentLambdaBin;
   if (versionNumber >= 2) archive >> m.joint;
+  m.directCBMC.clear();
+  m.lambdaGrid.clear();
+  m.lambdaAttempts.clear();
+  if (versionNumber >= 3)
+  {
+    archive >> m.directCBMC;
+    archive >> m.lambdaGrid;
+    if ((!m.directCBMC.empty() && m.directCBMC.size() != m.numberOfMoleculeStates()) ||
+        (!m.lambdaGrid.empty() && m.lambdaGrid.size() != m.lambdaBinCount()))
+      throw std::runtime_error("TransitionMatrix: incompatible direct CBMC matrix or lambda grid");
+  }
+  if (versionNumber >= 4)
+  {
+    archive >> m.lambdaAttempts;
+    if (!m.lambdaAttempts.empty() && (!m.lambdaChain() || m.lambdaAttempts.size() != m.cmatrix.size()))
+      throw std::runtime_error("TransitionMatrix: incompatible lambda proposal counts");
+  }
+  m.localFugacityRatio.clear();
+  m.localCMatrix.clear();
+  if (versionNumber >= 5)
+  {
+    archive >> m.localFugacityRatio;
+    archive >> m.localCMatrix;
+    if ((!m.localCMatrix.empty() || !m.localFugacityRatio.empty()) &&
+        (m.joint || !m.directCBMC.empty() || (m.lambdaChain() && m.lambdaAttempts.empty()) ||
+         m.localCMatrix.size() != m.cmatrix.size() || m.cmatrix.size() != m.numberOfChainStates() ||
+         m.localFugacityRatio.size() != m.localCMatrix.size() + 1uz ||
+         !std::ranges::all_of(m.localFugacityRatio, [](double x) { return isFiniteValue(x) && x > 0.0; })))
+      throw std::runtime_error("TransitionMatrix: invalid local fugacity statistics");
+  }
 
 #if DEBUG_ARCHIVE
   std::uint64_t magicNumber;

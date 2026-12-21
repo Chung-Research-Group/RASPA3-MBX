@@ -946,9 +946,9 @@ void System::createEnergyBiasGrids(std::ostream& stream, bool verbose)
                                                   .netChargeFramework = netChargeFramework,
                                                   .beta = beta,
                                                   .usesMBX = usesMBX(),
-                                                  .mbxFlexibleWater = mbxFlexibleWater,
-                                                  .mbxSettings = mbxSettings,
-                                                  .mbxFrameworkPermanentEnergy = mbxFrameworkPermanentEnergy,
+                                                  .mbxFlexibleWater = mbx.flexibleWater,
+                                                  .mbxSettings = mbx.settings,
+                                                  .mbxFrameworkPermanentEnergy = mbx.frameworkPermanentEnergy,
                                                   .settings = energyBiasSettings,
                                                   .hasDynamicFramework = static_cast<bool>(uffHost),
                                                   .verbose = verbose});

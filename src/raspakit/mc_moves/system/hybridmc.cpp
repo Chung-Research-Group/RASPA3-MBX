@@ -495,10 +495,10 @@ std::optional<RunningEnergy> MC_Moves::hybridMCMove(RandomNumber& random, System
     savedFrameworkDynamics.assign(frameworkDynamicsData.begin(), frameworkDynamicsData.end());
   }
 
-  const double savedMBXFrameworkPermanentEnergy = system.mbxFrameworkPermanentEnergy;
-  const bool savedMBXFrameworkPermanentEnergyValid = system.mbxFrameworkPermanentEnergyValid;
-  const std::array<double, 9> savedMBXFrameworkHostCell = system.mbxFrameworkEnergyHostCell;
-  const std::vector<double> savedMBXFrameworkHostXYZ = system.mbxFrameworkEnergyHostXYZ;
+  const double savedMBXFrameworkPermanentEnergy = system.mbx.frameworkPermanentEnergy;
+  const bool savedMBXFrameworkPermanentEnergyValid = system.mbx.frameworkPermanentEnergyValid;
+  const std::array<double, 9> savedMBXFrameworkHostCell = system.mbx.frameworkEnergyHostCell;
+  const std::vector<double> savedMBXFrameworkHostXYZ = system.mbx.frameworkEnergyHostXYZ;
 
   // the old configuration, structure factors and electric field back into the system
   const auto restoreSavedConfiguration = [&]
@@ -513,10 +513,10 @@ std::optional<RunningEnergy> MC_Moves::hybridMCMove(RandomNumber& random, System
       std::copy(savedFrameworkAtoms.begin(), savedFrameworkAtoms.end(), frameworkAtomData.begin());
       std::copy(savedFrameworkDynamics.begin(), savedFrameworkDynamics.end(), frameworkDynamicsData.begin());
     }
-    system.mbxFrameworkPermanentEnergy = savedMBXFrameworkPermanentEnergy;
-    system.mbxFrameworkPermanentEnergyValid = savedMBXFrameworkPermanentEnergyValid;
-    system.mbxFrameworkEnergyHostCell = savedMBXFrameworkHostCell;
-    system.mbxFrameworkEnergyHostXYZ = savedMBXFrameworkHostXYZ;
+    system.mbx.frameworkPermanentEnergy = savedMBXFrameworkPermanentEnergy;
+    system.mbx.frameworkPermanentEnergyValid = savedMBXFrameworkPermanentEnergyValid;
+    system.mbx.frameworkEnergyHostCell = savedMBXFrameworkHostCell;
+    system.mbx.frameworkEnergyHostXYZ = savedMBXFrameworkHostXYZ;
     system.storedEik = savedStoredEik;
     if (system.forceField.computePolarization)
     {

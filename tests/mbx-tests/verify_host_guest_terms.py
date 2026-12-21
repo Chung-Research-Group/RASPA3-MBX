@@ -1,8 +1,10 @@
-"""Validate Final FF retained-state component logs against frames and optional old-binary run.
+"""Validate retained-state component logs against frames and optional old-binary run.
 
 Usage: python verify_host_guest_terms.py <run-dir> [--reference <pre-patch-dir>]
-Requires NumPy. For short replays only. Inputs must use one CO2 component, 120-degree cell, atom order C,O,O,
-unshifted Final FF and MBXWriteProductionFrames. HMC uses paired uff-host.xyz frames only.
+Requires NumPy. For short replays only. Inputs must use one rigid triatomic AB2 component, X-aligned periodic cell,
+unshifted pair terms and MBXWriteProductionFrames. Angular Morse rows can have 10, 11, 13 or 14
+values (or named SwitchOn / ShiftParameters keys).
+HMC uses paired uff-host.xyz frames only.
 """
 import argparse
 from collections import Counter
@@ -37,10 +39,16 @@ def js(p):
 
 
 def vectors(box):
-    check(all(abs(box['angle-'+k] - v) < 1e-8 for k, v in zip(('alpha','beta','gamma'), (90,90,120))),
-          'Test requires a hexagonal cell')
     a, b, c = (box['length-'+k] for k in 'abc')
-    return np.array([[a,0,0], [-0.5*b,math.sqrt(.75)*b,0], [0,0,c]])
+    alpha, beta, gamma = (math.radians(box['angle-'+k]) for k in ('alpha', 'beta', 'gamma'))
+    ca, cb, cg = math.cos(alpha), math.cos(beta), math.cos(gamma)
+    sg = math.sin(gamma)
+    check(sg > 1e-8, 'Invalid cell angle gamma')
+    cx = c * cb
+    cy = c * (ca - cb * cg) / sg
+    cz_sq = c * c - cx * cx - cy * cy
+    check(cz_sq > 1e-12, 'Degenerate cell volume')
+    return np.array([[a, 0.0, 0.0], [b * cg, b * sg, 0.0], [cx, cy, math.sqrt(cz_sq)]])
 
 
 def hosts(path, system, unit):
@@ -61,7 +69,7 @@ def hosts(path, system, unit):
         yield None, np.tile([r[1] for r in xyz], int(dims.prod())), frac@unit
 
 
-def independent(ff, unit, types, host, gas):
+def independent(ff, unit, types, host, gas, guest_sites=None):
     """Evaluate the nine terms without calling a RASPA routine or using the component log."""
     inv = np.linalg.inv(unit)
     def mic(z):
@@ -70,23 +78,35 @@ def independent(ff, unit, types, host, gas):
     result = np.zeros(len(HG))
     if gas.size == 0:
         return result
+    morse_terms = ff['FrameworkMoleculeAngularMorse']['Terms']
+    centers = {r['names'][0] for r in morse_terms}
+    center_guest, terminal_guest = morse_terms[0]['names'][1], morse_terms[0]['names'][2]
+    ic, it1, it2 = 0, 1, 2
+    if guest_sites and len(guest_sites) == 3:
+        ic = guest_sites.index(center_guest)
+        it1, it2 = [idx for idx, s in enumerate(guest_sites) if s == terminal_guest]
     gas = np.asarray(gas).reshape(-1,3,3)
-    c, o1, o2 = gas.transpose(1,0,2)
+    sites = gas.transpose(1,0,2)
+    c, o1, o2 = sites[ic], sites[it1], sites[it2]
     axis = mic(o1-c) - mic(o2-c)
     cut = ff['CutOffFrameworkVDW']
-    centers = {r['names'][0] for r in ff['FrameworkMoleculeAngularMorse']['Terms']}
     for entry in ff['BinaryInteractions']:
         kind, guest = entry['names']
+        if guest not in (center_guest, terminal_guest) or entry['type'] == 'none':
+            continue
         p = entry['parameters']
         h = host[types == kind]
         if not len(h):
             continue
-        for pos in ([c] if guest == 'Cco2' else [o1, o2]):
+        for pos in ([c] if guest == center_guest else [o1, o2]):
             dr = mic(h[:,None] - pos)
             dist = np.linalg.norm(dr,axis=-1)
             idx = np.nonzero(dist < cut)
             r = dist[idx]
-            if entry['type'] == 'hydrated-ion-water':
+            if kind in centers and entry['type'] == 'morse':
+                w = np.exp(p[1]*(p[2]-r))
+                v = np.array([(p[0]*(w*w - 2*w)).sum(), 0., 0.])
+            elif entry['type'] == 'hydrated-ion-water':
                 check(p[2] == 0, 'Nonzero r^-4 term')
                 v = np.array([-p[4]/r**12, -p[3]/r**6, p[0]*np.exp(-p[1]*r)]).sum(axis=1)
             elif entry['type'] == '12-6':
@@ -95,12 +115,15 @@ def independent(ff, unit, types, host, gas):
                 check(entry['type'] == 'lennard-jones', entry['type'])
                 v = 4*p[0]*np.array([((p[1]/r)**12).sum(), -((p[1]/r)**6).sum(), 0])
             if kind in centers:
-                result[int(guest == 'Oco2')] += sum(v)
+                result[int(guest == terminal_guest)] += sum(v)
             else:
                 result[2:5] += v
-    for entry in ff['FrameworkMoleculeAngularMorse']['Terms']:
+    for entry in morse_terms:
         h = host[types == entry['names'][0]]
         D, a, r0, k, c0, A, b, d, t, rc, *opt = entry['parameters']
+        check(len(opt) in (0, 1, 3, 4), 'Unknown angular Morse format')
+        sw = opt[0] if len(opt) == 1 else (opt[3] if len(opt) == 4 else entry.get('SwitchOn'))
+        sh = opt[:3] if len(opt) in (3, 4) else entry.get('ShiftParameters')
         for pos in (o1, o2):
             dr = mic(h[:,None] - pos)
             dist = np.linalg.norm(dr,axis=-1)
@@ -108,10 +131,16 @@ def independent(ff, unit, types, host, gas):
             r = dist[idx]
             oc = mic(c - pos)[idx[1]]
             x = (dr[idx]*oc).sum(1)/(r*np.linalg.norm(oc,axis=1))
-            shift = opt[0]*np.exp(-0.5*((x-opt[1])/opt[2])**2) if opt and entry.get('AngleDependentR0', True) else 0.
+            scale, shift = 1., 0.
+            if sw is not None:
+                check(0 < sw < rc, 'Invalid angular Morse switch radius')
+                u = np.clip((r-sw)/(rc-sw), 0., 1.)
+                scale = 1. - 10*u**3 + 15*u**4 - 6*u**5
+            if sh is not None and entry.get('AngleDependentR0', True):
+                shift = sh[0]*np.exp(-0.5*((x-sh[1])/sh[2])**2)
             y = np.exp(-a*(r-r0-shift))
-            result[5] += (D*((1-y)**2-1)*np.exp(-k*(x-c0)**2)).sum()
-            result[6] -= (A*np.exp(-b*(r-d)-t*(x-c0)**2)).sum()
+            result[5] += (scale*D*((1-y)**2-1)*np.exp(-k*(x-c0)**2)).sum()
+            result[6] -= (scale*A*np.exp(-b*(r-d)-t*(x-c0)**2)).sum()
     orientation = ff.get('FrameworkMoleculeOrientation', {})
     basis = orientation.get('Terms', []) if orientation.get('Enabled', True) else []
     for kind in set(types):
@@ -186,13 +215,16 @@ def verify(d, ref=None):
         last = end
     info.update(legacy_checked=nchecked,legacy_max_abs=max_error if nchecked else None)
     check(max_error < 1e-7, 'Legacy event mismatch '+str(max_error))
+    comp_file = d / (comp['Name'] + '.json')
+    comp_js = js(comp_file) if comp_file.exists() else {}
+    guest_sites = [row[0] for row in comp_js.get('Atoms', [])] if isinstance(comp_js.get('Atoms'), list) else None
     ds = []
     for c,types,h in hosts(d,s,unit):
         for i in ([c] if c else frames):
             if i not in frames:
                 continue
             g = np.asarray(frames[i].get(comp['Name'],[]),float)
-            dst = independent(ff,unit,types,h,g)
+            dst = independent(ff,unit,types,h,g,guest_sites)
             diff = abs(dst-[vals[k][i-1] for k in HG])
             ds.append(diff)
             check(max(diff)<1e-7, f'{d} cycle {i}, max error {max(diff)}, terms {diff}')

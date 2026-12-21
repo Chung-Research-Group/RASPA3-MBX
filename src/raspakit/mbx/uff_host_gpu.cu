@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -28,18 +29,23 @@ struct Host {
   const unsigned char *skip;
   const int *ids;
   const double *coeff;
-  double a, h, c;
+  double ax, by, cz, bx, cx, cy;
   int n, target;
 
-  // The caller supplies lattice rows (a,0,0), (-a/2,h,0), (0,0,c).
+  // The caller supplies X-aligned lattice columns (ax,0,0), (bx,by,0), (cx,cy,cz).
   __device__ Vec diff(int i, int j) const {
     const double *p = xyz + 3ull*i, *q = xyz + 3ull*j;
     Vec v{p[0]-q[0],p[1]-q[1],p[2]-q[2]};
-    double b = nearbyint(v.y/h);
-    v.y -= b*h;
-    v.x += .5*a*b;
-    v.x -= a*nearbyint(v.x/a);
-    v.z -= c*nearbyint(v.z/c);
+    double nc = nearbyint(v.z/cz);
+    v.z -= nc*cz;
+    if (cx!=0. || cy!=0.) {
+      v.y -= nc*cy;
+      v.x -= nc*cx;
+    }
+    double nb = nearbyint(v.y/by);
+    v.y -= nb*by;
+    v.x -= nb*bx;
+    v.x -= ax*nearbyint(v.x/ax);
     return v;
   }
 
@@ -145,8 +151,17 @@ template<class T> struct Buffer {
   }
 };
 
+inline bool validBox6(const double* box) {
+  if (!box) return false;
+  for (int k=0;k<3;k++) if (!(box[k]>0.) || !std::isfinite(box[k])) return false;
+  for (int k=3;k<6;k++) if (!std::isfinite(box[k])) return false;
+  return true;
+}
+
 struct Scratch {
   int device;
+  std::uint64_t topologyId=0;
+  size_t cachedN=0,cachedT=0;
   Buffer<double> xyz,sig,eps,coeff,partials;
   Buffer<int> ids;
   Buffer<unsigned char> skip;
@@ -165,12 +180,11 @@ struct Scratch {
 } // namespace
 
 // Returns cudaSuccess (zero) only after a completed, finite energy calculation.
-extern "C" int raspa_uff_gpu_energy(int n,const double* xyz,const double* sig,
+extern "C" int raspa_uff_gpu_energy(std::uint64_t topology_id,int n,const double* xyz,const double* sig,
     const double* eps,const unsigned char* skip,int nt,const int* ids,
     const double* coeff,const double* box,int target,double* energy) noexcept {
   if (n<=0 || nt<0 || target < -1 || target>=n || !xyz || !sig || !eps || !skip ||
-      (nt && (!ids || !coeff)) || !box || !energy) return cudaErrorInvalidValue;
-  for (int k=0;k<3;k++) if (!(box[k]>0.) || !std::isfinite(box[k])) return cudaErrorInvalidValue;
+      (nt && (!ids || !coeff)) || !validBox6(box) || !energy) return cudaErrorInvalidValue;
   thread_local std::unique_ptr<Scratch> cache;
   try {
     int device;
@@ -178,9 +192,7 @@ extern "C" int raspa_uff_gpu_energy(int n,const double* xyz,const double* sig,
     if (!cache || cache->device!=device) cache=std::make_unique<Scratch>(device);
     Scratch &s=*cache;
     const size_t N=n,T=nt;
-    // Validate changed topology before any device indexing. A change in N
-    // invalidates the validation even if all term IDs are byte-identical.
-    if (s.sig.mirror.size()!=N || !s.ids.matches(ids,5*T)) {
+    if (topology_id==0 || s.topologyId!=topology_id || s.cachedN!=N || s.cachedT!=T) {
       for (size_t t=0;t<T;t++) {
         const int *id=ids+5*t;
         if (id[0]<1 || id[0]>5) return cudaErrorInvalidValue;
@@ -188,26 +200,29 @@ extern "C" int raspa_uff_gpu_energy(int n,const double* xyz,const double* sig,
         for (int k=1;k<=arity;k++) if (id[k]<0 || id[k]>=n) return cudaErrorInvalidValue;
         for (int k=arity+1;k<=4;k++) if (id[k]!=-1) return cudaErrorInvalidValue;
       }
-      s.ids.update(ids,5*T);
-    }
-    s.sig.update(sig,N);
-    s.eps.update(eps,N);
-    s.coeff.update(coeff,2*T);
-    // Only one row can enter a local evaluation. A subsequent full evaluation
-    // still checks every byte, including any previously skipped rows.
-    if (target>=0 && s.skip.mirror.size()==N*N) {
-      size_t row=size_t(target)*N;
-      if (std::memcmp(s.skip.mirror.data()+row,skip+row,N)) {
-        check(cudaMemcpy(s.skip.ptr+row,skip+row,N,cudaMemcpyHostToDevice));
-        std::memcpy(s.skip.mirror.data()+row,skip+row,N);
+      if (topology_id!=0) {
+        s.ids.upload(ids,5*T);
+        s.sig.upload(sig,N);
+        s.eps.upload(eps,N);
+        s.coeff.upload(coeff,2*T);
+        s.skip.upload(skip,N*N);
+      } else {
+        s.ids.update(ids,5*T);
+        s.sig.update(sig,N);
+        s.eps.update(eps,N);
+        s.coeff.update(coeff,2*T);
+        s.skip.update(skip,N*N);
       }
-    } else s.skip.update(skip,N*N);
+      s.topologyId=topology_id;
+      s.cachedN=N;
+      s.cachedT=T;
+    }
     s.xyz.upload(xyz,3*N);
     size_t pairs=target<0 ? N*N : N;
     int blocks=int(std::min<size_t>(maxBlocks,(std::max(T,pairs)+threads-1)/threads));
     s.partials.reserve(blocks);
     Host host{s.xyz.ptr,s.sig.ptr,s.eps.ptr,s.skip.ptr,s.ids.ptr,s.coeff.ptr,
-              box[0],box[1],box[2],n,target};
+              box[0],box[1],box[2],box[3],box[4],box[5],n,target};
     partialEnergies<<<blocks,threads>>>(host,T,pairs,s.partials.ptr);
     check(cudaGetLastError());
     double partial[maxBlocks];
@@ -233,13 +248,13 @@ namespace {
 // JointBodies guide-only layout (p0,p1,p2,type,p3,p4) in RASPA internal units.
 // Keep this separate from the four-column endpoint table below.
 constexpr int guidePairStride = 6;
-__global__ void rigidKickKernel(Host h,int nh,int n,const int* t,const double* q,
+__global__ void rigidKickKernel(Host h,int nh,int ns,int n,const int* t,const double* q,
                                const double* pair,int nt,double el,double* out) {
   const int w=threadIdx.x/32,b=(blockDim.x/32)*blockIdx.x+w;
   if(b>=n)return;
   double x=0.,y=0.,z=0.;
   for(int j=(b<nh?nh:0)+threadIdx.x%32;j<n;j+=32) {
-    if(b>=nh && j>=nh && (b-nh)/3==(j-nh)/3)continue;
+    if(b>=nh && j>=nh && (b-nh)/ns==(j-nh)/ns)continue;
     const auto r=h.diff(b,j);
     const double r2=r.dot(r);
     const bool gg=(j>=nh && b>=nh);
@@ -270,17 +285,17 @@ __global__ void rigidKickKernel(Host h,int nh,int n,const int* t,const double* q
   if(threadIdx.x%32==0){out[3*b]=x;out[3*b+1]=y;out[3*b+2]=z;}
 }
 }
-extern "C" int raspa_guest_kick_radial6(int nh,int n,const double* xyz,const int* t,const double* q,
+extern "C" int raspa_guest_kick_radial6(int nh,int ns,int n,const double* xyz,const int* t,const double* q,
  const double* pair,int nt,double el,const double* box,double* out) noexcept {
- if(n<nh||nh<=0||nt<=0||nt>256)return cudaErrorInvalidValue;
+ if(n<nh||nh<=0||ns<1||ns>32||(n-nh)%ns!=0||nt<=0||nt>256||!validBox6(box))return cudaErrorInvalidValue;
  thread_local std::unique_ptr<Scratch> joint;
  try{
    int device;check(cudaGetDevice(&device));
    if(!joint || joint->device!=device)joint=std::make_unique<Scratch>(device);
    auto& s=*joint;s.xyz.upload(xyz,3ull*n);s.sig.update(q,n);s.coeff.update(pair,guidePairStride*nt*nt);
    s.ids.update(t,n);s.partials.reserve(3ull*n);
-   Host h{s.xyz.ptr,nullptr,nullptr,nullptr,nullptr,nullptr,box[0],box[1],box[2],n,-1};
-   rigidKickKernel<<<(n+3)/4,128>>>(h,nh,n,s.ids.ptr,s.sig.ptr,s.coeff.ptr,nt,el,s.partials.ptr);
+   Host h{s.xyz.ptr,nullptr,nullptr,nullptr,nullptr,nullptr,box[0],box[1],box[2],box[3],box[4],box[5],n,-1};
+   rigidKickKernel<<<(n+3)/4,128>>>(h,nh,ns,n,s.ids.ptr,s.sig.ptr,s.coeff.ptr,nt,el,s.partials.ptr);
    check(cudaGetLastError());
    check(cudaMemcpy(out,s.partials.ptr,3ull*n*sizeof(double),cudaMemcpyDeviceToHost));
    for(int i=0;i<3*n;i++)if(!std::isfinite(out[i]))return cudaErrorInvalidValue;
@@ -300,57 +315,72 @@ using uff_motion::timesV;
 __device__ inline Vec read3(const double* x){return {x[0],x[1],x[2]};}
 __device__ inline void write3(double* x, Vec r){x[0]=r.x;x[1]=r.y;x[2]=r.z;}
 
-__device__ inline void rotateGuest(double* xyz,double* state,Vec com,Vec v,Vec w,double dt){
+__device__ inline void rotateGuest(double* xyz,double* state,const double* ref,int ns,
+                                   Vec com,Vec v,Vec w,double dt){
   const Vec next=plusV(com,timesV(v,dt));
-  const double norm2=w.dot(w),len=sqrt(norm2);
-  double s=0.,c=1.;
-  Vec u{0.,0.,0.};
-  if(norm2!=0.){
-    const double half=.5*(dt*len);
-    s=sin(half);c=cos(half);
-    u={s*(w.x/len),s*(w.y/len),s*(w.z/len)};
-  }
-  // Left multiplication by the lab-frame incremental quaternion.
   double* q=state+9;
-  const Vec a=read3(q);const double r=q[3];
-  const double b=c*r-u.x*a.x-u.y*a.y-u.z*a.z;
-  const double x=c*a.x+u.x*r+u.y*a.z-u.z*a.y;
-  const double y=c*a.y-u.x*a.z+u.y*r+u.z*a.x;
-  const double z=c*a.z+u.x*a.y-u.y*a.x+u.z*r;
-  const double l=sqrt(b*b+x*x+y*y+z*z);
-  q[0]=x/l;q[1]=y/l;q[2]=z/l;q[3]=b/l;
+  double qx=q[0],qy=q[1],qz=q[2],qr=q[3];
+  if(ns>1){
+    const double norm2=w.dot(w),len=sqrt(norm2);
+    double s=0.,c=1.;
+    Vec u{0.,0.,0.};
+    if(norm2!=0.){
+      const double half=.5*(dt*len);
+      s=sin(half);c=cos(half);
+      u={s*(w.x/len),s*(w.y/len),s*(w.z/len)};
+    }
+    // Left multiplication by the lab-frame incremental quaternion.
+    const Vec a{qx,qy,qz};const double r=qr;
+    const double b=c*r-u.x*a.x-u.y*a.y-u.z*a.z;
+    const double x=c*a.x+u.x*r+u.y*a.z-u.z*a.y;
+    const double y=c*a.y-u.x*a.z+u.y*r+u.z*a.x;
+    const double z=c*a.z+u.x*a.y-u.y*a.x+u.z*r;
+    const double l=sqrt(b*b+x*x+y*y+z*z);
+    if(l!=0.){qx=x/l;qy=y/l;qz=z/l;qr=b/l;}
+    q[0]=qx;q[1]=qy;q[2]=qz;q[3]=qr;
+  }
   write3(state,next);
-  for(int j=0;j<3;j++){
+  // Exact reconstruction from body-frame reference coordinates eliminates rigid-body drift.
+  const Vec uq{qx,qy,qz};
+  for(int j=0;j<ns;j++){
     double* p=xyz+3*j;
-    const Vec t=minusV(read3(p),com);
-    const Vec t1=timesV(u,2.*u.dot(t)),t2=timesV(t,c*c-u.dot(u)),t3=timesV(u.cross(t),2.*c);
+    const Vec t=read3(ref+3*j);
+    const Vec t1=timesV(uq,2.*uq.dot(t)),t2=timesV(t,qr*qr-uq.dot(uq)),t3=timesV(uq.cross(t),2.*qr);
     write3(p,plusV(next,plusV(plusV(t1,t2),t3)));
   }
 }
 
 // One thread per host atom or rigid molecule. Each force snapshot is read-only.
 // At intermediate positions use two half kicks to keep rounding consistent.
-__global__ void advance(double* state,int nh,int ng,const double* masses,
+__global__ void advance(double* state,int nh,int ns,int ng,const double* masses,
                         double mass,double inertia,double conv,double dt,
-                        const double* uf,const double* pair,int kicks,bool drift){
+                        const double* uf,const double* pair,const double* ref,
+                        const double* nRefXyz,int* nDirty,double triggerDisp2,
+                        int kicks,bool drift){
   const int i=int(blockIdx.x)*int(blockDim.x)+int(threadIdx.x);
   if(i>=nh+ng)return;
-  double* vh=state+3*(nh+3*ng);
+  double* vh=state+3*(nh+ns*ng);
   if(i<nh){
     for(int j=3*i;j<3*i+3;j++){
       const double a=(.5*dt)*(uf[j]+pair[j]*conv)/(conv*masses[i]);
       for(int k=0;k<kicks;++k)vh[j]+=a;
       if(drift)state[j]+=dt*vh[j];
     }
+    if(drift && nRefXyz && nDirty && *nDirty==0){
+      const double dx=state[3*i]-nRefXyz[3*i];
+      const double dy=state[3*i+1]-nRefXyz[3*i+1];
+      const double dz=state[3*i+2]-nRefXyz[3*i+2];
+      if(dx*dx+dy*dy+dz*dz>=triggerDisp2)atomicOr(nDirty,1);
+    }
     return;
   }
   const int idx=i-nh;
-  const int offset=3*(nh+3*idx);
+  const int offset=3*(nh+ns*idx);
   double* body=vh+3*nh+13*idx;
   Vec f{0.,0.,0.},tau{0.,0.,0.};
   const Vec com=read3(body);
   Vec v=read3(body+3),w=read3(body+6);
-  for(int j=0;j<3;++j){
+  for(int j=0;j<ns;++j){
     const int a=offset+3*j;
     const Vec fi=read3(pair+a);
     f=plusV(f,fi);
@@ -358,10 +388,10 @@ __global__ void advance(double* state,int nh,int ng,const double* masses,
   }
   for(int k=0;k<kicks;++k){
     v=plusV(v,timesV(f,(.5*dt)/mass));
-    w=plusV(w,timesV(tau,(.5*dt)/inertia));
+    if(ns>1)w=plusV(w,timesV(tau,(.5*dt)/inertia));
   }
   write3(body+3,v);write3(body+6,w);
-  if(drift)rotateGuest(state+offset,body,com,v,w,dt);
+  if(drift)rotateGuest(state+offset,body,ref,ns,com,v,w,dt);
 }
 struct Buffers {
   uff_motion::ForceScratch uff;
@@ -372,32 +402,31 @@ struct Buffers {
 }
 
 extern "C" int raspa_uff_joint_verlet_radial6(
-    int nh,int ng,int nstep,double dt,double conv,double mg,double inertia,
+    std::uint64_t topology_id,int nh,int ns,int ng,int nstep,double dt,double conv,double mg,double inertia,
     const double* mass,const double* sigma,const double* eps,const unsigned char* skip,
-    int terms,const int* ids,const double* coeff,const double* box,
+    int terms,const int* ids,const double* coeff,const double* box,const double* ref,
     int nt,const int* typ,const double* charge,const double* pair,double el,
     double* state,double* probeUFF,double* probePair) noexcept {
-  if(nh<1||nh>16384||ng<0||ng>1000000||terms<0||terms>256*nh||nt<1||nt>256||
+  if(nh<1||nh>16384||ns<1||ns>32||ng<0||ng>1000000||terms<0||terms>256*nh||nt<1||nt>256||
      nstep<1||nstep>256||!(dt>0.)||!(conv>0.)||!(mg>0.)||!(inertia>0.)||
-     !mass||!sigma||!eps||!skip||(terms&&(!ids||!coeff))||!box||!typ||!charge||
+     !mass||!sigma||!eps||!skip||(terms&&(!ids||!coeff))||!validBox6(box)||!ref||!typ||!charge||
      !pair||!state)return cudaErrorInvalidValue;
-  const int n=nh+3*ng;
+  const int n=nh+ns*ng;
   const size_t count=3ull*n+3ull*nh+13ull*ng;
   thread_local std::unique_ptr<joint_vv::Buffers> cache;
   try {
     int device;check(cudaGetDevice(&device));
     if(!cache||cache->uff.device!=device)cache=std::make_unique<joint_vv::Buffers>(device);
     auto& u=cache->uff;auto& g=cache->g;
-    if(!u.topology(nh,terms,ids))return cudaErrorInvalidValue;
-    u.sig.update(sigma,nh);u.eps.update(eps,nh);u.skip.update(skip,size_t(nh)*nh);
-    u.coeff.update(coeff,2ull*terms);u.partials.update(mass,nh);
-    u.force.reserve(3ull*nh);
+    if(!u.prepareStatic(topology_id,nh,terms,ids,sigma,eps,skip,coeff,mass))return cudaErrorInvalidValue;
     g.ids.update(typ,n);g.sig.update(charge,n);g.coeff.update(pair,guidePairStride*nt*nt);
+    g.eps.update(ref,3ull*ns);
     g.partials.reserve(3ull*n);
     u.xyz.upload(state,count);
     Host host{u.xyz.ptr,u.sig.ptr,u.eps.ptr,u.skip.ptr,u.ids.ptr,u.coeff.ptr,
-              box[0],box[1],box[2],nh,-1};
-    Host all{u.xyz.ptr,nullptr,nullptr,nullptr,nullptr,nullptr,box[0],box[1],box[2],n,-1};
+              box[0],box[1],box[2],box[3],box[4],box[5],nh,-1};
+    u.prepareVerlet(host,box);
+    Host all{u.xyz.ptr,nullptr,nullptr,nullptr,nullptr,nullptr,box[0],box[1],box[2],box[3],box[4],box[5],n,-1};
     for(int step=0;step<=nstep;++step){
       if(terms){
         uff_motion::bondedKernel<<<(terms+threads-1)/threads,threads>>>(host,terms,u.endpoint.ptr);
@@ -405,12 +434,14 @@ extern "C" int raspa_uff_joint_verlet_radial6(
       }
       const int per=threads/32;
       uff_motion::gatherKernel<<<(nh+per-1)/per,threads>>>(
-          host,u.endpoint.ptr,u.offset.ptr,u.incidence.ptr,u.force.ptr);
+          host,u.endpoint.ptr,u.offset.ptr,u.incidence.ptr,
+          u.verletActive?u.nDirty.ptr:nullptr,u.nCount.ptr,u.nList.ptr,u.force.ptr);
       check(cudaGetLastError());
-      rigidKickKernel<<<(n+per-1)/per,threads>>>(all,nh,n,g.ids.ptr,g.sig.ptr,g.coeff.ptr,nt,el,g.partials.ptr);
+      rigidKickKernel<<<(n+per-1)/per,threads>>>(all,nh,ns,n,g.ids.ptr,g.sig.ptr,g.coeff.ptr,nt,el,g.partials.ptr);
       check(cudaGetLastError());
       joint_vv::advance<<<(nh+ng+threads-1)/threads,threads>>>(
-          u.xyz.ptr,nh,ng,u.partials.ptr,mg,inertia,conv,dt,u.force.ptr,g.partials.ptr,
+          u.xyz.ptr,nh,ns,ng,u.partials.ptr,mg,inertia,conv,dt,u.force.ptr,g.partials.ptr,g.eps.ptr,
+          u.verletActive?u.nRefXyz.ptr:nullptr,u.verletActive?u.nDirty.ptr:nullptr,u.triggerDisp2,
           step>0 && step<nstep ? 2 : 1,step<nstep);
       check(cudaGetLastError());
     }

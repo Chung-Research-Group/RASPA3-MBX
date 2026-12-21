@@ -35,6 +35,12 @@ export Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, BETPr
 
 /// Read CrossSection, LiquidVolume and SaturationPressure from a component; throws if any is missing or ≤ 0.
 export BETProbeProperties requireBETProbeProperties(const Component& component);
+export bool supportsNitrogenTPlot(const Component& component, double temperature);
+
+/// Physical coupling grid shared by fractional BET scouts and ParallelTMMC walkers.
+export bool vdwOnlyProbe(const System& system);
+export double lambdaForVDW(double coupling);
+export void initializeVDWProbeGrid(System& system);
 
 /// Convert an isotherm in (P [Pa], n [molecules / cell]) to the relative-pressure form the Rouquerol
 /// fit wants, dropping the endpoints x <= 0 and x >= 1 that the BET plot is undefined at.
@@ -44,7 +50,7 @@ export std::vector<IsothermPoint> nitrogenBETIsotherm(std::span<const SimulatedI
 /// Fit the BET line, Gurvich volume and t-plot to an isotherm. `mass` is the crystallographic
 /// unit-cell mass [g/mol] and `cellVolume` its volume [Å³].
 export BETSurfaceArea fitNitrogenBET(std::span<const SimulatedIsothermPoint> points, double mass, double cellVolume,
-                                     const BETProbeProperties& probe);
+                                     const BETProbeProperties& probe, bool nitrogenTPlot = false);
 
 /// Refit slope/intercept inside a fixed Rouquerol window (no window search). Returns zero area on failure.
 export BETSurfaceArea fitNitrogenBETFixedWindow(std::span<const SimulatedIsothermPoint> points, double mass,
@@ -169,7 +175,9 @@ export struct NitrogenBETPreIsothermFit
 /// Unbiased GCMC occupancy at a set pressure. The input system is copied.
 /// \p maximumCycles caps the scout (default 15000); early exit still applies when the loading plateaus.
 export NitrogenBETScoutPoint scoutNitrogenBETOccupancy(System system, double pressurePa,
-                                                       std::size_t maximumCycles = 15000);
+                                                       std::size_t maximumCycles = 15000,
+                                                       bool startFromCurrent = false, bool vaporRoot = false,
+                                                       bool optimizeLambda = false);
 
 /// Langmuir P(θ) = (θ / (1 − θ)) / b. Returns 0 if b or θ is not usable.
 export double langmuirPressureAtCoverage(double coverage, double affinity);
@@ -250,7 +258,7 @@ export void pinSystemTemperature(System& system, double temperature);
 export void removeSwappableIntegerMolecules(System& system);
 
 /// Pin T, P and Peng–Robinson fugacity coefficients on a system (WHAM replica re-placement).
-export void pinSystemPengRobinsonPressure(System& system, double pressurePa);
+export void pinSystemPengRobinsonPressure(System& system, double pressurePa, bool vaporRoot = false);
 
 /// Unbiased GCMC scout at the component saturation pressure P0: filling ceiling for TMMC N_max / WHAM cycles.
 export struct NitrogenBETFillingCeiling
@@ -258,11 +266,14 @@ export struct NitrogenBETFillingCeiling
   std::size_t maxMacrostate{0};   ///< Ceiling placed just above the plateau loading.
   double meanOccupancy{0.0};      ///< Plateau mean occupancy [molecules in the simulation cell].
   double standardDeviation{0.0};  ///< Plateau standard deviation.
-  std::size_t peakOccupancy{0};   ///< Highest occupancy seen (not used to place the ceiling).
+  std::size_t peakOccupancy{0};   ///< Highest occupancy seen during the scout.
   std::size_t cycles{0};          ///< Scout cycles run.
   bool converged{false};          ///< True when the loading plateaued before the cycle cap.
   std::size_t gurvichCap{0};      ///< Hard upper bound (helium-void Gurvich, else V / v_L).
   double saturationPressure{0.0}; ///< P0 used for the scout [Pa].
+
+  /// Set a TMMC ceiling from four consecutive scout blocks if their means agree.
+  bool applyStableTMMCTail(const std::array<double, 4>& means, const std::array<double, 4>& secondMoments);
 };
 
 export Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const NitrogenBETFillingCeiling& ceiling);
@@ -273,7 +284,9 @@ export Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, Nitro
 /// be free to fill past the default maxMacrostate of 100).
 /// \p maximumCycles is forwarded to the occupancy scout (default 15000).
 export NitrogenBETFillingCeiling scoutNitrogenBETFillingCeiling(System system,
-                                                                std::size_t maximumCycles = 15000);
+                                                                std::size_t maximumCycles = 15000,
+                                                                bool useTMMCTail = false, bool vaporRoot = false,
+                                                                bool optimizeLambda = false);
 
 /// Write the P0 scout and chosen filling ceiling to a report stream.
 export void writeNitrogenBETFillingCeiling(std::ostream& stream, const NitrogenBETFillingCeiling& ceiling);

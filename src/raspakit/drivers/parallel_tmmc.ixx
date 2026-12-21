@@ -23,40 +23,25 @@ import isotherm_bet;
  * 122, 064508, 2005.
  *
  * The macrostate range [MacroStateMinimumNumberOfMolecules, MacroStateMaximumNumberOfMolecules]
- * of the single adsorbate component is split into 'NumberOfWindows' contiguous windows that share
- * their endpoint macrostates. The single declared system is replicated into one walker per
+ * of the single adsorbate component is split into 'NumberOfWindows' overlapping windows.
+ * The single declared system is replicated into one walker per
  * (temperature, window) pair of the ladder 'ExternalTemperatures' x windows (a single
  * 'ExternalTemperature' gives a one-temperature run); every walker runs grand-canonical Monte
- * Carlo in its own thread, confined to its window and flattened by the transition-matrix bias
- * (updated every 'TMMCUpdateEvery' steps). The collection matrix records the unbiased acceptance
+ * Carlo in its own window on a bounded set of worker threads. Its Wang-Landau bias is fixed during
+ * production. The collection matrix records the unbiased acceptance
  * probabilities of all attempted insertions/deletions - also those rejected at the window bounds -
  * so the collection matrices of the windows of one temperature simply add up, and the macrostate
  * probability distribution ln Pi(N) over the full range follows from detailed balance:
  *
  *     ln Pi(N+1) = ln Pi(N) + ln P(N -> N+1) - ln P(N+1 -> N)
  *
- * At the low-N end that estimator is badly conditioned in a strongly binding adsorbent: the two
- * transition probabilities differ by many orders of magnitude (some 19 natural logs per molecule
- * for nitrogen in ferrierite at 77 K), the deletion side is an average with a heavy upper tail,
- * and every increment error propagates into ln Pi of all higher macrostates, which moves the
- * filling pressure. The same increment also follows exactly from a Widom test insertion,
- *
- *     ln Pi(N+1) - ln Pi(N) = ln(beta f V <W>_N / (N+1)),
- *
- * with <W>_N the mean Rosenbluth weight of a test insertion into the N-molecule system (the
- * N = 0 case is the Henry coefficient). Test insertions are sampled per macrostate during
- * production and replace the collection-matrix increments over the contiguous low-N block.
- * The block ends where the test-insertion mean becomes hopeless (relative error of order 1,
- * one lucky insertion in a full pore), not where it is merely noisy: a 0.35 relative-error
- * cut closed the ferrierite (N, λ) block at N = 1 after three increments at 0.35–0.39. Every
- * counted increment inside the block is used. Insertions become hopeless as the pore fills,
- * exactly where the collection matrix of a 1D-N walk is well conditioned, so the two
- * estimators are complementary and the handover is automatic.
+ * Nothing else enters ln Pi: the collection matrix is its only estimator. Where the matrix has no transition
+ * in both directions, or where the increments scatter between the blocks, the analysis says so.
  *
  * ln Pi(N) is exact at the reference fugacity f_ref (from 'ExternalPressure' through the
  * Peng-Robinson equation of state) and reweights exactly to any other fugacity,
  * ln Pi(N; f) = ln Pi(N; f_ref) + N ln(f / f_ref), giving continuous adsorption isotherms
- * <N>(f) per temperature. The error bars come from re-deriving ln Pi from the per-block
+ * <N>(f) per temperature. The jackknife error bars come from re-deriving ln Pi from the per-block
  * increments of the collection matrices. With ComputeBET the Rouquerol window is taken from
  * the full-data fit and slope/intercept are refit per block for a CI on the BET area.
  *
@@ -77,6 +62,8 @@ export struct ParallelTMMCParameters
   std::size_t numberOfPreInitializationCycles{0};
   std::size_t numberOfInitializationCycles{5000};
   std::size_t numberOfEquilibrationCycles{5000};
+  /// Target for automatic equilibration and warnings. Production always uses a fixed bias.
+  double wangLandauTarget{1.0e-4};
   std::size_t printEvery{5000};
   std::size_t optimizeMCMovesEvery{5000};
   std::size_t rescaleWangLandauEvery{5000};
@@ -90,6 +77,97 @@ export struct ParallelTMMCParameters
   /// Cap on unbiased GCMC occupancy scouts (BET auto N_max).
   std::size_t betScoutMaximumCycles{15000};
   std::optional<std::size_t> randomSeed{};
+  /// End the equilibration when the bias has converged; 'numberOfEquilibrationCycles' is then the limit.
+  bool automaticEquilibration{false};
+  /// Crossings from one end of a window to the other, with its bias held fixed, that an automatic equilibration needs.
+  std::size_t requiredWindowCrossings{4};
+  /// Cycles the first test of a window may take; every following test may take twice as long.
+  std::size_t windowTestCycles{10000};
+  bool automaticWindows{false};
+  bool automaticProduction{false};
+  std::size_t minimumWalkersPerWindow{1};
+  std::size_t swapEvery{0};
+  double targetRelativeLoadingError{0.01};
+  bool optimizeLambda{true};
+  bool adaptiveWalkers{true};
+  bool sharedBias{false};
+  bool hybridTM{false};
+  bool vaporRoot{false};
+  bool localFugacity{false};
+  bool localFugacityRefinement{false};
+  bool traceFractionalMolecule{false};
+  double fractionalIdentityExchangeFraction{0.0};
+  std::size_t numberOfThreads{0};  ///< Zero selects one worker per logical walker.
+  TMMCRefinementTolerances refinementTolerances{};
+};
+
+/// Two independent estimates of ln[Pi(N+1)/Pi(N)] at the highest pressure.
+/// The index of the first increment is "lower". Missing links veto adaptation.
+export struct TMMCCeilingEstimate
+{
+  std::size_t proposal;
+  double boundaryProbability;
+  double tailEstimate;
+  double mean;
+};
+
+export std::optional<TMMCCeilingEstimate> tmmcEstimateCeiling(std::size_t lower, std::size_t floor,
+    std::size_t limit, std::span<const double> first, std::span<const double> second);
+
+/**
+ * \brief The test of one window in an automatic equilibration: does its walker travel from end to end while the
+ *        bias is held fixed, as in production?
+ *
+ * Reaching the Wang-Landau target does not show that. The histogram is flat because the changing bias pushes the
+ * walker out of the states it occupies, and once the bias is fixed the walker can stay in one part of the window.
+ * Test a window with its bias held once it meets the target or qualifies from pooled estimates.
+ * A failed test reopens adaptation. HybridTM requires fresh pooled refinement before retrying.
+ */
+export struct WindowTravelTest
+{
+  enum class End : std::uint8_t
+  {
+    None = 0,
+    Lower = 1,
+    Upper = 2
+  };
+
+  bool biasHeld{false};       ///< The window is being tested, or has passed: Wang-Landau leaves its bias alone.
+  bool passed{false};         ///< The bias that is held now took the walker across often enough.
+  End lastEnd{End::None};     ///< The end of the window visited last in this test.
+  std::size_t crossings{0};   ///< Crossings in the current (or last) test.
+  std::size_t cycles{0};      ///< Cycles since the test, or the Wang-Landau iteration after a failed one, started.
+  std::size_t testCycles{0};  ///< Cycles the current test may take; zero before the first test.
+  std::size_t failedTests{0};
+  bool refining{false};
+  bool localReferencesAdjusted{false};
+  std::vector<std::uint8_t> recenteredWeakLinks{};  ///< At most one provisional correction per link per refinement.
+  std::size_t lastCoverageCorrection{0};
+  std::size_t bestCoverage{0}, lastCoverageProgress{0};
+  std::size_t explorationAttempts{0};
+  std::size_t heldSamples{0};
+  // Largest individual directional contributions since the last matrix reset.
+  std::vector<double> maxUp{}, maxDown{};
+  std::vector<double> localMaxUp{}, localMaxDown{};
+  // Direction counts at the last local-only recalibration. Global counts keep accumulating.
+  std::vector<double3> localAttemptStart{};
+  // Cumulative snapshot and the previous disjoint batch, in chain
+  // order. Each link has two weights and two source denominators.
+  std::vector<double> batchTotals{}, batchCounts{};
+  std::size_t batchDuration{0};
+  bool batchDisagreed{false};
+  std::vector<std::size_t> batchMembers{};
+  std::size_t refinementStart{0}, batchCycle{0};
+  std::optional<std::size_t> recoveryLink{};
+  bool pooledBias{false};  ///< The last test used the complete pooled chain to qualify above the WL target.
+
+  bool operator==(const WindowTravelTest&) const = default;
+
+  /// Counts a crossing when the walker arrives at the other end of its window.
+  void visit(std::size_t N, std::size_t lowest, std::size_t highest, std::size_t lambdaBin = 0uz);
+  /// Start a fixed-bias test once the recovery interval has elapsed.
+  void startTest(std::size_t firstTestCycles);
+  void endCycle(bool targetReached, std::size_t requiredCrossings, std::size_t firstTestCycles);
 };
 
 /**
@@ -107,26 +185,19 @@ export std::vector<std::size_t> tmmcWindowBoundariesWithinPacking(const std::vec
                                                                   std::size_t packed);
 
 /**
- * \brief ln Pi over a macrostate grid from a pooled collection matrix and the Widom anchor.
+ * \brief ln Pi over a macrostate grid from a pooled collection matrix.
  *
  * \p collectionMatrix is the chain of (down, stay, up) acceptance-probability sums, one row per state
  * of the 1D chain: the macrostates themselves for 1D TMMC, the flattened (N, λ) walk of \p nLambda
  * bins per macrostate otherwise (the λ = 0 slice is the macrostate distribution). Every link gives
  * the detailed-balance increment ln Pi(i+1) - ln Pi(i) = ln P(i -> i+1) - ln P(i+1 -> i) when both
  * directions were accepted at least once; the increment out of macrostate N is the walk from (N, 0)
- * to (N+1, 0). Inside the Widom block (the increments out of the macrostates below \p widomAnchorEnd
- * that have a counted test-insertion mean, \p widomHasIncrement) the exact \p widomLogIncrement
- * replaces the collection-matrix increment whether that link is supported or not, so a link the
- * collection matrix cannot support at low N (no accepted deletion in a strongly binding adsorbent,
- * a starved λ hop) is bridged by the anchor instead of cutting off every macrostate above it. ln Pi
- * is gauged to zero at the lowest macrostate that was visited or has an increment out of it, and the
- * recursion runs upward to the first increment nothing supports; the states above that, and all
- * others never reached, carry the finite sentinel \p logZero (tested against \p logZeroThreshold).
+ * to (N+1, 0), and exists when every link on it does. ln Pi is the recursion over the longest run of
+ * increments that exist, gauged to zero at its lowest macrostate; all other states carry the finite
+ * sentinel \p logZero (tested against \p logZeroThreshold).
  */
 export std::vector<double> tmmcReconstructLogPi(const std::vector<double3>& collectionMatrix,
                                                 std::size_t numberOfMacrostates, std::size_t nLambda,
-                                                const std::vector<double>& widomLogIncrement,
-                                                const std::vector<bool>& widomHasIncrement, std::size_t widomAnchorEnd,
                                                 double logZero, double logZeroThreshold);
 
 /// One point of a TMMC-reweighted isotherm, after the analysis has run.
@@ -136,6 +207,7 @@ export struct TMMCIsothermPoint
   double fugacity{0.0};               ///< Fugacity [Pa].
   double moleculesPerCell{0.0};       ///< Absolute loading [molecules / simulation cell].
   double moleculesPerCellError{0.0};  ///< Block error on the loading.
+  bool valid{true};                   ///< False for disconnected estimates or unavailable errors.
   bool bimodal{false};                ///< True when Pi(N) has two basins at this pressure.
 };
 
@@ -180,7 +252,24 @@ export struct ParallelTMMC
   ParallelTMMC(System templateSystem, std::vector<double> temperatures,
                ParallelTMMCParameters parameters = {});
 
-  std::uint64_t versionNumber{1};  ///< Version number for serialization.
+  /// Version 17 preserves provisional local reference corrections.
+  std::uint64_t versionNumber{17};
+  std::vector<std::vector<double>> previousSharedIncrements;
+  std::vector<std::vector<double>> previousSharedMass;
+  std::size_t stableCeilingSince{0};
+  std::size_t stableCeilingChecks{0};
+  bool ceilingFinalized{false};
+  double lastCeilingProbability{-1.0};
+  double lastCeilingMass{0.0};
+  std::size_t unsafeCeilingChecks{0};
+  bool productionRangeInsufficient{false};
+  std::size_t equilibrationExchangeAttempts{0};
+  std::size_t equilibrationExchangeAccepted{0};
+  bool adaptiveCeiling{false};
+  bool denseScoutDone{false};
+  std::size_t ceilingFloor{0};
+  std::size_t ceilingLimit{0};
+  std::size_t previousCeilingProposal{0};
 
   RandomNumber random;  ///< Random number generator (seeding).
 
@@ -188,6 +277,56 @@ export struct ParallelTMMC
   std::size_t numberOfPreInitializationCycles;  ///< Number of pre-initialization cycles.
   std::size_t numberOfInitializationCycles;     ///< Number of initialization cycles.
   std::size_t numberOfEquilibrationCycles;      ///< Number of equilibration cycles.
+  /// The equilibration ends when the bias has converged. 'numberOfEquilibrationCycles' is the limit until then,
+  /// and becomes the number of cycles that were done.
+  bool automaticEquilibration{false};
+  /// 'TMMCWangLandauTarget': the Wang-Landau step at or below which the bias of a window counts as converged.
+  double wangLandauTarget{1.0e-4};
+  /// The Wang-Landau step of every walker at the end of equilibration (empty before production).
+  std::vector<double> equilibrationWangLandauSteps;
+  /// Per walker the end-to-end test of an automatic equilibration.
+  std::vector<WindowTravelTest> windowTravelTests;
+  std::size_t requiredWindowCrossings{4};
+  std::size_t windowTestCycles{10000};
+  bool automaticWindows{false};
+  bool automaticProduction{false};
+  std::size_t minimumWalkersPerWindow{1};
+  std::size_t swapEvery{0};
+  double targetRelativeLoadingError{0.01};
+  bool optimizeLambda{true};
+  bool adaptiveWalkers{true};
+  bool sharedBias{false};
+  bool hybridTM{false};
+  bool vaporRoot{false};
+  bool localFugacity{false};
+  bool localFugacityRefinement{false};
+  bool traceFractionalMolecule{false};
+  double fractionalIdentityExchangeFraction{0.0};
+  std::size_t numberOfThreads{0};  ///< Zero selects one worker per logical walker.
+  TMMCRefinementTolerances refinementTolerances{};
+
+  std::vector<WindowTravelTest> productionTravel;
+  std::vector<std::size_t> activeWalkers;
+  // A paused slot can run an extra trajectory. The original walker and its
+  // production history stay intact, ready to resume in their own window.
+  struct ProductionHelper
+  {
+    std::size_t slot{}, target{};
+    WindowTravelTest travel{};
+    RandomNumber rng;
+    System system;
+    std::size_t series{};  ///< One-based index, zero until the first retained snapshot.
+  };
+  std::vector<ProductionHelper> helpers;
+  // Chronological raw counts per helper trajectory. Only full batches
+  // following a separate fixed-bias crossing test contribute to the estimator.
+  std::vector<std::size_t> helperTargets;
+  std::vector<std::vector<std::vector<double3>>> helperBlocks;
+  std::vector<std::vector<std::size_t>> helperHistograms;
+  std::size_t helperSteps{}, helperWarmupSteps{};
+  bool productionConverged{false};
+  std::size_t exchangeAttempts{0};
+  std::size_t exchangeAccepted{0};
 
   std::size_t printEvery;               ///< Frequency of printing status reports.
   std::size_t optimizeMCMovesEvery;     ///< Frequency of optimizing MC moves.
@@ -220,52 +359,30 @@ export struct ParallelTMMC
   /// continues that stage from this cycle.
   std::size_t cyclesCompletedThisStage{0};
 
-  /// The end-of-cycle count communicated by the worker threads to the barrier completion
-  /// (written by walker 0 before arriving; read while all threads are parked). Not serialized.
-  std::atomic<std::size_t> checkpointCycle{0};
-
   std::vector<double> temperatures;  ///< The temperature ladder [K].
   double referencePressure;          ///< The reference pressure ('ExternalPressure') [Pa].
   std::size_t numberOfTemperatures;  ///< Number of temperatures in the ladder.
   std::size_t numberOfWindows;       ///< Number of macrostate windows per temperature.
-  std::size_t numberOfWalkers;       ///< numberOfTemperatures x numberOfWindows == number of threads.
+  std::size_t numberOfWalkers;       ///< Total logical walkers over temperatures, windows and replicas.
 
   std::size_t minMacrostate;  ///< Global minimum macrostate (molecule count).
   std::size_t maxMacrostate;  ///< Global maximum macrostate (molecule count).
-  /// Window boundaries: window w spans the macrostates [windowBoundaries[w], windowBoundaries[w+1]]
-  /// (neighboring windows share their endpoint macrostate, which stitches the collection matrices).
+  /// Partition boundaries before expanding each window to overlap its neighbors.
   std::vector<std::size_t> windowBoundaries;
 
-  std::vector<System> systems;        ///< One walker per (temperature, window) pair.
+  std::vector<System> systems;        ///< One system per (temperature, window, replica).
   std::vector<RandomNumber> randoms;  ///< Independent random-number stream per walker.
 
   /// Cumulative production-only collection-matrix snapshots per walker at the production block
   /// boundaries (the per-block increments give the block errors); each worker thread appends
-  /// exclusively to its own vector.
+  /// exclusively to its own vector. Each snapshot holds the chain rows, optional
+  /// direct CBMC rows and optional directional trial counts, in that order.
   std::vector<std::vector<std::vector<double3>>> blockCollectionMatrices;
 
-  /// The collection matrix and visit histogram of every walker at the start of the production
-  /// stage. The collection matrix itself is never reset (its entries are unbiased acceptance
-  /// probabilities, valid across bias updates, so all statistics accumulate); these snapshots
-  /// are subtracted to obtain the production-only block increments and coverage diagnostics.
+  /// Production baselines for the collection matrix and visit histogram of every walker.
+  /// New runs start from zero. Older checkpoints can have nonzero baselines.
   std::vector<std::vector<double3>> productionStartCollectionMatrices;
   std::vector<std::vector<std::size_t>> productionStartHistograms;
-
-  /// Widom test-insertion statistics per walker on the global macrostate grid, accumulated during
-  /// production only: the sum and the sum of squares of the Rosenbluth weight and the number of
-  /// insertions, per macrostate. They give the exact increment
-  /// ln Pi(N+1) - ln Pi(N) = ln(beta f V <W>_N / (N+1)) at the reference fugacity, which anchors
-  /// the low-N end of ln Pi where the collection-matrix estimate is worst conditioned.
-  std::vector<std::vector<double>> widomWeightSums;
-  std::vector<std::vector<double>> widomWeightSquaredSums;
-  std::vector<std::vector<std::size_t>> widomInsertions;
-
-  /// Cumulative snapshots of 'widomWeightSums' and 'widomInsertions' per walker, taken with the
-  /// collection-matrix snapshots at the block boundaries: each block anchors its own ln Pi with its own
-  /// test-insertion increments (the whole-production ones made every block identical over the anchored range,
-  /// and its error bars zero).
-  std::vector<std::vector<std::vector<double>>> blockWidomWeightSums;
-  std::vector<std::vector<std::vector<std::size_t>>> blockWidomInsertions;
 
   std::vector<std::size_t> stepsPerWalker;  ///< Production MC steps performed per walker.
 
@@ -285,6 +402,15 @@ export struct ParallelTMMC
 
   // Per-walker output: each worker thread writes exclusively to its own stream, so no locking is
   // needed for the periodic status reports.
+  std::vector<std::ofstream> fractionalTraces;
+  std::vector<std::size_t> identityTrials, identityAccepted;
+  void validateFractionalOptions() const;
+  void startFractionalTraces();
+  void recordFractionalState(std::size_t walkerId, std::uint32_t event);
+  /// Returns true for a tracked swap attempt during HybridTM exploration.
+  bool performSamplingMove(System& system, RandomNumber& rng, std::size_t selectedComponent,
+                           std::size_t& fractionalSystem, std::size_t block, bool production,
+                           std::optional<std::size_t> primary);
   std::vector<std::ofstream> walkerStreams;      ///< One output stream per walker.
   std::vector<std::string> walkerJsonFileNames;  ///< Filename of the JSON output file per walker.
   std::vector<nlohmann::json> walkerJsons;       ///< JSON output data per walker.
@@ -299,15 +425,41 @@ export struct ParallelTMMC
   /**
    * \brief The walker at grid point (temperature index, window index).
    */
-  std::size_t walkerIndex(std::size_t temperatureIndex, std::size_t windowIndex) const
+  std::size_t walkersPerTemperature() const { return numberOfWindows * minimumWalkersPerWindow; }
+  std::size_t walkerIndex(std::size_t temperatureIndex, std::size_t slot) const
   {
-    return temperatureIndex * numberOfWindows + windowIndex;
+    return temperatureIndex * walkersPerTemperature() + slot;
   }
+
+  std::size_t workerCount() const { return numberOfThreads ? std::min(numberOfThreads, numberOfWalkers) : numberOfWalkers; }
+  void scheduleHelpers(std::size_t completedCycles, bool canStart, std::span<const double> priority);
+  void collectHelpers(std::size_t block);
+  void performHelperCycle(ProductionHelper& helper, std::size_t block);
+  /// Split failing windows using the configurations already in their parent.
+  void refineWindows(std::size_t completedCycles);
+  void updateSharedBias(std::size_t completedCycles);
+  void prepareCeiling(const System& system);
+  void refineCeiling(std::size_t completedCycles);
+  void resizeCeiling(std::size_t upper, std::size_t completedCycles);
+  void refineLambdaGrid(std::size_t completedCycles);
+  void exchangeWindows(std::size_t completedCycles);
+  bool checkProduction(std::size_t completedCycles, std::span<double> priority = {});
+  std::vector<double3> productionBlock(std::size_t walker, std::size_t block) const;
+  std::vector<double> pooledLogPi(std::size_t temperature, std::optional<std::size_t> block,
+                                  bool leaveOut, bool report = false, std::vector<std::size_t>* disagreements = nullptr,
+                                  std::span<const double> localLogRatios = {},
+                                  std::vector<double>* chainIncrements = nullptr);
 
   /**
    * \brief Runs the simulation and the transition-matrix analysis.
    */
   void run();
+
+  /// Whether the bias has converged in every window, and in an automatic equilibration has taken every walker from
+  /// end to end while it was held fixed: the end of an automatic equilibration.
+  bool equilibrationHasConverged() const;
+  /// Reports how an automatic equilibration ended.
+  void writeAutomaticEquilibration();
 
   /**
    * \brief Sets up the walkers (grows the initial configurations into their windows in parallel),
@@ -315,9 +467,15 @@ export struct ParallelTMMC
    */
   void setup();
 
+  /// Whether this walker passed with a bias qualified by pooled transition estimates.
+  bool passedWithPooledBias(std::size_t walkerId) const;
+  /// Walkers above the Wang-Landau target without a successful pooled qualification.
+  std::vector<std::size_t> unconvergedWalkers() const;
+  /// The walkers that did not pass the end-to-end test of an automatic equilibration.
+  std::vector<std::size_t> untravelledWalkers() const;
+
   /**
-   * \brief Runs one simulation stage: every walker in its own thread (the walkers are fully
-   *        independent; the threads only join at the end of the stage).
+   * \brief Runs one stage with a bounded worker pool and deterministic synchronization points.
    */
   void runStage(SimulationStage stage, std::size_t numberOfCycles);
 
@@ -325,7 +483,8 @@ export struct ParallelTMMC
    * \brief One Monte Carlo cycle of a single walker: random moves plus the TMMC state sampling
    *        (histogram update and periodic bias adjustment).
    */
-  void performWalkerCycle(std::size_t walkerId, SimulationStage stage, std::size_t currentBlock);
+  void performWalkerCycle(std::size_t walkerId, SimulationStage stage, std::size_t currentBlock,
+                          std::size_t completedCycles = 0uz);
 
   /**
    * \brief The cumulative collection matrix of a walker with the production-start snapshot
@@ -341,8 +500,8 @@ export struct ParallelTMMC
 
   /**
    * \brief Combines the windows per temperature into the macrostate probability distribution
-   *        ln Pi(N) over the full range by reconstructing ln Pi in each window and matching
-   *        the gauge at the shared endpoint. Writes it together with the reweighted isotherms
+   *        ln Pi(N) over the full range by pooling the collection matrices after checking
+   *        the increments in overlapping windows. Writes it together with the reweighted isotherms
    *        (exact in the fugacity): the equilibrium isotherm plus the
    *        adsorption and desorption branches (conditional averages over the low-/high-density
    *        basin of Pi(N) where it is bimodal - the hysteresis loop). For bulk boxes the

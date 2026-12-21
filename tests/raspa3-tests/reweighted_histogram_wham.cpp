@@ -4,11 +4,13 @@
 
 import std;
 
+import archive;
 import atom;
 import averages;
 import component;
 import forcefield;
 import isotherm_bet;
+import json;
 import mc_moves_move_types;
 import mc_moves_probabilities;
 import property_loading;
@@ -745,4 +747,208 @@ TEST(REWEIGHTED_HISTOGRAM_WHAM, pair_and_group_swaps_are_refused)
     system.components[0].mc_moves_probabilities.setProbability(move, 1.0);
     EXPECT_THROW(ReweightedHistogram(system, {300.0}, {1e4, 2e4}, parameters), std::runtime_error);
   }
+}
+
+// With a fractional molecule every inner step at lambda = 0 is a sample. For an ideal gas the answer is known: the
+// loading is beta f V, and the probability of lambda = 0 follows from the bias.
+TEST(REWEIGHTED_HISTOGRAM_WHAM, every_inner_step_at_lambda_zero_is_sampled)
+{
+  TemporaryDirectory workspace;
+  ScopedCurrentPath currentPath(workspace.path());
+
+  const ForceField forceField({{"X", false, 1.0, 0.0, 0.0, 1, false}}, {{0.0, 1.0}},
+                              ForceField::MixingRule::Lorentz_Berthelot, 12.0, 12.0, 12.0, true, false, false);
+  MCMoveProbabilities probabilities;
+  probabilities.setProbability(Move::Types::Translation, 1.0);
+  probabilities.setProbability(Move::Types::SwapCFCMC, 4.0);
+  // (the driver computes the fugacity coefficient from the critical constants)
+  const Component particle(forceField, "particle", 190.564, 4599200, 0.01142,
+                           {Atom({0.0, 0.0, 0.0}, 0.0, 1.0, 0, 0, 0, false, false)}, {}, {}, 5, 5, probabilities,
+                           std::nullopt, false);
+  System system(forceField, SimulationBox(25.0, 25.0, 25.0), false, 300.0, 1e6, 1.0, {}, {particle}, {}, {0}, 5);
+  system.tmmc.maxMacrostate = 40;
+
+  ReweightedHistogramParameters parameters;
+  parameters.numberOfInitializationCycles = 100;
+  parameters.numberOfEquilibrationCycles = 1000;
+  parameters.numberOfProductionCycles = 10000;
+  parameters.numberOfBlocks = 5;
+  parameters.randomSeed = 12;
+  parameters.writeBinaryRestartEvery = 0;
+  parameters.reweightingTemperatures = {300.0};
+  parameters.reweightingPressureRange = std::make_pair(1.2e6, 1.2e6);
+  parameters.reweightingNumberOfPressures = 1;
+  ReweightedHistogram simulation(std::move(system), {300.0}, {1.0e6, 1.5e6}, parameters);
+  simulation.run();
+
+  for (std::size_t replica = 0; replica != simulation.reweightingSamples.size(); ++replica)
+  {
+    const std::vector<ReweightedHistogram::Sample>& samples = simulation.reweightingSamples[replica];
+    ASSERT_FALSE(samples.empty());
+    double weight = 0.0;
+    for (const ReweightedHistogram::Sample& sample : samples) weight += sample.weight;
+    // a whole number of inner steps
+    EXPECT_NEAR(40.0 * weight, std::round(40.0 * weight), 1.0e-6);
+    // the share of the steps at lambda = 0 is set by the bias of the sample points of lambda alone
+    double normalization = 0.0;
+    const std::vector<double>& bias = simulation.systems[replica].components[0].lambdaGC.biasFactor;
+    for (double value : bias) normalization += std::exp(value - bias[0]);
+    EXPECT_NEAR(weight / 10000.0, 1.0 / normalization, 0.01);
+    // all energies are zero: one merged sample per molecule count and block, and the tail since the last merge
+    EXPECT_LT(samples.size(), 1000uz);
+  }
+
+  ASSERT_FALSE(simulation.reweightedIsotherms.empty());
+  const auto& point = simulation.reweightedIsotherms.front().points.front();
+  const double ideal = point.fugacity * 25.0 * 25.0 * 25.0 * 1.0e-30 / (1.380649e-23 * 300.0);
+  EXPECT_NEAR(point.moleculesPerCell, ideal, 0.15);
+}
+
+TEST(REWEIGHTED_HISTOGRAM_WHAM, merging_keeps_the_weight_and_the_mean_energy)
+{
+  using Sample = ReweightedHistogram::Sample;
+  std::vector<Sample> samples{{.energy = -1.0, .numberOfMolecules = 1, .block = 0, .weight = 1.0},
+                              {.energy = -1.0, .numberOfMolecules = 1, .block = 0, .weight = 1.0},
+                              {.energy = -2.75, .numberOfMolecules = 2, .block = 1, .weight = 1.0},
+                              {.energy = -2.25, .numberOfMolecules = 3, .block = 1, .weight = 1.0},
+                              {.energy = -2.25, .numberOfMolecules = 2, .block = 1, .weight = 3.0},
+                              {.energy = -1.75, .numberOfMolecules = 2, .block = 1, .weight = 1.0}};
+  ReweightedHistogram::mergeSamplesOfLastBlock(samples, 1.0);
+
+  // the first block is left alone; of the last one the cell [-3, -2) of N = 2 is merged
+  ASSERT_EQ(samples.size(), 5uz);
+  EXPECT_EQ(samples[0].block, 0u);
+  EXPECT_EQ(samples[1].block, 0u);
+  EXPECT_EQ(samples[2].numberOfMolecules, 2u);
+  EXPECT_DOUBLE_EQ(samples[2].weight, 4.0);
+  EXPECT_DOUBLE_EQ(samples[2].energy, -2.375);
+  EXPECT_DOUBLE_EQ(samples[3].energy, -1.75);
+  EXPECT_EQ(samples[4].numberOfMolecules, 3u);
+
+  std::vector<Sample> none;
+  ReweightedHistogram::mergeSamplesOfLastBlock(none, 1.0);
+  EXPECT_TRUE(none.empty());
+}
+
+TEST(REWEIGHTED_HISTOGRAM_WHAM, the_weights_of_the_samples_enter_the_average_and_survive_a_restart)
+{
+  TemporaryDirectory workspace;
+  ScopedCurrentPath currentPath(workspace.path());
+
+  ReweightedHistogram original = makeSingleStateDriver();
+  addBalancedSamples(original);
+  for (ReweightedHistogram::Sample& sample : original.reweightingSamples.front())
+  {
+    sample.weight = sample.numberOfMolecules == 1u ? 0.75 : 0.25;
+  }
+  {
+    std::ofstream stream("restart.bin", std::ios::binary);
+    Archive<std::ofstream> archive(stream);
+    archive << original;
+  }
+  ReweightedHistogram simulation = makeSingleStateDriver();
+  {
+    std::ifstream stream("restart.bin", std::ios::binary);
+    Archive<std::ifstream> archive(stream);
+    archive >> simulation;
+  }
+  simulation.setup();
+  simulation.performReweightingAnalysis();
+
+  ASSERT_FALSE(simulation.reweightedIsotherms.empty());
+  EXPECT_NEAR(simulation.reweightedIsotherms.front().points.front().moleculesPerCell, 0.75, 1.0e-8);
+}
+
+// The raw spread of leave-one-out averages is four times too small with five blocks. The jackknife corrects for that:
+// for a plain average it is the block error, to the last digits.
+TEST(REWEIGHTED_HISTOGRAM_WHAM, the_jackknife_error_of_an_average_is_the_block_error)
+{
+  const std::vector<double> blocks{4.1, 3.7, 4.6, 3.9, 4.4};
+  const double sum = std::accumulate(blocks.begin(), blocks.end(), 0.0);
+  const double average = sum / 5.0;
+  std::vector<double> leaveOneOut;
+  for (double value : blocks) leaveOneOut.push_back((sum - value) / 4.0);
+
+  const double blockError = blockErrorEstimate(blocks, average);
+  EXPECT_GT(blockError, 0.0);
+  EXPECT_NEAR(jackknifeErrorEstimate(leaveOneOut, average, 5uz), blockError, 1.0e-12);
+  EXPECT_NEAR(blockErrorEstimate(leaveOneOut, average), 0.25 * blockError, 1.0e-12);
+
+  // an estimate that could not be made does not count as one without a deviation
+  EXPECT_GT(jackknifeErrorEstimate(std::vector<double>(leaveOneOut.begin(), leaveOneOut.begin() + 3), average, 5uz),
+            0.0);
+  EXPECT_EQ(jackknifeErrorEstimate(std::vector<double>{4.0, 4.1}, average, 5uz), 0.0);
+}
+
+// The driver gives the same: one state point, reweighted to itself, is a plain average over the blocks.
+TEST(REWEIGHTED_HISTOGRAM_WHAM, the_error_of_a_single_state_is_the_block_error)
+{
+  TemporaryDirectory workspace;
+  ScopedCurrentPath currentPath(workspace.path());
+
+  ReweightedHistogram simulation = makeSingleStateDriver();
+  simulation.reweightingSamples.assign(1, {});
+  const std::vector<std::size_t> filled{8, 12, 10, 14, 6};  // of 20 samples in the block, those with one molecule
+  std::vector<double> blocks;
+  for (std::size_t block = 0; block < 5uz; ++block)
+  {
+    for (std::size_t sample = 0; sample < 20uz; ++sample)
+    {
+      simulation.reweightingSamples.front().push_back(
+          ReweightedHistogram::Sample{.energy = 0.0,
+                                      .numberOfMolecules = sample < filled[block] ? 1u : 0u,
+                                      .block = static_cast<std::uint32_t>(block)});
+    }
+    blocks.push_back(static_cast<double>(filled[block]) / 20.0);
+  }
+  simulation.setup();
+  simulation.performReweightingAnalysis();
+
+  const nlohmann::json& state = simulation.outputJson["output"]["reweighting"]["states"][0];
+  EXPECT_NEAR(state["reweightedLoading"].get<double>(), 0.5, 1.0e-8);
+  EXPECT_NEAR(state["reweightedLoadingError"].get<double>(), blockErrorEstimate(blocks, 0.5), 1.0e-6);
+}
+
+// The overlap of two state points was sampled in two of the five blocks only. Three blocks do not converge by
+// themselves, which left two values and no error; with one block left out the states are always connected.
+TEST(REWEIGHTED_HISTOGRAM_WHAM, the_jackknife_needs_the_overlap_in_the_run_not_in_every_block)
+{
+  TemporaryDirectory workspace;
+  ScopedCurrentPath currentPath(workspace.path());
+
+  ReweightedHistogram simulation = makeTwoStateDriver();
+  auto fill = [&](std::size_t blocksWithOverlap)
+  {
+    simulation.reweightingSamples.assign(2, {});
+    for (std::size_t replica = 0; replica < 2uz; ++replica)
+    {
+      for (std::uint32_t block = 0; block < 5u; ++block)
+      {
+        const bool overlap = block < blocksWithOverlap;
+        for (std::size_t i = 0; i < 20uz; ++i)
+        {
+          // the first replica visits 0 and 1, the second 2 and 3, and both 1 and 2 where they overlap
+          const std::uint32_t count = static_cast<std::uint32_t>(2uz * replica + i % 2uz);
+          const std::uint32_t common = static_cast<std::uint32_t>(1uz + i % 2uz);
+          simulation.reweightingSamples[replica].push_back(ReweightedHistogram::Sample{
+              .energy = 0.0, .numberOfMolecules = overlap && i < 4uz + block ? common : count, .block = block});
+        }
+      }
+    }
+  };
+
+  fill(2uz);
+  simulation.setup();
+  simulation.performReweightingAnalysis();
+  EXPECT_TRUE(simulation.whamConverged);
+  EXPECT_EQ(simulation.whamDisconnectedBlocks, 3uz);
+  EXPECT_EQ(simulation.whamUnconvergedBlocks, 0uz);
+  EXPECT_GT(simulation.outputJson["output"]["reweighting"]["states"][0]["reweightedLoadingError"].get<double>(), 0.0);
+
+  // with the overlap in a single block the result rests on that block, and that is reported
+  fill(1uz);
+  simulation.performReweightingAnalysis();
+  EXPECT_TRUE(simulation.whamConverged);
+  EXPECT_EQ(simulation.whamDisconnectedBlocks, 4uz);
+  EXPECT_EQ(simulation.whamUnconvergedBlocks, 1uz);
 }
