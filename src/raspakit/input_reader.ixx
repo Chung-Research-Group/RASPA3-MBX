@@ -65,6 +65,16 @@ struct InputDataSystem
   int3 densityGridSize{128, 128, 128};      ///< Dimensions of the density grid (x, y, z).
 };
 
+/// HybridTM qualification limits in natural log units, independent of production errors.
+export struct TMMCRefinementTolerances
+{
+  double linkDrift{1.0};
+  double windowDrift{1.0};
+  double biasChange{0.5};
+
+  void validate() const;
+};
+
 /**
  * \class InputReader
  * \brief Class responsible for reading and parsing simulation input files.
@@ -181,10 +191,30 @@ export struct InputReader
 
   /// Parallel TMMC: the macrostate range [MacroStateMinimumNumberOfMolecules,
   /// MacroStateMaximumNumberOfMolecules] is split into this many windows sharing their endpoints;
-  /// one walker (thread) is run per (temperature, window) pair.
+  /// automatic windows use the logical walker budget, defaulting to the thread count.
   std::size_t tmmcNumberOfWindows{1};
+  bool tmmcAutomaticWindows{false};
+  bool tmmcAutomaticProduction{false};
+  std::size_t tmmcMinimumWalkersPerWindow{1};
+  std::optional<std::size_t> tmmcNumberOfWalkers;
+  bool tmmcExplicitThreadCount{false};
+  bool tmmcAdaptiveWalkers{true};
+  bool tmmcTraceFractionalMolecule{false};
+  double tmmcFractionalIdentityExchangeFraction{0.0};
+  std::size_t tmmcSwapEvery{0};
+  double tmmcTargetRelativeLoadingError{0.01};
+  bool tmmcOptimizeLambda{true};
+  bool tmmcAdaptiveCeiling{true};
+  bool tmmcSharedBias{false};
+  bool tmmcHybridTM{false};
+  TMMCRefinementTolerances tmmcRefinementTolerances{};
+  bool tmmcVaporRoot{false};
+  bool tmmcLocalFugacity{false};
+  bool tmmcLocalFugacityRefinement{false};
   /// Parallel TMMC: number of Monte Carlo steps between updates of the transition-matrix bias.
   std::size_t tmmcUpdateEvery{100000};
+  /// Parallel TMMC: the Wang-Landau step ln f at or below which the bias of a window is fixed in production.
+  double tmmcWangLandauTarget{1.0e-4};
   bool tmmcUpdateEveryGiven{false};  ///< 'TMMCUpdateEvery' was given (MonteCarloTransitionMatrix keeps its own default)
 
   /// NLDFT: energy-grid size (0 means use ForceField NumberOfVDWGridPoints, else 128³).
@@ -202,6 +232,9 @@ export struct InputReader
   std::size_t numberOfPreInitializationCycles{0};  ///< Number of pre-initialization cycles.
   std::size_t numberOfInitializationCycles{0};     ///< Number of initialization cycles.
   std::size_t numberOfEquilibrationCycles{0};   ///< Number of equilibration cycles.
+  /// 'NumberOfEquilibrationCycles' : 'auto': the equilibration ends when the bias has converged, and
+  /// 'numberOfEquilibrationCycles' is its limit.
+  bool automaticEquilibration{false};
   std::optional<bool> trackMBXInductionFraction;
   std::optional<bool> mbxBlockWasteRecycling;  ///< Explicit setting overrides a restored Monte Carlo estimator.
   std::size_t printEvery{5000};                 ///< Interval for printing simulation progress.

@@ -64,7 +64,9 @@ std::array<std::string, std::to_underlying(Move::Types::Count)> Move::moveNames 
   "Pivot (CBMC)",
   "Swap multi-trial (CBMC)",
   "Reinsertion multi-trial (CBMC)",
-  "Gibbs swap multi-trial (CBMC)"
+  "Gibbs swap multi-trial (CBMC)",
+  "Fractional reinsertion (CBMC)",
+  "Fractional identity exchange"
 };
 
 std::array<std::string, std::to_underlying(Move::Timing::Count)> Move::timingNames =
@@ -287,4 +289,8 @@ std::array<std::vector<Move::Timing>, std::to_underlying(Move::Types::Count)> Mo
     // ReinsertionMultiTrialCBMC
     std::vector<Move::Timing>{Move::Timing::NonEwald, Move::Timing::Ewald},
     // GibbsSwapMultiTrialCBMC
+    std::vector<Move::Timing>{Move::Timing::NonEwald, Move::Timing::Ewald},
+    // FractionalReinsertionCBMC
+    std::vector<Move::Timing>{Move::Timing::NonEwald, Move::Timing::Ewald},
+    // FractionalIdentityExchange
     std::vector<Move::Timing>{Move::Timing::NonEwald, Move::Timing::Ewald}};

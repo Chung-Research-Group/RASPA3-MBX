@@ -9,6 +9,8 @@
 import std;
 
 import input_reader;
+import mc_moves_move_types;
+import mc_moves_probabilities;
 import transition_matrix;
 import component;
 import system;
@@ -2195,4 +2197,152 @@ TEST(INPUT_READER, the_polarizability_of_a_pseudo_atom_is_read_under_its_own_nam
   EXPECT_NEAR(read.pseudoAtoms[0].polarizability / read.pseudoAtoms[1].polarizability, 3.0, 1.0e-12);
   const nlohmann::json status = read.jsonPseudoAtomStatus();
   EXPECT_TRUE(status.dump().contains("polarizability"));
+}
+
+TEST(INPUT_READER_TMMC, parallel_adaptive_controls_and_decoupled_cbmc)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = readParallelTMMCExample();
+  input["NumberOfWindows"] = "auto";
+  input["NumberOfThreads"] = 8;
+  input["TMMCMinimumWalkersPerWindow"] = 2;
+  input["NumberOfProductionCycles"] = "auto";
+  input["TMMCMaximumProductionCycles"] = 30000;
+  input["TMMCTargetRelativeLoadingError"] = 0.02;
+  input["ParallelTemperingSwapEvery"] = 50;
+  input["NumberOfLambdaBins"] = 7;
+  input["Components"][0]["SwapProbability"] = 1.0;
+  input["Components"][0]["CFCMC_CBMC_SwapProbability"] = 2.0;
+  TemporaryInput temporary(input, "automatic", workspace.path());
+  InputReader reader(temporary.path().filename().string());
+  EXPECT_TRUE(reader.tmmcAutomaticWindows);
+  EXPECT_EQ(reader.tmmcNumberOfWindows, 4uz);
+  EXPECT_EQ(reader.tmmcMinimumWalkersPerWindow, 2uz);
+  EXPECT_TRUE(reader.tmmcAdaptiveWalkers);
+  EXPECT_FALSE(reader.tmmcTraceFractionalMolecule);
+  EXPECT_DOUBLE_EQ(reader.tmmcFractionalIdentityExchangeFraction, 0.0);
+  constexpr auto exchange = Move::Types::FractionalIdentityExchange;
+  EXPECT_EQ(reader.systems[0].components[0].mc_moves_probabilities.getProbability(exchange), 0.0);
+  auto independent = input;
+  independent["Components"][0]["FractionalIdentityExchangeProbability"] = 2.5;
+  TemporaryInput exchangeInput(independent, "independent", workspace.path());
+  InputReader exchangeReader(exchangeInput.path().filename().string());
+  EXPECT_EQ(exchangeReader.systems[0].components[0].mc_moves_probabilities.getProbability(exchange), 2.5);
+  independent["TMMCFractionalIdentityExchangeFraction"] = 0.5;
+  EXPECT_FALSE(refusalOf(independent, "conflicting_exchange", workspace.path()).empty());
+  independent.erase("TMMCFractionalIdentityExchangeFraction");
+  independent["Components"][0]["FractionalIdentityExchangeProbability"] = -0.5;
+  EXPECT_FALSE(refusalOf(independent, "negative_exchange", workspace.path()).empty());
+  independent["Components"][0]["FractionalIdentityExchangeProbability"] = true;
+  EXPECT_FALSE(refusalOf(independent, "boolean_exchange", workspace.path()).empty());
+  auto pooled = input;
+  pooled["NumberOfThreads"] = 2;
+  pooled["TMMCNumberOfWalkers"] = 8;
+  EXPECT_TRUE(reader.tmmcAdaptiveCeiling);
+  EXPECT_FALSE(reader.tmmcSharedBias);
+  auto cooperative = pooled;
+  cooperative["TMMCSharedBias"] = true;
+  cooperative["NumberOfEquilibrationCycles"] = "auto";
+  TemporaryInput sharedInput(cooperative, "shared_bias", workspace.path());
+  InputReader sharedReader(sharedInput.path().filename().string());
+  EXPECT_TRUE(sharedReader.tmmcSharedBias);
+  EXPECT_FALSE(sharedReader.tmmcHybridTM);
+  EXPECT_FALSE(sharedReader.tmmcVaporRoot);
+  auto hybrid = cooperative;
+  hybrid.erase("TMMCSharedBias");
+  hybrid["TMMCBiasMethod"] = "HybridTM";
+  hybrid["TMMCEOSRoot"] = "Vapor";
+  TemporaryInput hybridInput(hybrid, "hybrid", workspace.path());
+  InputReader hybridReader(hybridInput.path().filename().string());
+  EXPECT_TRUE(hybridReader.tmmcHybridTM);
+  EXPECT_TRUE(hybridReader.tmmcSharedBias);
+  EXPECT_TRUE(hybridReader.tmmcVaporRoot);
+  EXPECT_DOUBLE_EQ(hybridReader.tmmcRefinementTolerances.linkDrift, 1.0);
+  EXPECT_DOUBLE_EQ(hybridReader.tmmcRefinementTolerances.windowDrift, 1.0);
+  EXPECT_DOUBLE_EQ(hybridReader.tmmcRefinementTolerances.biasChange, 0.5);
+  auto tuned = hybrid;
+  tuned["TMMCEquilibrationWindowDrift"] = 0.8;
+  TemporaryInput windowInput(tuned, "window_drift", workspace.path());
+  InputReader windowReader(windowInput.path().filename().string());
+  EXPECT_DOUBLE_EQ(windowReader.tmmcRefinementTolerances.linkDrift, 0.8);
+  EXPECT_DOUBLE_EQ(windowReader.tmmcRefinementTolerances.biasChange, 0.5);
+  tuned["TMMCEquilibrationLinkDrift"] = 0.23;
+  tuned["TMMCEquilibrationBiasChange"] = 0.37;
+  TemporaryInput tunedInput(tuned, "tuned_hybrid", workspace.path());
+  InputReader tunedReader(tunedInput.path().filename().string());
+  EXPECT_DOUBLE_EQ(tunedReader.tmmcRefinementTolerances.linkDrift, 0.23);
+  EXPECT_DOUBLE_EQ(tunedReader.tmmcRefinementTolerances.windowDrift, 0.8);
+  EXPECT_DOUBLE_EQ(tunedReader.tmmcRefinementTolerances.biasChange, 0.37);
+  for (const char* key : {"TMMCEquilibrationWindowDrift", "TMMCEquilibrationLinkDrift", "TMMCEquilibrationBiasChange"})
+  {
+    auto invalid = cooperative;
+    invalid[key] = 0.5;
+    EXPECT_NE(refusalOf(invalid, "wl_tolerance", workspace.path()).find(key), std::string::npos);
+    invalid = hybrid;
+    for (const auto& value : nlohmann::json::array({0, -0.5, true, "0.5"}))
+    {
+      invalid[key] = value;
+      EXPECT_NE(refusalOf(invalid, "invalid_tolerance", workspace.path()).find(key), std::string::npos);
+    }
+  }
+  hybrid["TMMCSharedBias"] = false;
+  EXPECT_FALSE(refusalOf(hybrid, "no_pool", workspace.path()).empty());
+  hybrid["TMMCBiasMethod"] = "Unknown";
+  EXPECT_FALSE(refusalOf(hybrid, "unknown_bias", workspace.path()).empty());
+  hybrid["TMMCBiasMethod"] = "WangLandau";
+  hybrid["TMMCEOSRoot"] = "Unknown";
+  EXPECT_FALSE(refusalOf(hybrid, "unknown_root", workspace.path()).empty());
+  cooperative["TMMCSharedBias"] = 1;
+  EXPECT_FALSE(refusalOf(cooperative, "shared_type", workspace.path()).empty());
+  cooperative["TMMCSharedBias"] = true;
+  cooperative["NumberOfEquilibrationCycles"] = 5000;
+  EXPECT_FALSE(refusalOf(cooperative, "shared_fixed", workspace.path()).empty());
+  pooled["TMMCAdaptiveCeiling"] = false;
+  pooled["TMMCAdaptiveWalkers"] = false;
+  pooled["TMMCTraceFractionalMolecule"] = true;
+  pooled["TMMCFractionalIdentityExchangeFraction"] = 0.5;
+  TemporaryInput poolInput(pooled, "pooled", workspace.path());
+  InputReader poolReader(poolInput.path().filename().string());
+  EXPECT_EQ(poolReader.numberOfThreads, 2uz);
+  EXPECT_EQ(poolReader.tmmcNumberOfWindows, 4uz);
+  EXPECT_FALSE(poolReader.tmmcAdaptiveWalkers);
+  EXPECT_FALSE(poolReader.tmmcAdaptiveCeiling);
+  auto badCeiling = pooled;
+  badCeiling["TMMCAdaptiveCeiling"] = 1;
+  EXPECT_FALSE(refusalOf(badCeiling, "ceiling_type", workspace.path()).empty());
+  EXPECT_TRUE(poolReader.tmmcTraceFractionalMolecule);
+  EXPECT_DOUBLE_EQ(poolReader.tmmcFractionalIdentityExchangeFraction, 0.5);
+  for (double fraction : {-0.1, 1.1})
+  {
+    auto bad = pooled;
+    bad["TMMCFractionalIdentityExchangeFraction"] = fraction;
+    EXPECT_FALSE(refusalOf(bad, std::format("fraction_{}", fraction), workspace.path()).empty());
+  }
+  auto badTrace = pooled;
+  badTrace["TMMCTraceFractionalMolecule"] = 1;
+  EXPECT_FALSE(refusalOf(badTrace, "trace_type", workspace.path()).empty());
+  for (int count : {0, 7})
+  {
+    auto bad = pooled;
+    bad["TMMCNumberOfWalkers"] = count;
+    EXPECT_FALSE(refusalOf(bad, std::format("walkers_{}", count), workspace.path()).empty());
+  }
+  auto numeric = pooled;
+  numeric["NumberOfWindows"] = 4;
+  EXPECT_FALSE(refusalOf(numeric, "numeric_windows", workspace.path()).empty());
+  pooled["TMMCAdaptiveWalkers"] = 1;
+  EXPECT_FALSE(refusalOf(pooled, "adaptive_type", workspace.path()).empty());
+  EXPECT_EQ(reader.tmmcSwapEvery, 50uz);
+  EXPECT_TRUE(reader.tmmcAutomaticProduction);
+  EXPECT_EQ(reader.numberOfProductionCycles, 30000uz);
+  EXPECT_DOUBLE_EQ(reader.tmmcTargetRelativeLoadingError, 0.02);
+  for (const char* key : {"TMMCMinimumWalkersPerWindow", "TMMCMaximumProductionCycles", "TMMCTargetRelativeLoadingError"})
+  {
+    auto bad = input;
+    bad[key] = 0;
+    EXPECT_FALSE(refusalOf(bad, key, workspace.path()).empty());
+  }
+  input["Components"][0]["SwapConventionalProbability"] = 1.0;
+  EXPECT_FALSE(refusalOf(input, "unsupported_mix", workspace.path()).empty());
 }

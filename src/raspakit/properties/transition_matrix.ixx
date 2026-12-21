@@ -20,7 +20,7 @@ import transition_matrix_nd;
  */
 export struct TransitionMatrix
 {
-  std::uint64_t versionNumber{2};  ///< Version number for serialization compatibility (2: the joint matrix).
+  std::uint64_t versionNumber{5};  ///< Version 5 adds local fugacity statistics.
 
   std::optional<TransitionMatrixMultidimensional> joint{};
   std::size_t collectionRow(const std::vector<std::size_t>& counts, std::size_t component) const;
@@ -30,6 +30,37 @@ export struct TransitionMatrix
   bool operator==(TransitionMatrix const&) const = default;
 
   std::vector<double3> cmatrix;        ///< Collection matrix: x=deletion, y=no change, z=insertion.
+  // Local reference multipliers on the flattened chain in refinement or production.
+  // Row i uses i for a downward move and i+1 for an upward move, including walls.
+  std::vector<double> localFugacityRatio;
+  std::vector<double3> localCMatrix;
+  // Used in ParallelTMMC lambda-chain equilibration and production. Empty for
+  // integer chains and checkpoints whose earlier trials have no direction counts.
+  std::vector<double3> lambdaAttempts;  ///< Down (x) and up (z) trials, including hard rejections.
+  void recordLambdaAttempt(std::size_t oldN, std::size_t oldBin, bool up);
+
+  // The symmetric proposal probability is 1/2, including at a window wall.
+  // Estimate each transition as half the conditional mean physical acceptance.
+  static std::pair<double, double> linkDenominators(std::span<const double3> rows,
+                                                    std::span<const double3> attempts, std::size_t i)
+  {
+    if (!attempts.empty()) return {2.0 * attempts[i].z, 2.0 * attempts[i + 1uz].x};
+    const auto total = [](const double3& row) { return row.x + row.y + row.z; };
+    return {total(rows[i]), total(rows[i + 1uz])};
+  }
+
+  // ParallelTMMC can also attempt whole-molecule CBMC swaps on the decoupled slice.
+  // These rows have a different proposal kernel from cmatrix and are normalized separately.
+  std::vector<double3> directCBMC;
+  std::vector<double> lambdaGrid;  ///< Physical coupling coordinates, empty for the ordinary uniform grid.
+
+  void recordDirectCBMC(double3 acceptance, std::size_t oldN);
+
+  double coupling(std::size_t bin, double delta) const
+  {
+    return lambdaGrid.empty() ? delta * static_cast<double>(bin) : lambdaGrid[bin];
+  }
+
   std::vector<double> bias;            ///< Bias factors for each macrostate.
   std::vector<double> lnpi;            ///< Natural logarithm of the probability distribution.
   std::vector<double> forward_lnpi;    ///< Running sum of the forward transition log-probabilities (diagnostic).
@@ -75,6 +106,8 @@ export struct TransitionMatrix
   [[nodiscard]] bool linkSupported(std::size_t index) const
   {
     if (index + 1uz >= cmatrix.size()) return false;
+    if (!lambdaAttempts.empty() && (lambdaAttempts[index].z <= 0.0 || lambdaAttempts[index + 1uz].x <= 0.0))
+      return false;
     return cmatrix[index].z > 0.0 && cmatrix[index + 1uz].x > 0.0;
   }
   /// The lowest and highest molecule count with a visited chain state; empty when nothing was visited.
@@ -180,32 +213,41 @@ export struct TransitionMatrix
   double biasFactor(std::size_t newN, std::size_t oldN);
   double biasFactor(std::size_t newN, std::size_t oldN, std::size_t newLambdaBin, std::size_t oldLambdaBin);
 
-  /**
-   * \brief Adjusts the bias factors based on collected statistics.
-   *
-   * Updates the bias vector and the natural logarithm of the probability distribution
-   * (lnpi) using the current state of the collection matrix and histogram. This method
-   * recalculates biases to improve sampling efficiency.
-   */
-  void adjustBias();
+  /// Keep the sampling weights unchanged when refreshing production estimates.
+  enum class BiasUpdate { Adapt, Keep };
+
+  /// Refresh ln Pi at the configured step interval, optionally refining the sampling weights.
+  void adjustBias(BiasUpdate update = BiasUpdate::Adapt, bool write = true);
 
   /**
    * \brief Hands the bias from Wang-Landau to the transition matrix.
    *
    * Clears `useWangLandau` and immediately rebuilds the bias as -ln Pi from the collection
    * matrix (the exact flattening bias), without waiting for the next `updateTMEvery`
-   * boundary. Call once exploration is done, e.g. at the start of production.
+   * boundary. Only used while adapting the bias.
    */
   void switchToTMBias();
+
+  /**
+   * \brief Fixes the Wang-Landau bias as it stands.
+   *
+   * The bias keeps flattening the walk but no longer changes: the modification factor becomes zero, so that
+   * visitWangLandau() leaves the differences of the bias alone and adjustBias() only refreshes ln Pi. The walk
+   * is then a Markov chain with a fixed stationary distribution. Meant for a bias whose modification factor has
+   * become small; a bias that has not converged traps the walk when it is fixed.
+   */
+  void fixWangLandauBias() { wangLandauFactor = 0.0; }
+  /// Whether the bias is a Wang-Landau bias that was fixed.
+  [[nodiscard]] bool wangLandauBiasIsFixed() const { return useWangLandau && !(wangLandauFactor > 0.0); }
 
   /**
    * \brief Recomputes ln Pi from the collection matrix and re-derives the bias.
    *
    * The shared core of adjustBias() and switchToTMBias(): runs the detailed-balance
    * recursion over the visited range, flattens ln Pi outside it, normalizes, and writes
-   * bias = -ln Pi unless Wang-Landau owns the bias. Does nothing before the first visit.
+   * bias = -ln Pi only in adaptive mode when Wang-Landau does not own the bias.
    */
-  void recomputeLnPiAndBias();
+  void recomputeLnPiAndBias(BiasUpdate update = BiasUpdate::Adapt, bool write = true);
 
   /**
    * \brief Clears the collection matrix and resets counters.

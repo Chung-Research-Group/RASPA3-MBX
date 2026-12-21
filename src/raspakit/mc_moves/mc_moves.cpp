@@ -137,6 +137,8 @@ bool MC_Moves::maintainsCellList(Move::Types moveType)
     case Move::Types::TetheredProtonHop:
     case Move::Types::ReinsertionCBMC:
     case Move::Types::ReinsertionMultiTrialCBMC:
+    case Move::Types::FractionalReinsertionCBMC:
+    case Move::Types::FractionalIdentityExchange:
     case Move::Types::PartialReinsertionCBMC:
     case Move::Types::Pivot:
     case Move::Types::PivotCBMC:
@@ -300,6 +302,30 @@ Move::Types MC_Moves::performRandomMovePreInitialization(RandomNumber& random, S
             MC_Moves::reinsertionMove(random, selectedSystem, selectedComponent, selectedMolecule);
 
         // accept if energy difference is not 0
+        if (energyDifference)
+        {
+          selectedSystem.runningEnergies += energyDifference.value();
+        }
+      }
+      break;
+    }
+    case Move::Types::FractionalIdentityExchange:
+    {
+      if (auto delta = MC_Moves::fractionalIdentityExchangeMove(random, selectedSystem, selectedComponent))
+        selectedSystem.runningEnergies += *delta;
+      break;
+    }
+    case Move::Types::FractionalReinsertionCBMC:
+    {
+      // N and lambda are unchanged, so the same molecule is chosen with the same probability in the reverse move
+      if (selectedSystem.numberOfFractionalMoleculesPerComponent[selectedComponent] > 0)
+      {
+        std::size_t selectedMolecule = selectedSystem.randomFractionalMoleculeOfComponent(random, selectedComponent);
+
+        std::optional<RunningEnergy> energyDifference =
+            MC_Moves::reinsertionMove(random, selectedSystem, selectedComponent, selectedMolecule,
+                                      Move::Types::FractionalReinsertionCBMC);
+
         if (energyDifference)
         {
           selectedSystem.runningEnergies += energyDifference.value();
@@ -695,6 +721,30 @@ Move::Types MC_Moves::performRandomMoveInitialization(RandomNumber& random, Syst
       }
       break;
     }
+    case Move::Types::FractionalIdentityExchange:
+    {
+      if (auto delta = MC_Moves::fractionalIdentityExchangeMove(random, selectedSystem, selectedComponent))
+        selectedSystem.runningEnergies += *delta;
+      break;
+    }
+    case Move::Types::FractionalReinsertionCBMC:
+    {
+      // N and lambda are unchanged, so the same molecule is chosen with the same probability in the reverse move
+      if (selectedSystem.numberOfFractionalMoleculesPerComponent[selectedComponent] > 0)
+      {
+        std::size_t selectedMolecule = selectedSystem.randomFractionalMoleculeOfComponent(random, selectedComponent);
+
+        std::optional<RunningEnergy> energyDifference =
+            MC_Moves::reinsertionMove(random, selectedSystem, selectedComponent, selectedMolecule,
+                                      Move::Types::FractionalReinsertionCBMC);
+
+        if (energyDifference)
+        {
+          selectedSystem.runningEnergies += energyDifference.value();
+        }
+      }
+      break;
+    }
     case Move::Types::ReinsertionMultiTrialCBMC:
     {
       if (selectedSystem.numberOfMoleculesPerComponent[selectedComponent] > 0)
@@ -935,6 +985,10 @@ Move::Types MC_Moves::performRandomMoveInitialization(RandomNumber& random, Syst
     }
     case Move::Types::SwapCBMC:
     {
+      // Whole-molecule moves on a fractional chain are a separate kernel on (N,0).
+      // At other bins leave the state unchanged, without redrawing the move type.
+      const bool direct = !selectedSystem.tmmc.directCBMC.empty() && selectedSystem.tmmcTracks(selectedComponent);
+      if (direct && selectedSystem.tmmc.currentLambdaBin != 0uz) break;
       if (random.uniform() < 0.5)
       {
         const auto [energyDifference, Pacc] = MC_Moves::insertionMoveCBMC(random, selectedSystem, selectedComponent);
@@ -944,6 +998,7 @@ Move::Types MC_Moves::performRandomMoveInitialization(RandomNumber& random, Syst
           selectedSystem.runningEnergies += energyDifference.value();
         }
         if (joint) jointWeights = Pacc;
+        else if (direct) selectedSystem.tmmc.recordDirectCBMC(Pacc, oldN);
         else if (selectedSystem.tmmcTracksIntegerSwap(selectedComponent)) selectedSystem.tmmc.updateMatrix(Pacc, oldN);
       }
       else
@@ -958,6 +1013,7 @@ Move::Types MC_Moves::performRandomMoveInitialization(RandomNumber& random, Syst
           selectedSystem.runningEnergies -= energyDifference.value();
         }
         if (joint) jointWeights = Pacc;
+        else if (direct) selectedSystem.tmmc.recordDirectCBMC(Pacc, oldN);
         else if (selectedSystem.tmmcTracksIntegerSwap(selectedComponent)) selectedSystem.tmmc.updateMatrix(Pacc, oldN);
       }
       break;
@@ -1710,6 +1766,30 @@ Move::Types MC_Moves::performRandomMoveEquilibration(RandomNumber& random, Syste
       }
       break;
     }
+    case Move::Types::FractionalIdentityExchange:
+    {
+      if (auto delta = MC_Moves::fractionalIdentityExchangeMove(random, selectedSystem, selectedComponent))
+        selectedSystem.runningEnergies += *delta;
+      break;
+    }
+    case Move::Types::FractionalReinsertionCBMC:
+    {
+      // N and lambda are unchanged, so the same molecule is chosen with the same probability in the reverse move
+      if (selectedSystem.numberOfFractionalMoleculesPerComponent[selectedComponent] > 0)
+      {
+        std::size_t selectedMolecule = selectedSystem.randomFractionalMoleculeOfComponent(random, selectedComponent);
+
+        std::optional<RunningEnergy> energyDifference =
+            MC_Moves::reinsertionMove(random, selectedSystem, selectedComponent, selectedMolecule,
+                                      Move::Types::FractionalReinsertionCBMC);
+
+        if (energyDifference)
+        {
+          selectedSystem.runningEnergies += energyDifference.value();
+        }
+      }
+      break;
+    }
     case Move::Types::ReinsertionMultiTrialCBMC:
     {
       if (selectedSystem.numberOfMoleculesPerComponent[selectedComponent] > 0)
@@ -1950,6 +2030,10 @@ Move::Types MC_Moves::performRandomMoveEquilibration(RandomNumber& random, Syste
     }
     case Move::Types::SwapCBMC:
     {
+      // Whole-molecule moves on a fractional chain are a separate kernel on (N,0).
+      // At other bins leave the state unchanged, without redrawing the move type.
+      const bool direct = !selectedSystem.tmmc.directCBMC.empty() && selectedSystem.tmmcTracks(selectedComponent);
+      if (direct && selectedSystem.tmmc.currentLambdaBin != 0uz) break;
       if (random.uniform() < 0.5)
       {
         const auto [energyDifference, Pacc] = MC_Moves::insertionMoveCBMC(random, selectedSystem, selectedComponent);
@@ -1959,6 +2043,7 @@ Move::Types MC_Moves::performRandomMoveEquilibration(RandomNumber& random, Syste
           selectedSystem.runningEnergies += energyDifference.value();
         }
         if (joint) jointWeights = Pacc;
+        else if (direct) selectedSystem.tmmc.recordDirectCBMC(Pacc, oldN);
         else if (selectedSystem.tmmcTracksIntegerSwap(selectedComponent)) selectedSystem.tmmc.updateMatrix(Pacc, oldN);
       }
       else
@@ -1973,6 +2058,7 @@ Move::Types MC_Moves::performRandomMoveEquilibration(RandomNumber& random, Syste
           selectedSystem.runningEnergies -= energyDifference.value();
         }
         if (joint) jointWeights = Pacc;
+        else if (direct) selectedSystem.tmmc.recordDirectCBMC(Pacc, oldN);
         else if (selectedSystem.tmmcTracksIntegerSwap(selectedComponent)) selectedSystem.tmmc.updateMatrix(Pacc, oldN);
       }
       break;
@@ -2702,6 +2788,30 @@ Move::Types MC_Moves::performRandomMoveProduction(RandomNumber& random, System& 
       }
       break;
     }
+    case Move::Types::FractionalIdentityExchange:
+    {
+      if (auto delta = MC_Moves::fractionalIdentityExchangeMove(random, selectedSystem, selectedComponent))
+        selectedSystem.runningEnergies += *delta;
+      break;
+    }
+    case Move::Types::FractionalReinsertionCBMC:
+    {
+      // N and lambda are unchanged, so the same molecule is chosen with the same probability in the reverse move
+      if (selectedSystem.numberOfFractionalMoleculesPerComponent[selectedComponent] > 0)
+      {
+        std::size_t selectedMolecule = selectedSystem.randomFractionalMoleculeOfComponent(random, selectedComponent);
+
+        std::optional<RunningEnergy> energyDifference =
+            MC_Moves::reinsertionMove(random, selectedSystem, selectedComponent, selectedMolecule,
+                                      Move::Types::FractionalReinsertionCBMC);
+
+        if (energyDifference)
+        {
+          selectedSystem.runningEnergies += energyDifference.value();
+        }
+      }
+      break;
+    }
     case Move::Types::ReinsertionMultiTrialCBMC:
     {
       if (selectedSystem.numberOfMoleculesPerComponent[selectedComponent] > 0)
@@ -2950,6 +3060,10 @@ Move::Types MC_Moves::performRandomMoveProduction(RandomNumber& random, System& 
     }
     case Move::Types::SwapCBMC:
     {
+      // Whole-molecule moves on a fractional chain are a separate kernel on (N,0).
+      // At other bins leave the state unchanged, without redrawing the move type.
+      const bool direct = !selectedSystem.tmmc.directCBMC.empty() && selectedSystem.tmmcTracks(selectedComponent);
+      if (direct && selectedSystem.tmmc.currentLambdaBin != 0uz) break;
       if (random.uniform() < 0.5)
       {
         const auto [energyDifference, Pacc] = MC_Moves::insertionMoveCBMC(random, selectedSystem, selectedComponent);
@@ -2959,6 +3073,7 @@ Move::Types MC_Moves::performRandomMoveProduction(RandomNumber& random, System& 
           selectedSystem.runningEnergies += energyDifference.value();
         }
         if (joint) jointWeights = Pacc;
+        else if (direct) selectedSystem.tmmc.recordDirectCBMC(Pacc, oldN);
         else if (selectedSystem.tmmcTracksIntegerSwap(selectedComponent)) selectedSystem.tmmc.updateMatrix(Pacc, oldN);
 
         // extra time keeping for insertion / deletion split
@@ -2979,6 +3094,7 @@ Move::Types MC_Moves::performRandomMoveProduction(RandomNumber& random, System& 
           selectedSystem.runningEnergies -= energyDifference.value();
         }
         if (joint) jointWeights = Pacc;
+        else if (direct) selectedSystem.tmmc.recordDirectCBMC(Pacc, oldN);
         else if (selectedSystem.tmmcTracksIntegerSwap(selectedComponent)) selectedSystem.tmmc.updateMatrix(Pacc, oldN);
 
         // extra time keeping for insertion / deletion split

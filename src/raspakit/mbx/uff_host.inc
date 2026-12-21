@@ -167,9 +167,9 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
   // The MBX target still sees the full displaced host on every attempt.
   const bool defer=uffDeferEwald && u.mdSteps;
   const bool lazyBare=uffDeferBare && u.mdSteps && mbxBlockUsesHostField() &&
-     !mbxMCAcceleration.espValidationEvery && !mbxBlockGuestEwaldActive &&
+     !mbx.acceleration.espValidationEvery && !mbx.blockGuestEwaldActive &&
      components.size()==1 && (components[0].name=="co2" || components[0].name=="co2cm590") &&
-     MBXEngine::supportsClusterDefault(mbxSettings,mbxHost(),true,components[0].name=="co2cm590");
+     MBXEngine::supportsClusterDefault(mbx.settings,mbxHost(),true,components[0].name=="co2cm590");
   bool changed=false;
   auto rebuildReference=[&](){
     precomputeTotalRigidEnergy();
@@ -191,7 +191,7 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
   for(std::size_t sub=0;sub<repeats;++sub){
   tick=ClockHMC::now();
   double integrateMS=0.,extraMS=0.,trialMS=0.,rollbackMS=0.,verifyMS=0.;
-  const double oldBare=mbxFrameworkPermanentEnergy;
+  const double oldBare=mbx.frameworkPermanentEnergy;
   const auto prevMol=moleculeData;
   auto guests=spanOfMoleculeAtoms();
   const std::vector<Atom> prevGas(guests.begin(),guests.end());
@@ -241,12 +241,12 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
     setPositions(coords);
     // synchronize() compares both charges and coordinates and invalidates
     // the field, sites and memo. Keep storage, never trial energies.
-    if(uffKeepSlots && lazyBare && !full) mbx.forgetEnergies();
-    else mbx.clear();
+    if(uffKeepSlots && lazyBare && !full) mbx.engine.forgetEnergies();
+    else mbx.engine.clear();
     if(!defer)precomputeTotalRigidEnergy();
     // Field mode adds only the external potential contribution. The
     // NaN guard makes any accidental Charges subtraction fail closed.
-    if(lazyBare && !full)mbxFrameworkPermanentEnergy=std::numeric_limits<double>::quiet_NaN();
+    if(lazyBare && !full)mbx.frameworkPermanentEnergy=std::numeric_limits<double>::quiet_NaN();
     else refreshMBXFrameworkEnergy();
     return computeMBXEnergies(overlap,{},defer,uffGPUHostGuest && !full,
           u.verify && sub==0 && (cycle<=3 || cycle%50==0));
@@ -277,9 +277,9 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
         // Restore BOTH atom arrays, the complete molecular records and the
         // accepted energy. Discard all displaced-host device and thread state.
         setPositions(old);
-        if(uffKeepSlots && lazyBare)mbx.forgetEnergies();else mbx.clear();
+        if(uffKeepSlots && lazyBare)mbx.engine.forgetEnergies();else mbx.engine.clear();
         runningEnergies=was;
-        mbxFrameworkPermanentEnergy=oldBare;
+        mbx.frameworkPermanentEnergy=oldBare;
         if(!defer)rebuildReference();
       }else runningEnergies=refresh(old,nullptr);
       replay=std::abs((runningEnergies.potentialEnergy()-was.potentialEnergy())*conv);
@@ -295,11 +295,11 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
     verifyMS=lap();
     if(sub+1==repeats){
       if(changed && defer)rebuildReference();
-      if(lazyBare && !isFiniteDouble(mbxFrameworkPermanentEnergy)){
-        if(uffKeepSlots && lazyBare)mbx.forgetEnergies();else mbx.clear();
+      if(lazyBare && !isFiniteDouble(mbx.frameworkPermanentEnergy)){
+        if(uffKeepSlots && lazyBare)mbx.engine.forgetEnergies();else mbx.engine.clear();
         refreshMBXFrameworkEnergy();
       }
-      if(!isFiniteDouble(mbxFrameworkPermanentEnergy))throw std::runtime_error("Unrestored bare host energy");
+      if(!isFiniteDouble(mbx.frameworkPermanentEnergy))throw std::runtime_error("Unrestored bare host energy");
     }
     const double finalizeMS=lap();
     if(perf.is_open())

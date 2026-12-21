@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 
 
@@ -121,6 +122,8 @@ def get_deck(work, source, modern, kind):
             "Systems": [system], "Components": components}
     if kind == "adaptive":
         system["MacroStateUseBias"] = True
+        deck["NumberOfEquilibrationCycles"] = 40
+        deck["NumberOfProductionCycles" if modern else "NumberOfCycles"] = 203
         deck["SampleTMMCEvery"] = 4
         deck["WriteTMMCEvery"] = 10
     write_json(work / "simulation.json", deck)
@@ -203,16 +206,29 @@ def verify(kind, work):
             assert math.isclose(sum(attempts), sum(node["weights"]), rel_tol=1e-8), node
             node["ideal_probability"] = expected
             node["sampled_probability"] = observed
+    # The final estimate uses every production visit, including any partial output interval.
+    # With a fixed bias the normalized probabilities are proportional to H(N) exp(-bias(N)).
+    weights = [row[labels.index("histogram_overall")] * math.exp(-row[labels.index("bias")]) for row in rows]
+    normalization = sum(weights)
+    for row, weight in zip(rows, weights):
+        probability = math.exp(row[labels.index("lnpi")])
+        assert math.isclose(probability, weight / normalization, rel_tol=1e-10), row
+        if kind == "adaptive":
+            key = (int(row[labels.index("N_0")]), int(row[labels.index("N_1")]))
+            assert abs(probability - grid[key]["ideal_probability"]) < .055, row
     result = {str(key): value for key, value in sorted(grid.items())}
     if kind == "adaptive":
         path, = (work / "tmmc").glob("*statistics*.txt")
         match = re.search(r"^# bias updated: (\d+) times$", path.read_text(), re.M)
-        assert match and int(match[1]) > 0
+        assert match and int(match[1]) == 10  # 40 equilibration cycles, no updates during production
         biases = [row[labels.index("bias")] for row in rows]
         assert all(map(math.isfinite, biases)) and max(biases) > min(biases)
         result["adaptive"] = {"updates": int(match[1]), "bias_range": max(biases) - min(biases)}
     path, = (work / "output").glob("output_*.s0.json")
-    move_stats = read_json(path)["output"]["MCMoveStatistics"]["system"]
+    output = read_json(path)["output"]
+    if kind == "adaptive":
+        assert output["tmmc"]["fixedInProduction"] is True
+    move_stats = output["MCMoveStatistics"]["system"]
     names = ("h2o", "co2") if kind.startswith("mbx") else ("A", "B")
     attempts_by_axis = []
     for name in names:
@@ -282,8 +298,9 @@ def reject_extra_coordinate(binary, first, env):
 def parallel_coordinates(binary, source, modern, work, env):
     get_deck(work, source, modern, "legacy")
     deck = read_json(work / "simulation.json")
+    # Train both windows before freezing their weights. A single cycle leaves the edge states undersampled.
     deck.update(SimulationType="ParallelTMMC", NumberOfWindows=2, ReweightingNumberOfPressures=5,
-                NumberOfProductionCycles=300, WriteBinaryRestartEvery=64)
+                NumberOfEquilibrationCycles=5000, NumberOfProductionCycles=300, WriteBinaryRestartEvery=64)
     system = deck["Systems"][0]
     system.pop("MacroStateUseBias", None)  # ParallelTMMC selects the Wang-Landau and collection-matrix biases.
     temperature = system.pop("ExternalTemperature")
@@ -338,14 +355,437 @@ def parallel_coordinates(binary, source, modern, work, env):
             "excess_initial_population_rejected": True, "identical_restarted_matrices": len(files)}
 
 
+def check_lambda_attempts(work, stats):
+    """Every fractional swap contributes one proposal, even at a hard wall."""
+    assert stats["transitionEstimator"] == "directional"
+    files = sorted((work / "tmmc").glob("tmmc_statistics_*_w*.parallel_tmmc.txt"))
+    assert len(files) == len(stats["coverage"]) > 0
+    for path in files:
+        labels, rows = matrix(work, path.name)
+        assert labels[-2:] == ["attempts[-1]", "attempts[+1]"], labels
+        for row in rows:
+            down, up = row[-2:]
+            assert down.is_integer() and up.is_integer()
+            assert math.isclose(sum(row[2:5]), down + up, rel_tol=1e-10), row
+            assert 0 <= row[2] <= down and 0 <= row[4] <= up, row
+
+
+def parallel_ideal(binary, source, modern, work, env):
+    """Check both paths against Pi(N+1)/Pi(N) = 4/(N+1) and resume mid-production."""
+    get_deck(work, source, modern, "legacy")
+    deck = read_json(work / "simulation.json")
+    system = deck["Systems"][0]
+    pressure = system["ExternalPressure"]
+    system.pop("MacroStateUseBias", None)
+    system.update(ExternalTemperatures=[system.pop("ExternalTemperature")],
+                  MacroStateMaximumNumberOfMolecules=12)
+    component = deck["Components"][0]
+    component.pop("SwapConventionalProbability")
+    component.update(CreateNumberOfMolecules=0, IdealGasRosenbluthWeight=1.0,
+                     SwapProbability=2.0, CFCMC_CBMC_SwapProbability=4.0,
+                     FractionalReinsertionProbability=1.0)
+    deck.update(SimulationType="ParallelTMMC", NumberOfWindows="auto", NumberOfThreads=4,
+                TMMCMinimumWalkersPerWindow=2, NumberOfLambdaBins=4, NumberOfBlocks=5,
+                ReweightingPressureRange=[pressure / 4, pressure / 2], ReweightingNumberOfPressures=5,
+                NumberOfEquilibrationCycles=12000, NumberOfProductionCycles="auto",
+                TMMCMaximumProductionCycles=40000, TMMCTargetRelativeLoadingError=0.15,
+                WriteBinaryRestartEvery=7500, ParallelTemperingSwapEvery=100, PrintEvery=10000)
+    write_json(work / "simulation.json", deck)
+    native(binary, work, env)
+    output = read_json(work / "output/output.parallel_tmmc.json")
+    grid = output["initialization"]["lambdaGrid"]
+    assert len(grid) == 4 and grid[0] == 0 and 0 < grid[1] < grid[2] < 0.5 and grid[3] == 1, grid
+    stats = output["output"]["tmmc"]
+    assert stats["exchangeAccepted"] > 0 and stats["productionConverged"], stats["productionChecks"]
+    check_lambda_attempts(work, stats)
+    assert stats["productionCheckHistory"][0][-1] == stats["productionChecks"][0]
+    assert stats["missingLinks"] == [[]]
+    increments = stats["pathways"][0]["increments"]
+    assert len(increments) == 12
+    errors = {path: max(abs(row[path] - math.log(4 / (row["N"] + 1))) for row in increments)
+              for path in ("fractional", "direct")}
+    # In this gas the acceptance of each directed hop is constant. Imbalanced
+    # up/down trial counts must introduce no scatter in the fractional path.
+    assert errors["fractional"] < 1e-9 and errors["direct"] < 0.35, (increments, errors)
+    assert stats["productionChecks"][0]["maxRelativeLoadingError"] < 1e-9
+
+    # Changing the worker pool leaves the same four trajectories and exchanges.
+    pooled = work.with_name("parallel-ideal-pooled")
+    pooled.mkdir()
+    for path in work.glob("*.json"):
+        shutil.copyfile(path, pooled / path.name)
+    write_json(pooled / "simulation.json", dict(deck, NumberOfThreads=2, TMMCNumberOfWalkers=4))
+    native(binary, pooled, env)
+    pooled_output = read_json(pooled / "output/output.parallel_tmmc.json")
+    assert pooled_output["initialization"]["workerThreads"] == 2
+    assert pooled_output["initialization"]["logicalWalkers"] == 4
+    assert stats == pooled_output["output"]["tmmc"]
+    for path in (work / "tmmc").glob("*.txt"):
+        assert path.read_bytes() == (pooled / "tmmc" / path.name).read_bytes()
+
+    # Plain CFCMC selects the direction in a separate move implementation.
+    plain = work.with_name("parallel-ideal-cfcmc")
+    plain.mkdir()
+    for path in work.glob("*.json"):
+        shutil.copyfile(path, plain / path.name)
+    plain_component = component.copy()
+    plain_component["CFCMC_SwapProbability"] = plain_component.pop("CFCMC_CBMC_SwapProbability")
+    plain_component.pop("SwapProbability")
+    write_json(plain / "simulation.json", dict(deck, Components=[plain_component]))
+    native(binary, plain, env)
+    plain_stats = read_json(plain / "output/output.parallel_tmmc.json")["output"]["tmmc"]
+    check_lambda_attempts(plain, plain_stats)
+    assert plain_stats["productionConverged"] and not plain_stats["missingLinks"][0]
+    assert plain_stats["productionChecks"][0]["maxRelativeLoadingError"] < 1e-9
+
+    resumed = work.with_name("parallel-ideal-resumed")
+    resumed.mkdir()
+    for path in work.glob("*.json"):
+        shutil.copyfile(path, resumed / path.name)
+    shutil.copyfile(work / "restart_data.bin.prev", resumed / "source.bin")
+    deck.update(RestartFromBinaryFile=True, BinaryRestartFileName="source.bin", RandomSeed=50235)
+    write_json(resumed / "simulation.json", deck)
+    native(binary, resumed, env)
+    assert stats == read_json(resumed / "output/output.parallel_tmmc.json")["output"]["tmmc"]
+    for path in (work / "tmmc").glob("*.txt"):
+        assert path.read_bytes() == (resumed / "tmmc" / path.name).read_bytes()
+    return {"max_increment_errors": errors, "cycles": stats["productionChecks"][0]["cycles"],
+            "identical_restart": True}
+
+
+def parallel_local_fugacity(binary, source, modern, work, env):
+    """Compare two estimators of the same ideal gas without changing the walk."""
+    get_deck(work, source, modern, "legacy")
+    deck = read_json(work / "simulation.json")
+    system = deck["Systems"][0]
+    pressure = system["ExternalPressure"]
+    system.pop("MacroStateUseBias", None)
+    system.update(ExternalTemperatures=[system.pop("ExternalTemperature")],
+                  MacroStateMaximumNumberOfMolecules=15)
+    component = deck["Components"][0]
+    component.pop("SwapConventionalProbability")
+    component.update(CreateNumberOfMolecules=0, IdealGasRosenbluthWeight=1.0, SwapProbability=2.0)
+    deck.update(SimulationType="ParallelTMMC", NumberOfWindows=4, NumberOfThreads=4,
+                NumberOfBlocks=5, ReweightingPressureRange=[pressure / 4, pressure / 2],
+                ReweightingNumberOfPressures=5, NumberOfEquilibrationCycles=12000,
+                NumberOfProductionCycles=20000, WriteBinaryRestartEvery=0, ParallelTemperingSwapEvery=100)
+    write_json(work / "simulation.json", deck)
+    native(binary, work, env)
+    paired = work.with_name(work.name + "-paired")
+    paired.mkdir()
+    for path in work.glob("*.json"):
+        shutil.copyfile(path, paired / path.name)
+    write_json(paired / "simulation.json", dict(deck, TMMCLocalFugacity=True))
+    native(binary, paired, env)
+    for path in (work / "tmmc").glob("*.txt"):
+        assert path.read_bytes() == (paired / "tmmc" / path.name).read_bytes(), path
+    baseline = read_json(work / "output/output.parallel_tmmc.json")
+    comparison = read_json(paired / "output/output.parallel_tmmc.json")
+    assert baseline["initialization"]["localFugacity"] is False
+    assert comparison["initialization"]["localFugacity"] is True
+    stats = comparison["output"]["tmmc"]
+    report, = stats.pop("localFugacity")
+    assert stats == baseline["output"]["tmmc"]
+    assert report["connected"] and len(report["increments"]) == 15
+    assert report["increments"][0]["logFugacityRatio"] < -1
+    assert report["increments"][-1]["logFugacityRatio"] > 1
+    for row in report["increments"]:
+        assert abs(row["local"] - math.log(4 / (row["N"] + 1))) < 0.1, row
+        # The ideal-gas ratio is constant at fixed N. Clipping and undoing
+        # the reference shift must cancel exactly, even across window walls.
+        assert abs(row["difference"]) < 1e-9 and row["differenceError"] < 1e-9, row
+    assert len(report["equilibrium"]) == 5
+    for row in report["equilibrium"]:
+        assert abs(row["local"] - 4 * row["pressurePa"] / pressure) < 0.1, row
+        assert abs(row["difference"]) < 1e-9 and row["differenceError"] < 1e-9, row
+    # Local refinement is independent of the paired production report.
+    # Run overlapping windows and verify the handoff to global-only production.
+    refined = work.with_name(work.name + "-refined")
+    refined.mkdir()
+    for path in work.glob("*.json"):
+        shutil.copyfile(path, refined / path.name)
+    write_json(refined / "simulation.json", dict(deck, NumberOfWindows="auto", TMMCNumberOfWalkers=4,
+               TMMCBiasMethod="HybridTM", TMMCLocalFugacityRefinement=True,
+               NumberOfEquilibrationCycles="auto", RescaleWangLandauEvery=1000, PrintEvery=10000))
+    native(binary, refined, env)
+    output = read_json(refined / "output/output.parallel_tmmc.json")
+    stats = output["output"]["tmmc"]
+    assert output["initialization"]["localFugacityRefinement"] is True
+    assert output["initialization"]["refinementTolerances"] == {
+        "linkDrift": 1.0, "windowDrift": 1.0, "biasChange": 0.5}
+    assert "localFugacity" not in stats and stats["missingLinks"] == [[]]
+    assert len(stats["windowTravel"]) == 4 and all(w["passed"] for w in stats["windowTravel"])
+    references = {}
+    for path in (refined / "output").glob("*_w*.json"):
+        walker = read_json(path)
+        lo, hi = walker["window"]
+        ratios = walker["localRefinementRatios"]
+        assert len(ratios) == hi - lo
+        for n, ratio in enumerate(ratios, lo):
+            assert references.setdefault(n, ratio) == ratio
+    assert len(references) == 15
+    return {"unchanged_trajectory": True, "links": len(report["increments"]),
+            "refinement_links": len(references)}
+
+
+def parallel_lambda_references(binary, source, modern, work, env):
+    """Check all lambda links against the ideal gas, then compare identical interacting walks."""
+    get_deck(work, source, modern, "legacy")
+    deck = read_json(work / "simulation.json")
+    system, = deck["Systems"]
+    pressure = system["ExternalPressure"]
+    system.pop("MacroStateUseBias", None)
+    system.update(ExternalTemperatures=[system.pop("ExternalTemperature")],
+                  MacroStateMaximumNumberOfMolecules=12)
+    component, = deck["Components"]
+    component.pop("SwapConventionalProbability")
+    component.update(CreateNumberOfMolecules=0, IdealGasRosenbluthWeight=1.0, FractionalReinsertionProbability=1.0)
+    deck.update(SimulationType="ParallelTMMC", NumberOfWindows="auto", NumberOfThreads=4,
+                TMMCMinimumWalkersPerWindow=1, NumberOfLambdaBins=4, NumberOfBlocks=5,
+                ReweightingPressureRange=[pressure / 4, pressure / 2], ReweightingNumberOfPressures=5,
+                NumberOfEquilibrationCycles="auto", NumberOfProductionCycles=15000,
+                TMMCBiasMethod="HybridTM", TMMCLocalFugacityRefinement=True, TMMCLocalFugacity=True,
+                RescaleWangLandauEvery=1000, WriteBinaryRestartEvery=5000, ParallelTemperingSwapEvery=100)
+
+    def run(label, options, interacting=False):
+        dest = work.with_name(work.name + "-" + label)
+        dest.mkdir()
+        for path in work.glob("*.json"):
+            shutil.copyfile(path, dest / path.name)
+        if interacting:
+            ff = read_json(dest / "force_field.json")
+            ff["SelfInteractions"][0]["parameters"] = [158.5, 3.73]
+            write_json(dest / "force_field.json", ff)
+        write_json(dest / "simulation.json", options)
+        native(binary, dest, env)
+        stats = read_json(dest / "output/output.parallel_tmmc.json")["output"]["tmmc"]
+        check_lambda_attempts(dest, stats)
+        return dest, stats
+
+    for move in ("CFCMC_SwapProbability", "CFCMC_CBMC_SwapProbability"):
+        component[move] = 4.0
+        options = dict(deck, TMMCEquilibrationLinkDrift=0.23, TMMCEquilibrationWindowDrift=0.8,
+                       TMMCEquilibrationBiasChange=0.37)
+        dest, stats = run(move, options)
+        init = read_json(dest / "output/output.parallel_tmmc.json")["initialization"]
+        assert init["refinementTolerances"] == {"linkDrift": 0.23, "windowDrift": 0.8, "biasChange": 0.37}
+        assert len(stats["windowTravel"]) == 4 and all(w["passed"] for w in stats["windowTravel"])
+        report, = stats["localFugacity"]
+        hops = report["lambdaIncrements"]
+        assert report["connected"] and len(hops) == 48 and len(report["increments"]) == 12
+        for i, hop in enumerate(hops):
+            n, k = divmod(i, 4)
+            assert (hop["N"], hop["lambdaBin"]) == (n, k)
+            expected = math.log(4 / (n + 1)) if k == 3 else 0.0
+            assert abs(hop["local"] - expected) < 1e-9 and hop["differenceError"] < 1e-9, hop
+        for n, row in enumerate(report["increments"]):
+            assert abs(row["local"] - math.log(4 / (n + 1))) < 1e-9, row
+            shift = sum(h["logReferenceRatio"] for h in hops[4*n:4*n+4])
+            assert abs(row["logFugacityRatio"] - shift) < 1e-12
+        component.pop(move)
+
+    # Nonzero shifts on interior hops exercise raw ratios above one. The
+    # production comparison must consume no random draws and change no weights.
+    component.update(CFCMC_CBMC_SwapProbability=4.0, TranslationProbability=1.0,
+                     FractionalIdentityExchangeProbability=1.5)
+    for key in ("TMMCBiasMethod", "RescaleWangLandauEvery", "TMMCLocalFugacityRefinement"):
+        deck.pop(key)
+    deck.update(NumberOfWindows=3, NumberOfEquilibrationCycles=16000)
+    control, baseline = run("control", dict(deck, TMMCLocalFugacity=False), True)
+    paired, stats = run("paired", deck, True)
+    report, = stats.pop("localFugacity")
+    assert stats == baseline
+    assert any(abs(h["logReferenceRatio"]) > 0.01 for h in report["lambdaIncrements"] if h["lambdaBin"] < 3)
+    for path in (control / "tmmc").glob("*.txt"):
+        assert path.read_bytes() == (paired / "tmmc" / path.name).read_bytes()
+    return {"ideal_links_per_kernel": len(hops), "unchanged_trajectory": True}
+
+
+def parallel_grid(binary, source, modern, work, env):
+    """Use an interacting fluid to exercise rescaling of occupied fractional bins."""
+    get_deck(work, source, modern, "legacy")
+    ff = read_json(work / "force_field.json")
+    ff["SelfInteractions"][0]["parameters"] = [158.5, 3.73]
+    write_json(work / "force_field.json", ff)
+    deck = read_json(work / "simulation.json")
+    system = deck["Systems"][0]
+    system.pop("MacroStateUseBias", None)
+    system.pop("ExternalTemperature")
+    system.update(ExternalTemperatures=[145.0], BoxLengths=[25.0] * 3, ExternalPressure=1e6,
+                  MacroStateMaximumNumberOfMolecules=25)
+    component = deck["Components"][0]
+    component.pop("SwapConventionalProbability")
+    component.update(CreateNumberOfMolecules=0, IdealGasRosenbluthWeight=1.0,
+                     TranslationProbability=0.5, ReinsertionProbability=0.5, SwapProbability=3.0,
+                     CFCMC_CBMC_SwapProbability=4.0, FractionalReinsertionProbability=2.0)
+    deck.update(SimulationType="ParallelTMMC", NumberOfWindows="auto", NumberOfThreads=4,
+                TMMCMinimumWalkersPerWindow=2, NumberOfLambdaBins=6, NumberOfBlocks=5,
+                ReweightingPressureRange=[50000, 250000], NumberOfInitializationCycles=50,
+                NumberOfEquilibrationCycles=1200, NumberOfProductionCycles=200, RandomSeed=77,
+                PrintEvery=1000, WriteBinaryRestartEvery=0)
+    for enabled in (True, False):
+        dest = work if enabled else work.with_name("parallel-grid-uniform")
+        if not enabled:
+            dest.mkdir()
+            for path in work.glob("*.json"):
+                shutil.copyfile(path, dest / path.name)
+        write_json(dest / "simulation.json", dict(deck, TMMCOptimizeLambda=enabled))
+        native(binary, dest, env)
+        output = read_json(dest / "output/output.parallel_tmmc.json")
+        stats = output["output"]["tmmc"]
+        check_lambda_attempts(dest, stats)
+        grid = stats["lambdaGrids"][0]["grid"]
+        assert grid[0] == 0 and grid[-1] == 1 and all(a < b for a, b in zip(grid, grid[1:])), grid
+        if enabled:
+            updates = stats["lambdaUpdates"]
+            assert all(u["cycle"] in (150, 300, 600) for u in updates)
+            assert grid == updates[-1]["grid"] and grid != output["initialization"]["lambdaGrid"]
+        else:
+            assert not stats.get("lambdaUpdates") and all(math.isclose(x, i / 5) for i, x in enumerate(grid))
+        report = (dest / "output/output.parallel_tmmc.txt").read_text()
+        drifts = re.findall(r"drift\s+([-+.0-9eE]+)\s+\[K\]", report)
+        assert len(drifts) == 4 and max(abs(float(value)) for value in drifts) < 1e-7, drifts
+    exchange = check_fractional_exchange(binary, deck, work, env)
+    return {"cycles": [u["cycle"] for u in updates], "final_grid": updates[-1]["grid"], "uniform_control": True,
+            "identity_exchange": exchange}
+
+
+def check_fractional_exchange(binary, deck, work, env):
+    """Tracing preserves the random stream and the exchange kernel survives a production restart."""
+    def run(name, options):
+        dest = work.with_name(name)
+        dest.mkdir()
+        for path in work.glob("*.json"):
+            shutil.copyfile(path, dest / path.name)
+        if options.get("RestartFromBinaryFile"):
+            shutil.copyfile(full / "restart_data.bin.prev", dest / "source.bin")
+        write_json(dest / "simulation.json", dict(options, TMMCTraceFractionalMolecule=True))
+        native(binary, dest, env)
+        report = (dest / "output/output.parallel_tmmc.txt").read_text()
+        drifts = re.findall(r"drift\s+([-+.0-9eE]+)\s+\[K\]", report)
+        assert len(drifts) == 4 and max(abs(float(value)) for value in drifts) < 1e-7, drifts
+        return dest, read_json(dest / "output/output.parallel_tmmc.json")["output"]["tmmc"]
+
+    _, control = run("parallel-trace", deck)
+    assert control == read_json(work / "output/output.parallel_tmmc.json")["output"]["tmmc"]
+    _, legacy = run("parallel-split", dict(deck, TMMCFractionalIdentityExchangeFraction=0.5))
+    assert sum(c["accepted"] for c in legacy["fractionalIdentityExchange"]) > 0
+    component = dict(deck["Components"][0])
+    component["FractionalIdentityExchangeProbability"] = component.pop("FractionalReinsertionProbability")
+    options = dict(deck, Components=[component], WriteBinaryRestartEvery=150)
+    full, stats = run("parallel-exchange", options)
+    resumed, continued = run("parallel-exchange-resumed", dict(deck, RestartFromBinaryFile=True,
+                                                              BinaryRestartFileName="source.bin"))
+    assert stats == continued
+    counts = stats["fractionalIdentityExchange"]
+    assert len(counts) == 4
+    for walker, count in enumerate(counts):
+        def trace(directory, start):
+            data = (directory / "tmmc" / f"fractional_w{walker}_from{start}.bin").read_bytes()
+            return list(struct.iter_unpack("=IIIfff", data))
+
+        rows = trace(full, 0)
+        assert len(rows) == 1 + 200 * 25 and rows[0][2] == 0
+        events = [row[2] for row in rows]
+        assert count["trials"] == events.count(4) + events.count(5)
+        assert count["accepted"] == events.count(5) > 0
+        assert 2 not in events and 3 not in events
+        for old, new in zip(rows, rows[1:]):
+            if new[2] in (2, 3, 4, 5):
+                assert old[:2] == new[:2]
+            if new[2] in (2, 4):
+                assert old[3:] == new[3:]
+        start = 150 * 25
+        tail = trace(resumed, start)
+        assert tail[0] == (*rows[start][:2], 0, *rows[start][3:])
+        assert tail[1:] == rows[start + 1:]
+    return counts
+
+
+def parallel_helpers(binary, source, modern, work, env):
+    """Retain the dilute window and checkpoint extra trajectories mid-batch."""
+    get_deck(work, source, modern, "legacy")
+    ff = read_json(work / "force_field.json")
+    ff["SelfInteractions"][0]["parameters"] = [158.5, 3.73]
+    write_json(work / "force_field.json", ff)
+    deck = read_json(work / "simulation.json")
+    system = deck["Systems"][0]
+    system.pop("MacroStateUseBias", None)
+    system.pop("ExternalTemperature")
+    system.update(ExternalTemperatures=[300.0], BoxLengths=[25.0] * 3, ExternalPressure=1e6,
+                  MacroStateMaximumNumberOfMolecules=14)
+    component = deck["Components"][0]
+    component.pop("SwapConventionalProbability")
+    component.update(CreateNumberOfMolecules=0, IdealGasRosenbluthWeight=1.0,
+                     TranslationProbability=0.5, ReinsertionProbability=0.5, SwapProbability=3.0)
+    deck.update(SimulationType="ParallelTMMC", NumberOfWindows="auto", NumberOfThreads=4,
+                TMMCMinimumWalkersPerWindow=2, NumberOfBlocks=5, TMMCAdaptiveWalkers=True,
+                ReweightingPressureRange=[5000, 20000], ReweightingNumberOfPressures=10,
+                NumberOfInitializationCycles=50, NumberOfEquilibrationCycles=12000,
+                NumberOfProductionCycles="auto", TMMCMaximumProductionCycles=50000,
+                TMMCTargetRelativeLoadingError=0.005, ParallelTemperingSwapEvery=100,
+                WriteBinaryRestartEvery=7500, PrintEvery=10000, RandomSeed=77)
+    integer = check_helper_restart(binary, dict(deck, TMMCLocalFugacity=True), work, env)
+    mixed = work.with_name("parallel-helpers-mixed")
+    mixed.mkdir()
+    for path in work.glob("*.json"):
+        shutil.copyfile(path, mixed / path.name)
+    component.update(CFCMC_CBMC_SwapProbability=4.0, FractionalReinsertionProbability=2.0)
+    deck.update(NumberOfLambdaBins=6, TMMCTargetRelativeLoadingError=0.00015)
+    mixed_result = check_helper_restart(binary, deck, mixed, env)
+    fractional = work.with_name("parallel-helpers-fractional")
+    fractional.mkdir()
+    for path in work.glob("*.json"):
+        shutil.copyfile(path, fractional / path.name)
+    component.pop("SwapProbability")
+    deck["TMMCLocalFugacity"] = True
+    return {"integer": integer, "mixed": mixed_result,
+            "fractional": check_helper_restart(binary, deck, fractional, env)}
+
+
+def check_helper_restart(binary, deck, work, env):
+    write_json(work / "simulation.json", deck)
+    native(binary, work, env)
+    output = read_json(work / "output/output.parallel_tmmc.json")
+    stats = output["output"]["tmmc"]
+    assert stats["helperSteps"] > 0 and stats["helperWarmupSteps"] > 0
+    assert any(event["event"] == "ready" for event in stats["helperAssignments"])
+    primary_cycles = sum(w["cycles"] for w in stats["productionTravel"])
+    assert output["output"]["numberOfSteps"] == primary_cycles * 14 + stats["helperSteps"]
+    visits = 0
+    for path in (work / "tmmc").glob("helper_statistics_w*.parallel_tmmc.txt"):
+        labels, rows = matrix(work, path.name)
+        visits += sum(row[labels.index("histogram")] for row in rows)
+        if stats["transitionEstimator"] == "directional":
+            for row in rows:
+                assert math.isclose(sum(row[2:5]), sum(row[-2:]), rel_tol=1e-10), row
+    assert visits == stats["helperSteps"]
+
+    resumed = work.with_name(work.name + "-resumed")
+    resumed.mkdir()
+    for path in work.glob("*.json"):
+        shutil.copyfile(path, resumed / path.name)
+    shutil.copyfile(work / "restart_data.bin.prev", resumed / "source.bin")
+    write_json(resumed / "simulation.json", dict(deck, RestartFromBinaryFile=True,
+                                                 BinaryRestartFileName="source.bin", RandomSeed=50235))
+    native(binary, resumed, env)
+    assert stats == read_json(resumed / "output/output.parallel_tmmc.json")["output"]["tmmc"]
+    for path in (work / "tmmc").glob("*.txt"):
+        assert path.read_bytes() == (resumed / "tmmc" / path.name).read_bytes()
+    return {"helper_steps": stats["helperSteps"], "warmup_steps": stats["helperWarmupSteps"],
+            "identical_restart": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--cases", nargs="+", choices=("legacy", "fixed", "cbmc-fixed", "mixed", "adaptive", "coordinates", "cation", "parallel-coordinates",
-                                                        "mbx-fixed", "mbx-mixed", "mbx-cbmc-mixed"),
-                        default=("legacy", "fixed", "cbmc-fixed", "mixed", "adaptive", "coordinates", "cation", "parallel-coordinates"))
+    cases = ("legacy", "fixed", "cbmc-fixed", "mixed", "adaptive", "coordinates", "cation",
+             "parallel-coordinates", "parallel-ideal", "parallel-grid", "parallel-helpers", "parallel-local-fugacity",
+             "parallel-lambda-references")
+    parser.add_argument("--cases", nargs="+", choices=cases + ("mbx-fixed", "mbx-mixed", "mbx-cbmc-mixed"),
+                        default=cases)
     args = parser.parse_args()
     binary, source = args.binary.resolve(), args.source.resolve()
     modern = '"NumberOfProductionCycles"' in (source / "src/raspakit/input_reader.cpp").read_text()
@@ -357,7 +797,17 @@ def main():
     for kind in args.cases:
         work = args.output / kind
         work.mkdir()
-        if kind == "parallel-coordinates":
+        if kind == "parallel-lambda-references":
+            results["cases"][kind] = parallel_lambda_references(binary, source, modern, work, env)
+        elif kind == "parallel-local-fugacity":
+            results["cases"][kind] = parallel_local_fugacity(binary, source, modern, work, env)
+        elif kind == "parallel-helpers":
+            results["cases"][kind] = parallel_helpers(binary, source, modern, work, env)
+        elif kind == "parallel-grid":
+            results["cases"][kind] = parallel_grid(binary, source, modern, work, env)
+        elif kind == "parallel-ideal":
+            results["cases"][kind] = parallel_ideal(binary, source, modern, work, env)
+        elif kind == "parallel-coordinates":
             results["cases"][kind] = parallel_coordinates(binary, source, modern, work, env)
         else:
             get_deck(work, source, modern, kind)
@@ -366,7 +816,7 @@ def main():
             if kind == "coordinates":
                 reject_extra_coordinate(binary, work, env)
                 results["cases"][kind]["out_of_range_rejected"] = True
-            if kind in ("mixed", "mbx-mixed"):
+            if kind in ("mixed", "adaptive", "mbx-mixed"):
                 results["cases"][kind]["restart"] = restart_check(kind, binary, work, env)
         write_json(args.output / "results.json", results)
         print(kind, json.dumps(results["cases"][kind]), flush=True)

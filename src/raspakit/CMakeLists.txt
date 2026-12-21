@@ -94,7 +94,7 @@ if(BUILD_MBX_UFF_CUDA)
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mbx/uff_host_gpu.cu" "${CMAKE_CURRENT_SOURCE_DIR}/mbx/uff_md_forces.cuh" VERBATIM)
   set_source_files_properties("${uff_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
   target_sources(${PROJECT_NAME} PRIVATE "${uff_obj}")
-  set_property(SOURCE system.cpp APPEND PROPERTY COMPILE_DEFINITIONS RASPA_UFF_CUDA)
+  set_property(SOURCE mbx/system_mbx.cpp APPEND PROPERTY COMPILE_DEFINITIONS RASPA_UFF_CUDA)
   target_link_libraries(${PROJECT_NAME} PRIVATE CUDA::cudart)
 endif()
 target_sources(${PROJECT_NAME} PUBLIC FILE_SET CXX_MODULES FILES ${RASPAKIT_IXX_FILES})
@@ -177,7 +177,26 @@ target_include_directories(${PROJECT_NAME} PRIVATE ${FFTW3_INCLUDE_DIR})
 # The MBX many-body potentials: the 'mbx_engine' module is the only place that touches MBX. Its implementation
 # (mbx/engine.cpp) includes the MBX headers and calls the library the root CMakeLists.txt provides when BUILD_MBX
 # is set; mbx/unavailable.cpp refuses an MBX calculation otherwise.
-target_sources(${PROJECT_NAME} PUBLIC FILE_SET CXX_MODULES FILES ${PROJECT_SOURCE_DIR}/mbx/mbx_engine.ixx)
+target_sources(${PROJECT_NAME} PUBLIC FILE_SET CXX_MODULES FILES
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_autotune.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_block_clock.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_cbmc_options.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_derivatives.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_energy_log.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_engine.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_input.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_minimization.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_monte_carlo.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_production_performance.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_proposal_performance.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_restart.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_scope_diagnostics.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_state.ixx
+               ${PROJECT_SOURCE_DIR}/mbx/mbx_trial.ixx)
+# The MBX members of System, the MBX part of the input and of the restart: compiled with and without BUILD_MBX.
+target_sources(${PROJECT_NAME} PRIVATE mbx/system_mbx.cpp mbx/mbx_autotune.cpp mbx/mbx_block_clock.cpp
+               mbx/mbx_derivatives.cpp mbx/mbx_energy_log.cpp mbx/mbx_input.cpp mbx/mbx_minimization.cpp
+               mbx/mbx_monte_carlo.cpp mbx/mbx_restart.cpp mbx/mbx_trial.cpp)
 if(BUILD_MBX)
   target_compile_definitions(${PROJECT_NAME} PUBLIC BUILD_MBX)
   # Only the independent candidate loop needs OpenMP flags: keep all module interfaces identical.

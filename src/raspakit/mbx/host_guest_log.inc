@@ -35,8 +35,8 @@ void System::beginHostGuestLog(std::size_t id, bool resume, std::size_t complete
   element.clear();
   auto& sites = forceField.logMorseSite;
   sites.clear();
-  const auto option = mbxMCAcceleration.requested.find("PrintHostGuestTerms");
-  const bool explicitRequest = option != mbxMCAcceleration.requested.end();
+  const auto option = mbx.acceleration.requested.find("PrintHostGuestTerms");
+  const bool explicitRequest = option != mbx.acceleration.requested.end();
   // The linker correction by itself does not define an angular-Morse center X.
   if (!(explicitRequest ? option->second : writeEnergyLog) || !usesMBX() ||
       !std::ranges::any_of(forceField.orientationRows, [](const auto& row) { return row.angular; })) return;
@@ -45,7 +45,7 @@ void System::beginHostGuestLog(std::size_t id, bool resume, std::size_t complete
     if (explicitRequest) throw std::invalid_argument(std::format("PrintHostGuestTerms requires {}", why));
     std::println(std::cerr, "Skipping host-guest component CSV (requires {})", why);
   };
-  if (hasExternalField || forceField.mbxGPUCBMCTrialEnergies || forceField.gpuFrameworkPairDifference ||
+  if (hasExternalField || forceField.mbxCBMC.gpuTrialEnergies || forceField.mbxCBMC.gpuFrameworkPairDifference ||
       std::ranges::any_of(interpolationGrids, [](const auto& grid){ return grid.has_value(); }))
     return unsupported("direct framework pair sums without grids, external fields or GPU-only trial sums");
   // The inner moves of a surrogate MBX block retain the terms of its reference model.
@@ -154,6 +154,6 @@ void System::writeHostGuestLog(std::size_t cycle) const
   else
     f << ",,,,,,0";  // No independent source field, e.g. explicit host charges. Preserve both totals.
   f << ',' << energyTermsLogSink.hostGuestElement << '\n';
-  if (!mbxMCAcceleration.bufferedEnergyLog) f.flush();
+  if (!mbx.acceleration.bufferedEnergyLog) f.flush();
   if (!f) throw std::runtime_error("Failed to write host-guest components");
 }

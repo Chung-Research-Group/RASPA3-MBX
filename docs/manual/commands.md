@@ -267,8 +267,10 @@ reported separately at the end of the simulation.
 
 -   `"SimulationType" : "MonteCarloTransitionMatrix"`\
     Runs Monte Carlo with transition-matrix (TMMC) biasing enabled for every
-    system. See the macro-state keywords in the system options. The bias is
-    rebuilt from the collection matrix every `"TMMCUpdateEvery"` steps.
+    system. See the macro-state keywords in the system options. Production
+    keeps the bias learned before production fixed and starts with fresh
+    collection statistics. The driver continues to update ln Π throughout
+    production.
 
     The macrostate is the molecule count of the first adsorbate. With a CFCMC
     swap on several lambda bins the chain is (N, λ) and runs from
@@ -515,7 +517,7 @@ reported separately at the end of the simulation.
     range; where the sampled molecule counts reach neither the vapor nor the
     loading at that dilute end, no saturation pressure is given and the column
     reads `nan`), and the saturated vapor and liquid densities in kg/m³, all with
-    per-block error bars; the distribution at coexistence is written to
+    jackknife error bars; the distribution at coexistence is written to
     `output/vle_distribution_{T}.reweighted_histogram.txt` (for inspection and
     finite-size scaling). Temperatures where no bimodal distribution is found
     in the scanned pressure range (supercritical, or the sampling does not
@@ -544,43 +546,44 @@ reported separately at the end of the simulation.
     component is declared. The macrostate range
     `"MacroStateMinimumNumberOfMolecules"` to
     `"MacroStateMaximumNumberOfMolecules"` is split into `"NumberOfWindows"`
-    contiguous windows that share their endpoint macrostates, and the system
-    is replicated into one walker per (temperature, window) pair of the
-    ladder `"ExternalTemperatures"` × windows (a single
-    `"ExternalTemperature"` gives a one-temperature run). A cycle is a fixed
-    number of Monte Carlo moves equal to the global
-    `"MacroStateMaximumNumberOfMolecules"` (not the current occupancy or the
-    window width), so every walker does the same amount of work per cycle.
-    Every walker runs
-    grand-canonical Monte Carlo in its own thread with its own random-number
-    stream, confined to its window and flattened by the transition-matrix
-    bias, which is re-derived from the collection matrix every
-    `"TMMCUpdateEvery"` steps (default `100000`). Each walker starts inside
-    its window: molecules are grown with CBMC up to the lower window boundary
-    (`"CreateNumberOfMolecules"` must not exceed the macrostate minimum). The
-    walkers are fully independent — there are no swaps and no barriers, so
-    the threads only join at the stage boundaries.
+    overlapping windows. Each temperature and window pair receives at
+    least `"TMMCMinimumWalkersPerWindow"` replicas. Supply
+    `"ExternalTemperatures"` for a ladder or `"ExternalTemperature"` for
+    one temperature. Every active walker attempts as many Monte Carlo moves
+    per cycle as the global `"MacroStateMaximumNumberOfMolecules"`.
+    Each walker runs grand-canonical Monte Carlo with its own random-number
+    stream. It learns a Wang-Landau bias during initialization and
+    equilibration, then keeps that bias fixed throughout production.
+    Each walker starts inside its window. CBMC grows molecules up to the
+    lower window boundary (`"CreateNumberOfMolecules"` must not exceed the
+    macrostate minimum). Walkers sample independently.
 
     The collection matrix records the unbiased acceptance probabilities of
     all attempted insertions and deletions — also those rejected at the
     window bounds — so the collection matrices of the windows of one
     temperature simply add, and the macrostate probability distribution over
     the full range follows from detailed balance,
-    ln Π(N+1) = ln Π(N) + ln P(N→N+1) − ln P(N+1→N). The distribution is
+    ln Π(N+1) = ln Π(N) + ln P(N→N+1) − ln P(N+1→N). The collection matrix
+    is the only estimator of ln Π: increments it does not support, or that
+    scatter between the blocks, are listed as warnings in the combined output
+    file. The distribution is
     exact at the reference fugacity (from `"ExternalPressure"` through the
     Peng-Robinson equation of state at every temperature) and reweights
     exactly to any other fugacity, ln Π(N; f) = ln Π(N; f_ref) + N ln(f/f_ref).
     Every temperature is solved from its own walkers only, so
     temperature-dependent potentials (Feynman-Hibbs) are allowed. The error
-    bars come from re-deriving ln Π from the production-only per-block
-    increments of the collection matrices. The collection matrix itself is
-    never reset (its entries are valid across bias updates), so the final
-    ln Π uses the statistics of the equilibration and production stages
-    combined.
+    bars are jackknife estimates: ln Π is derived again from the production
+    collection matrices with one block left out. Production starts with fresh
+    statistics. Before pooling, the driver compares each shared increment
+    between neighbouring windows at the same temperature. The combined
+    output flags missing estimates and differences above 0.5 natural log
+    units. See `output.tmmc.windowOverlap` in the combined JSON file for
+    the individual estimates.
 
     Outputs: per temperature, the macrostate distribution
-    `output/lnpi_{T}.parallel_tmmc.txt` (ln Π(N) with per-block errors and
-    the visit histogram) and the reweighted isotherms on a log-spaced
+    `output/lnpi_{T}.parallel_tmmc.txt` (ln Π(N) with jackknife errors, the
+    visit histogram, and the error and block count of every
+    increment) and the reweighted isotherms on a log-spaced
     pressure grid spanning `"ReweightingPressureRange"` (default: four
     decades around the reference pressure) with
     `"ReweightingNumberOfPressures"` points (fugacity coefficients from the
@@ -618,7 +621,7 @@ reported separately at the end of the simulation.
     macrostate minimum to `0` for this; with a higher minimum it is `nan`
     unless the range reaches down to the vapor and to the loading at the
     dilute end of the pressure range), and the saturated vapor and liquid
-    densities in kg/m³, all with per-block error bars; the distribution at
+    densities in kg/m³, all with jackknife error bars; the distribution at
     coexistence is written to `output/vle_distribution_{T}.parallel_tmmc.txt`.
     Practical setup: the macrostate maximum must comfortably exceed the
     liquid peak (ρ_liq V), and the scanned pressure range must bracket the
@@ -627,9 +630,9 @@ reported separately at the end of the simulation.
     crosses the vapor-liquid gap by construction — no starting configuration
     tricks are needed.
 
-    The driver spawns one worker thread per walker (plain C++ threads) — with N_T temperatures and N_W windows that is N_T × N_W
-    threads, so size the grid to the machine. Leave `"NumberOfThreads"` at
-    its default of `1` so the per-energy-evaluation thread pool stays serial.
+    Set `"NumberOfThreads"` to limit the number of walkers advancing at once.
+    With numeric windows, omitting it keeps one worker thread per walker.
+    With automatic windows, `"TMMCNumberOfWalkers"` can exceed the thread count.
     More windows shorten the equilibration (each walker only needs to flatten
     its own window) but every window must still be crossed many times for a
     reliable stitched distribution.
@@ -1409,11 +1412,25 @@ reported separately at the end of the simulation.
     equilibrium. This applies to both Monte Carlo and Molecular Dynamics runs and
     is useful to relax the initial atomic positions before production.
 
--   `"NumberOfEquilibrationCycles" : integer`\
+-   `"NumberOfEquilibrationCycles" : integer` or `"auto"`\
     For Molecular Dynamics, the number of steps used to equilibrate the system
     velocities before production starts. For Monte Carlo, and in particular
     `CFCMC`, the equilibration phase is used to measure the biasing factors using
     Wang-Landau estimation.
+
+    With `"auto"` the equilibration ends when the bias has converged, checked
+    every `"RescaleWangLandauEvery"` cycles, and at the latest after 1,000,000
+    cycles. At the limit the driver warns and continues to production by
+    default. With `"TMMCSharedBias"` enabled, it stops if any test is outstanding.
+    For `"MonteCarlo"` and `"ReweightedHistogram"` with CFCMC or CB/CFCMC moves
+    the Wang-Landau factor of a λ bias is then halved only when its λ histogram
+    is flat, and has to reach `1e-5` for every λ bias. (With a number of cycles
+    it is halved every `"RescaleWangLandauEvery"` cycles, flat or not.) For
+    `"ParallelTMMC"`, each window qualifies by reaching `"TMMCWangLandauTarget"`
+    or, with `"TMMCSharedBias"` enabled, through stable pooled estimates.
+    Its walker then has to go from end to end of the window four times
+    with the bias held fixed. Other simulation types, and inputs
+    without such a bias, need a number.
 
 -   `"NumberOfPreInitializationCycles" : integer`\
     The number of cycles for the optional pre-initialization stage described in
@@ -1520,7 +1537,9 @@ reported separately at the end of the simulation.
 -   `"SampleReweightingEvery" : integer`\
     For `"SimulationType" : "ReweightedHistogram"`: every this many production
     cycles each replica records a raw (N, U) sample for the reweighting
-    analysis (controls the memory use and the sample correlation).
+    analysis (controls the memory use and the sample correlation). Not used
+    with CFCMC: there every Monte Carlo step with the fractional molecules at
+    λ = 0 is sampled.
     Default: `5`.
 
 -   `"ReweightingTemperatures" : [T_0, T_1, ...]`\
@@ -1550,7 +1569,7 @@ reported separately at the end of the simulation.
     For `"SimulationType" : "ReweightedHistogram"`: stop the WHAM free-energy
     iteration when the maximum absolute change in any state free energy \(g_i\)
     between successive iterates falls below this value (and likewise for the
-    per-block solves used for error bars). Default: `1e-6`.
+    solves with one block left out, used for error bars). Default: `1e-6`.
 
 -   `"WHAMIterations" : integer`\
     For `"SimulationType" : "ReweightedHistogram"`: maximum number of WHAM
@@ -1561,8 +1580,10 @@ reported separately at the end of the simulation.
     Cap on the unbiased GCMC occupancy scouts used when `"ComputeBET"` places
     the auto filling ceiling (`"MacroStateMaximumNumberOfMolecules": "auto"`)
     and when WHAM scouts Langmuir-coverage probes for the pressure ladder.
-    Scouts still stop early once the loading plateaus (three successive
-    1000-cycle blocks). Default: `15000`.
+    Scouts can stop early once the loading plateaus. The
+    [ParallelTMMC driver](\ref driver_parallel_tmmc) also checks for drift
+    across the last four 1000-cycle blocks when placing a ceiling for one
+    temperature up to P0. Default: `15000`.
 
 -   `"ComputeBET" : boolean`\
     For `"SimulationType" : "ReweightedHistogram"` and `"ParallelTMMC"`: after
@@ -1581,32 +1602,123 @@ reported separately at the end of the simulation.
     at Langmuir θ = 0.1, 0.5, 0.9, fits Langmuir vs Langmuir–Freundlich vs Toth,
     and places rungs at equal Fisher overlap on a log-spaced skeleton (a point
     at least every two equal-log steps, at most two extras per interval). For WHAM,
-    each converged production-block density of states also rebuilds the isotherm and
-    refits slope/intercept inside the full-data Rouquerol window; the spread of
-    those block areas is reported as the confidence-interval error on the BET
-    area (and on \(n_m\) and \(C\)) when at least three blocks succeed. The
+    the isotherm is also rebuilt from the density of states with one production block
+    left out, for each block in turn, and slope/intercept are refitted inside the
+    full-data Rouquerol window; the jackknife error of those areas is reported as the
+    confidence-interval error on the BET
+    area (and on \(n_m\) and \(C\)) when at least three solutions succeed. The
     finite-layer fit is jackknifed the same way with frozen \(n\) and window.
     TMMC does the
-    same from the per-block collection-matrix increments (rebuilt `ln Π(N)`). TMMC still samples at
+    same from the collection matrices with one block left out (rebuilt `ln Π(N)`). TMMC still samples at
     `"ExternalPressure"` (typically P0); only the reweighting grid is placed
     automatically. `"MacroStateMaximumNumberOfMolecules"` may also be `"auto"`
     or omitted: an unbiased GCMC scout at P0 places the filling ceiling used
     as TMMC N_max and as the WHAM cycle length (length capped by
     `"BETScoutMaximumCycles"`). Default: `false`.
 
--   `"NumberOfWindows" : integer`\
-    For `"SimulationType" : "ParallelTMMC"`: the number of contiguous
-    macrostate windows the range `"MacroStateMinimumNumberOfMolecules"` to
-    `"MacroStateMaximumNumberOfMolecules"` is split into (the windows share
-    their endpoint macrostates). One walker (thread) is run per (temperature,
-    window) pair. Default: `1`.
+-   `"NumberOfWindows" : integer or "auto"`\
+    The number of overlapping macrostate windows per temperature for
+    `"ParallelTMMC"`. The default is `1`. With `"auto"`, the driver derives
+    a window budget from the walker count and the macrostate range.
+
+-   `"TMMCMinimumWalkersPerWindow" : integer`\
+    The minimum number of independent walkers in each window. Default is `1`.
+
+-   `"TMMCNumberOfWalkers" : integer`\
+    Total primary walker budget for automatic windows. Supply a positive
+    multiple of the temperature count times `"TMMCMinimumWalkersPerWindow"`.
+    The default uses `"NumberOfThreads"` rounded down to whole replica groups.
+
+-   `"TMMCAdaptiveWalkers" : boolean`\
+    Enables unequal splits and transfers between automatic windows during
+    automatic equilibration, pauses walkers that have passed their tests,
+    and uses spare threads for extra sampling during automatic production.
+    The default is `true`. See [Parallel TMMC](\ref driver_parallel_tmmc).
+
+-   `"TMMCBiasMethod"` accepts `"WangLandau"` (default) or `"HybridTM"`.
+    HybridTM enables shared bias and requires automatic windows and
+    equilibration. It uses pooled transition probabilities for well
+    sampled links and a decreasing exploration step across gaps.
+    Explicitly disabling shared bias with HybridTM is an input error.
+
+-   The following optional top-level settings control HybridTM equilibration.
+    Each accepts a positive finite number in natural log units.
+    They leave the crossing requirement and production checks unchanged.
+
+    | Setting | Default | Maximum allowed change |
+    | --- | --- | --- |
+    | `TMMCEquilibrationWindowDrift` | 1.0 | Range of cumulative log probability differences between disjoint batches |
+    | `TMMCEquilibrationLinkDrift` | Window drift limit | Absolute change on one molecule or lambda step |
+    | `TMMCEquilibrationBiasChange` | 0.5 | Range of the latest log bias correction |
+
+-   `"TMMCLocalFugacityRefinement" : boolean`\
+    Enable local references while refining final HybridTM windows.
+    The default is `false`. Choose either integer CBMC (including multi-trial)
+    or a CFCMC or CB/CFCMC chain with at least two lambda bins.
+    Each chain link gets its own reference. This can change the bias,
+    crossing tests and trajectory.
+    The production comparison has a separate switch.
+
+-   `"TMMCLocalFugacity" : boolean`\
+    Enable a second production estimator for the same swap types in
+    `ParallelTMMC`. The default is `false`. Both estimates use the same
+    trajectories. Only the original estimator controls convergence.
+    See [Parallel TMMC](\ref driver_parallel_tmmc) for the comparison output.
+
+-   `"TMMCEOSRoot"` accepts `"Stable"` (default) or `"Vapor"` in ParallelTMMC.
+    Vapor selects the largest physical Peng–Robinson root when several
+    exist. It can describe a metastable vapor. A supplied single-temperature
+    fugacity coefficient still takes precedence.
+
+-   `"TMMCSharedBias" : boolean`\
+    Pool transition counts at each temperature to guide equilibration.
+    Requires `"ParallelTMMC"` with `"NumberOfWindows"` and
+    `"NumberOfEquilibrationCycles"` set to `"auto"`. The default is `false`.
+    Each final window must pass its fixed-bias test and runs one walker
+    in production. `"TMMCMinimumWalkersPerWindow"` only affects the initial
+    budget. Group transfers and production helpers are disabled.
+    See [Parallel TMMC](\ref driver_parallel_tmmc).
+
+-   `"TMMCAdaptiveCeiling" : boolean`\
+    Refine the automatic ceiling using integer CBMC swaps or λ transitions
+    during single-temperature BET equilibration. Defaults to `true`.
+    Requires automatic windows, pressure range and equilibration,
+    a converged saturation scout and at least two walkers.
+    See [Parallel TMMC](\ref driver_parallel_tmmc).
+
+-   `"TMMCTraceFractionalMolecule" : boolean`\
+    Write the fractional probe position, loading, λ bin and move outcome
+    after each primary ParallelTMMC production step. Default is `false`.
+    Allow 24 bytes per step plus segment and window-exchange markers.
+
+-   `"TMMCFractionalIdentityExchangeFraction" : floating-point-number`\
+    Legacy ParallelTMMC option that replaces a fraction of reinsertion
+    attempts during equilibration and production. Requires positive
+    `FractionalReinsertionProbability`. The range is 0 to 1 and the default
+    is 0. For new input use the component weight
+    `FractionalIdentityExchangeProbability`. Only one of the two exchange
+    settings can be positive.
+    See [Parallel TMMC](\ref driver_parallel_tmmc).
 
 -   `"TMMCUpdateEvery" : integer`\
-    For `"SimulationType" : "ParallelTMMC"` and
-    `"MonteCarloTransitionMatrix"`: the number of Monte Carlo steps between
-    updates of the flattening transition-matrix bias (re-derived from the
-    collection matrix). Default: `100000` (`ParallelTMMC`), `1000000`
-    (`MonteCarloTransitionMatrix`).
+    In `"ParallelTMMC"` this sets the number of Monte Carlo steps between
+    updates of the per-window ln Π statistics (default `100000`). The
+    production bias stays fixed. Per-walker statistics files are written
+    at `PrintEvery` cycle boundaries and at final analysis. HybridTM also
+    uses the update interval as an
+    upper limit on the pooling interval, rounded up to whole cycles at
+    the initial ceiling. In `"MonteCarloTransitionMatrix"` the
+    default is `1000000` steps. For a single macrostate chain this interval
+    controls bias refinement before production and ln Π updates during
+    production. The final estimate includes the last partial interval.
+
+-   `"TMMCWangLandauTarget" : floating-point-number`\
+    The target Wang-Landau step (ln f) for `"ParallelTMMC"`, from `1e-6` to
+    `1`, with default `1e-4`. Automatic equilibration checks this target in
+    every window. All windows freeze their bias at the start of production.
+    The driver reports the actual step separately from a successful
+    pooled qualification. Check coverage and overlap and extend
+    equilibration if necessary.
 
 ### Threading and reproducibility <a name="threading-and-reproducibility"></a>
 
@@ -1779,10 +1891,9 @@ reported separately at the end of the simulation.
 -   `"MacroStateUseWangLandau" : boolean`\
     For `"SimulationType" : "MonteCarloTransitionMatrix"`: a Wang-Landau bias
     on the macrostate drives the walk through the macrostate range during
-    initialization and equilibration (the transition-matrix bias is flat
-    over the macrostates that were not visited yet); production hands the
-    bias over to the transition matrix. `"ParallelTMMC"` always does this.
-    Default: `false`.
+    initialization and equilibration. The production walk retains the
+    final Wang-Landau weights. The default is `false` for the serial
+    driver. `"ParallelTMMC"` always trains a Wang-Landau bias.
 
 -   `"MacroStateRezeroAfterInitialization" : boolean`\
     For `"SimulationType" : "MonteCarloTransitionMatrix"`: the collection
@@ -3964,6 +4075,24 @@ molecules; do not combine it with insertion/deletion moves.
     of the molecule is then grown with biasing. This move is very useful, and
     often necessary, to change the internal configuration of flexible molecules.
 
+-   `"FractionalIdentityExchangeProbability" : floating-point-number`\
+    The relative weight of exchanging the configurations of a fractional and
+    an integer molecule of this component in the same box at fixed $N$ and
+    $\lambda$. The default is 0. Use a nonnegative weight alongside a move
+    that supplies a fractional molecule, such as `CFCMC_CBMC_SwapProbability`.
+    The weight is independent of `FractionalReinsertionProbability`.
+
+-   `"FractionalReinsertionProbability" : floating-point-number`\
+    The relative probability of a `CBMC` reinsertion of a fractional molecule
+    (chosen at random among those of the component) at its current $\lambda$;
+    the molecule counts and $\lambda$ do not change. The other single-molecule
+    moves pick any molecule of the component, so at high loading they hardly
+    ever move the fractional one: it stays where it was created at
+    $\lambda=0$, usually on top of other atoms, while $\lambda$ is changed.
+    Use it with the `CFCMC` swaps; it does nothing for a component without a
+    fractional molecule. For `"ParallelTMMC"` with a `CFCMC` swap it is needed
+    for a correct $\ln\Pi$ at high loading; give it about 30% of the moves.
+
 -   `"ReinsertionMultiTrialProbability" : floating-point-number`\
     The relative probability of a multiple-try `CBMC` reinsertion move. Instead
     of one trial molecule, `"NumberOfTrialMolecules"` complete molecules are
@@ -4260,4 +4389,13 @@ System bounds track all adsorbates in component order. Component bounds alone tr
 
 `tmmc/tmmc_statistics.txt` reports component IDs, particle numbers and collection-matrix elements (`stay, axis0-, axis0+, axis1-, axis1+, ...`). Each trial contributes to the initial macrostate, including the unbiased acceptance probability of a move rejected at a window boundary. Use these elements to reconstruct macrostate probabilities. The histogram and mean energy use the retained configuration; `lnpi` is the histogram-based estimate. Production starts new statistics. Additional systems use `.s1`, `.s2`, … suffixes. Single-component runs retain the one-dimensional file format.
 
-`SampleTMMCEvery` and `WriteTMMCEvery` set the update and output intervals (each defaults to 1000 cycles). `UseTMMCBias` controls the adaptive bias; `MacroStateUseBias` overrides it per system.
+`SampleTMMCEvery` sets the bias refinement interval during equilibration.
+`WriteTMMCEvery` sets the statistics output interval. Both default to
+1000 cycles. `UseTMMCBias` controls biasing and `MacroStateUseBias`
+overrides it per system. Allow at least one full refinement interval
+during equilibration to train a bias.
+
+Production keeps the bias fixed. Each statistics write, including the final
+one, reports normalized `lnpi` from all production visits weighted by
+`exp(-bias)`. With biasing disabled, the weights are one. Unvisited states
+have zero estimated probability, represented by `-1e300` in `lnpi`.

@@ -152,15 +152,47 @@ TEST(forcefield_options, integer_valued_floating_point_options_are_read)
   EXPECT_DOUBLE_EQ(forceField->EwaldPrecision, 1.0);
 }
 
+// The self interactions can be given with the pseudo-atoms instead of in a table of their own.
+TEST(forcefield_options, self_interactions_of_the_pseudo_atoms_equal_those_of_the_table)
+{
+  const auto read = [](std::string_view oxygen, std::string_view carbon, std::string_view table)
+  {
+    TemporaryDirectory dir;
+    dir.write("force_field.json", std::format(R"({{
+  "PseudoAtoms": [
+    {{"name": "O", "element": "O", "print_as": "O", "mass": 15.9994, "charge": 0.0{}}},
+    {{"name": "C", "element": "C", "print_as": "C", "mass": 12.0, "charge": 0.0{}}}
+  ],{}
+  "MixingRule": "Lorentz-Berthelot",
+  "TruncationMethod": "shifted",
+  "CutOffVDW": 11.8
+}})",
+                                              oxygen, carbon, table));
+    return ForceField::readForceField(dir.path().string(), "force_field.json");
+  };
+  const std::optional<ForceField> compact =
+      read(R"(, "selfInteraction": {"type": "lennard-jones", "parameters": [79.0, 3.05]})",
+           R"(, "selfInteraction": {"type": "lennard-jones", "parameters": [27.0, 2.8]})", "");
+  const std::optional<ForceField> table = read("", "", R"(
+  "SelfInteractions": [
+    {"name": "O", "type": "lennard-jones", "parameters": [79.0, 3.05]},
+    {"name": "C", "type": "lennard-jones", "parameters": [27.0, 2.8]}
+  ],)");
+  ASSERT_TRUE(compact.has_value());
+  ASSERT_TRUE(table.has_value());
+  ASSERT_EQ(compact->data.size(), 4uz);
+  EXPECT_NE(table->data[0].shift, 0.0);
+  EXPECT_TRUE(*compact == *table);
+}
+
 namespace
 {
 ForceField angularForceField(std::string_view tail, bool requireShift = false)
 {
   TemporaryDirectory dir;
-  auto input = forceFieldJson(std::format(
-      R"("FrameworkMoleculeAngularMorse": {{"Terms": [{{"names": ["X", "CH4", "X"],
+  auto input = forceFieldJson(std::format(R"("FrameworkMoleculeAngularMorse": {{"Terms": [{{"names": ["X", "CH4", "X"],
         "parameters": [120, 2, 2.4, 1, -0.5, 25, 3, 2.3, 4, 5{}]{}}}]}})",
-      tail, requireShift ? R"(, "AngleDependentR0": true)" : ""));
+                                          tail, requireShift ? R"(, "AngleDependentR0": true)" : ""));
   input.insert(input.find(R"("name": "CH4")"),
                R"("name": "X", "framework": true, "print_to_output": true,
                  "element": "Mg", "print_as": "Mg", "mass": 24.3, "charge": 0.0}, {)");
