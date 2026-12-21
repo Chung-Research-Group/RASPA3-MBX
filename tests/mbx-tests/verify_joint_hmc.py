@@ -110,7 +110,7 @@ def compare(a, b):
             energy(float(row["replay_error"]))
         if x["overlap"] == "0":
             energy((float(x["dH_kcal"]) - float(x["dK_kcal"])) - (float(y["dH_kcal"]) - float(y["dK_kcal"])))
-    expected = (cfg["NumberOfEquilibrationCycles"]
+    expected = (cfg["NumberOfEquilibrationCycles"] * system.get("MBXFrameworkEquilibrationAttempts", 1)
                 + cfg["NumberOfProductionCycles"] * system.get("MBXFrameworkAttempts", 1))
     check(attempts == expected and 0 < accepted < attempts, "Replay needs complete accepted and rejected HMC proposals")
 

@@ -32,6 +32,9 @@ constexpr std::string_view systemOptionNames[] = {
     "MBXSettingsFile",
     "MBXFrameworkTopology",
     "MBXFrameworkAttempts",
+    "MBXFrameworkEquilibrationAttempts",
+    "MBXFrameworkTrace",
+    "MBXFrameworkWriteEvery",
     "MBXGPUHMCHostGuest",
     "MBXHMCReuseEngineSlots",
     "MBXGPUJointIntegration",
@@ -578,8 +581,9 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
           current.components.front().mc_moves_probabilities.getProbability(mv) > 0.0)
         throw std::invalid_argument("Unsupported move with MBXFrameworkTopology");
     }
-    for (const char* key : {"MBXGPUCBMCReusePacking", "MBXGPUCBMCResidentGuests", "MBXGPUInductionWarmStart",
-                            "MBXGPUInductionGraphReuse", "MBXGPUFrameworkPairDifference", "MBXGPUCBMCTrialEnergies"})
+    for (const char* key : {"MBXGPUCBMCReusePacking", "MBXGPUCBMCResidentGuests", "MBXGPUCBMCBufferedTransfers",
+                            "MBXGPUInductionWarmStart", "MBXGPUInductionGraphReuse", "MBXGPUFrameworkPairDifference",
+                            "MBXGPUCBMCTrialEnergies"})
     {
       if (cacheOption(key).value_or(false)) throw std::invalid_argument(std::string("Disable with host MC: ") + key);
       value[key] = false;
@@ -589,7 +593,11 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
     if ((value.contains("MBXFrameworkAttempts") && !value.at("MBXFrameworkAttempts").is_number_unsigned()) ||
         (value.contains("MBXFrameworkMaxDisplacement") && !value.at("MBXFrameworkMaxDisplacement").is_number()))
       throw std::invalid_argument("Invalid MBX framework move parameters");
+    const auto eqAttemptsOpt = integerOption("MBXFrameworkEquilibrationAttempts", 0uz);
+    const auto writeEveryOpt = integerOption("MBXFrameworkWriteEvery", 0uz);
+    const bool traceHost = cacheOption("MBXFrameworkTrace").value_or(true);
     const bool doMD = value.contains("MBXFrameworkMDSteps");
+    plan->selectFramework(value, current, doMD);
     current.uffGPUIntegrate = cacheOption("MBXGPUJointIntegration").value_or(false);
     current.uffReuseEnergy = cacheOption("MBXHMCReuseUFFEnergy").value_or(false);
     current.uffRollback = cacheOption("MBXHMCRollback").value_or(false);
@@ -607,21 +615,25 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
           !value.at("MBXFrameworkMDTimeStepFs").is_number() ||
           !cacheOption("MBXGPUFrameworkInternal").value_or(false) || value.contains("MBXFrameworkMaxDisplacement"))))
       throw std::invalid_argument("Use positive MD steps and timestep with GPU UFF, without local MC displacement");
-    current.configureUFFHost(
-        file.string(), cacheOption("MBXGPUFrameworkInternal").value_or(false),
-        value.contains("MBXFrameworkAttempts") ? value.at("MBXFrameworkAttempts").get<std::size_t>() : 1uz,
-        value.contains("MBXFrameworkMaxDisplacement") ? value.at("MBXFrameworkMaxDisplacement").get<double>() : 0.03,
-        cacheOption("MBXFrameworkVerify").value_or(false),
-        doMD ? value.at("MBXFrameworkMDSteps").get<std::size_t>() : 0uz,
-        doMD ? value.at("MBXFrameworkMDTimeStepFs").get<double>() : 0.0);
+    const std::size_t prodAttempts =
+        value.contains("MBXFrameworkAttempts") ? value.at("MBXFrameworkAttempts").get<std::size_t>() : 1uz;
+    const std::size_t eqAttempts = eqAttemptsOpt.value_or(doMD ? 1uz : prodAttempts);
+    const double maxDisp =
+        value.contains("MBXFrameworkMaxDisplacement") ? value.at("MBXFrameworkMaxDisplacement").get<double>() : 0.03;
+    current.configureUFFHost(file.string(), cacheOption("MBXGPUFrameworkInternal").value_or(false), prodAttempts,
+                             eqAttempts, maxDisp, cacheOption("MBXFrameworkVerify").value_or(false),
+                             doMD ? value.at("MBXFrameworkMDSteps").get<std::size_t>() : 0uz,
+                             doMD ? value.at("MBXFrameworkMDTimeStepFs").get<double>() : 0.0, traceHost,
+                             writeEveryOpt.value_or(10uz));
   }
-  else if (value.contains("MBXFrameworkMDSteps") || value.contains("MBXGPUHMCHostGuest") ||
-           value.contains("MBXHMCReuseEngineSlots") || value.contains("MBXGPUJointIntegration") ||
-           value.contains("MBXHMCReuseUFFEnergy") || value.contains("MBXHMCRollback") ||
-           value.contains("MBXHMCDeferEwald") || value.contains("MBXHMCDeferBareHost") ||
-           value.contains("MBXFrameworkMDTimeStepFs") || value.contains("MBXGPUFrameworkInternal") ||
-           value.contains("MBXFrameworkAttempts") || value.contains("MBXFrameworkMaxDisplacement") ||
-           value.contains("MBXFrameworkVerify"))
+  else if (value.contains("MBXFrameworkMDSteps") || value.contains("MBXFrameworkEquilibrationAttempts") ||
+           value.contains("MBXFrameworkTrace") || value.contains("MBXFrameworkWriteEvery") ||
+           value.contains("MBXGPUHMCHostGuest") || value.contains("MBXHMCReuseEngineSlots") ||
+           value.contains("MBXGPUJointIntegration") || value.contains("MBXHMCReuseUFFEnergy") ||
+           value.contains("MBXHMCRollback") || value.contains("MBXHMCDeferEwald") ||
+           value.contains("MBXHMCDeferBareHost") || value.contains("MBXFrameworkMDTimeStepFs") ||
+           value.contains("MBXGPUFrameworkInternal") || value.contains("MBXFrameworkAttempts") ||
+           value.contains("MBXFrameworkMaxDisplacement") || value.contains("MBXFrameworkVerify"))
     throw std::invalid_argument("MBX framework options require MBXFrameworkTopology");
   plan->resolve(value, current, mbxTMMC, useChargesFrom, run.restartFromBinary);
   // The plan can move automatic flexible water back to the CPU after the input system was built.

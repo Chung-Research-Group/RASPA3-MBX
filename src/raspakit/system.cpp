@@ -2983,6 +2983,12 @@ void System::flushEnergyTermsLog() const
   if (energyTermsLogSink.widomStream) std::flush(*energyTermsLogSink.widomStream);
   if (auto& f = energyTermsLogSink.hostGuestStream; f && !f->flush())
     throw std::runtime_error("Failed to flush host-guest components");
+  if (auto& f = energyTermsLogSink.uffPerfStream; f && !f->flush())
+    throw std::runtime_error("Failed to flush UFF performance log");
+  if (auto& f = energyTermsLogSink.uffTraceStream; f && !f->flush())
+    throw std::runtime_error("Failed to flush UFF trace log");
+  if (auto& f = energyTermsLogSink.uffXyzStream; f && !f->flush())
+    throw std::runtime_error("Failed to flush UFF coordinates");
 }
 
 void System::writeAcceptedEnergyLog(std::string_view moveType, std::size_t componentId,

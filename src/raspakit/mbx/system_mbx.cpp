@@ -2035,15 +2035,15 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
     if (usedGPU)
     {
       const double diff = std::abs(ref.frameworkMoleculeVDW - result.frameworkMoleculeVDW) * Units::EnergyToKCalPerMol;
-      std::println(std::cout, "ENDPOINT_GPU_CHECK N={} delta_kcal={:.10g} overlap={} cpu={}", guests.size() / 3, diff,
-                   hitHG, refHit);
+      std::println(std::cout, "ENDPOINT_GPU_CHECK N={} delta_kcal={:.10g} overlap={} cpu={}",
+                   numberOfIntegerMolecules(), diff, hitHG, refHit);
       if (hitHG != refHit || (!hitHG && !(diff < 1.e-7))) throw std::runtime_error("HMC GPU host-guest mismatch");
     }
     else
     {
       result.frameworkMoleculeVDW = ref.frameworkMoleculeVDW;
       hitHG = refHit;
-      if (hmcGPU) std::println(std::cout, "ENDPOINT_CPU_FALLBACK N={}", guests.size() / 3);
+      if (hmcGPU) std::println(std::cout, "ENDPOINT_CPU_FALLBACK N={}", numberOfIntegerMolecules());
     }
   }
   if (overlap && hitHG) *overlap = true;

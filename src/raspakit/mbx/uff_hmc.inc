@@ -1,9 +1,10 @@
 #ifdef RASPA_UFF_CUDA
 extern "C" int raspa_uff_joint_verlet_radial6(
-    int,int,int,double,double,double,double,const double*,const double*,const double*,const unsigned char*,
-    int,const int*,const double*,const double*,int,const int*,const double*,const double*,double,
-    double*,double*,double*) noexcept;
-extern "C" int raspa_guest_kick_radial6(int,int,const double*,const int*,const double*,const double*,int,double,const double*,double*) noexcept;
+    std::uint64_t,int,int,int,int,double,double,double,double,const double*,const double*,const double*,
+    const unsigned char*,int,const int*,const double*,const double*,const double*,int,const int*,const double*,
+    const double*,double,double*,double*,double*) noexcept;
+extern "C" int raspa_guest_kick_radial6(int,int,int,const double*,const int*,const double*,const double*,int,double,
+                                        const double*,double*) noexcept;
 #endif
 namespace {
 // Free SO(3) drift with a constant isotropic auxiliary inertia. This includes the
@@ -14,22 +15,30 @@ struct JointBodies {
   static constexpr std::size_t pairStride = 6;
   static_assert(int(VDWParameters::Type::LennardJones)==1 && int(VDWParameters::Type::Morse)==3 &&
                 int(VDWParameters::Type::Potential12_6)==8 && int(VDWParameters::Type::HydratedIonWater)==15);
-  std::size_t nh{},ng{},nt{};
+  std::size_t nh{},ns{},ng{},nt{};
   double mass{},inertia{};
-  std::vector<double3> com,vel,omega;
+  std::vector<double3> ref,com,vel,omega;
   std::vector<simd_quatd> orientation;
-  std::vector<double> xyz,frc,charge,pair;
+  std::vector<double> refPacked,xyz,frc,charge,pair;
   std::vector<int> typ;
   void init(System& s,const System::UffHost& u,RandomNumber& rng,double betaHost) {
     auto host=s.spanOfFrameworkAtoms();auto gas=s.spanOfMoleculeAtoms();
     nh=u.map.size();ng=s.moleculeData.size();nt=s.forceField.pseudoAtoms.size();
-    if(s.components.size()!=1||!s.components[0].rigid||s.components[0].atoms.size()!=3||
-      ng!=s.numberOfIntegerMolecules()||gas.size()!=ng*3||nt>256)
-       throw std::runtime_error("Joint guide requires a single rigid triatomic species");
-    const auto& c=s.components[0];mass=c.totalMass;
-    inertia=std::max({c.inertiaVector.x,c.inertiaVector.y,c.inertiaVector.z});
+    if(s.components.size()!=1||!s.components[0].rigid||s.components[0].atoms.empty()||
+      s.components[0].atoms.size()>32||ng!=s.numberOfIntegerMolecules()||
+      gas.size()!=ng*s.components[0].atoms.size()||nt>256)
+       throw std::runtime_error("Joint guide requires a single rigid species (1..32 sites)");
+    const auto& c=s.components[0];ns=c.atoms.size();mass=c.totalMass;
+    inertia=ns==1?1.0:std::max({c.inertiaVector.x,c.inertiaVector.y,c.inertiaVector.z});
     if(!(mass>0. && inertia>0.))throw std::runtime_error("invalid HMC inertia");
-    xyz.resize((nh+3*ng)*3);frc.resize(xyz.size());pair.resize(pairStride*nt*nt);
+    ref.reserve(ns);refPacked.resize(3*ns);
+    for(std::size_t j=0;j<ns;++j){
+      ref.push_back(c.atoms[j].position);
+      refPacked[3*j]=c.atoms[j].position.x;
+      refPacked[3*j+1]=c.atoms[j].position.y;
+      refPacked[3*j+2]=c.atoms[j].position.z;
+    }
+    xyz.resize((nh+ns*ng)*3);frc.resize(xyz.size());pair.resize(pairStride*nt*nt);
     for(std::size_t i=0;i<nt;i++)for(std::size_t j=0;j<nt;j++){
       const auto& a=s.forceField(i,j);
       auto p=pair.data()+pairStride*(i*nt+j);
@@ -45,23 +54,30 @@ struct JointBodies {
     auto g=[&](){return double3{rng.Gaussian(),rng.Gaussian(),rng.Gaussian()};};
     for(std::size_t i=0;i<ng;i++){
       const auto& m=s.moleculeData[i];
-      com.push_back(m.centerOfMassPosition);orientation.push_back(m.orientation);
-      vel.push_back(g()/std::sqrt(betaHost*mass));omega.push_back(g()/std::sqrt(betaHost*inertia));
-      for(int j=0;j<3;j++){
-        const auto& a=gas[3*i+j];auto p=xyz.data()+3*(nh+3*i+j);
-        p[0]=a.position.x;p[1]=a.position.y;p[2]=a.position.z;
+      com.push_back(m.centerOfMassPosition);
+      const simd_quatd q0=(m.orientation.r==0.&&m.orientation.ix==0.&&m.orientation.iy==0.&&m.orientation.iz==0.)
+                              ?simd_quatd(0.,0.,0.,1.)
+                              :m.orientation.normalized();
+      orientation.push_back(q0);
+      vel.push_back(g()/std::sqrt(betaHost*mass));
+      omega.push_back(ns>1?g()/std::sqrt(betaHost*inertia):double3{0.,0.,0.});
+      for(std::size_t j=0;j<ns;j++){
+        const double3 pos=com.back()+q0*ref[j];
+        auto p=xyz.data()+3*(nh+ns*i+j);
+        p[0]=pos.x;p[1]=pos.y;p[2]=pos.z;
       }
     }
   }
   double kinetic() const {
     double v=0.;
-    for(std::size_t i=0;i<ng;i++)v+=mass*double3::dot(vel[i],vel[i])+inertia*double3::dot(omega[i],omega[i]);
+    for(std::size_t i=0;i<ng;i++)
+      v+=mass*double3::dot(vel[i],vel[i])+(ns>1?inertia*double3::dot(omega[i],omega[i]):0.);
     return .5*v;
   }
   void force(const System::UffHost& u,const std::vector<double>& p,std::vector<double>& host) {
     std::copy(p.begin(),p.end(),xyz.begin());
 #ifdef RASPA_UFF_CUDA
-    int rc=raspa_guest_kick_radial6(int(nh),int(nh+ng*3),xyz.data(),typ.data(),charge.data(),pair.data(),int(nt),
+    int rc=raspa_guest_kick_radial6(int(nh),int(ns),int(nh+ng*ns),xyz.data(),typ.data(),charge.data(),pair.data(),int(nt),
                            Units::CoulombicConversionFactor,u.box.data(),frc.data());
     if(rc)throw std::runtime_error(std::format("Joint force failure {}",rc));
 #else
@@ -73,16 +89,15 @@ struct JointBodies {
     // Independent CPU finite difference in internal units for a guest and a host sample.
     double err=0.;int good=0;
     for(std::size_t test=0;test<30 && good<12;test++){
-      const std::size_t k=(test%2==0 && ng)?nh+(test*23)%(3*ng):(test*101)%nh;
+      const std::size_t k=(test%2==0 && ng)?nh+(test*23)%(ns*ng):(test*101)%nh;
       auto l=3*k+test%3;
       auto local=[&](double shift){
         double energy=0.;
-        for(std::size_t j=k<nh?nh:0;j<nh+3*ng;j++){
-          if(k>=nh&&j>=nh&&(k-nh)/3==(j-nh)/3)continue;
+        for(std::size_t j=k<nh?nh:0;j<nh+ns*ng;j++){
+          if(k>=nh&&j>=nh&&(k-nh)/ns==(j-nh)/ns)continue;
           double d[3]; for(int m=0;m<3;m++)d[m]=xyz[3*k+m]-xyz[3*j+m]+(l==3*k+m?shift:0.);
-          double b=std::nearbyint(d[1]/u.box[1]);d[1]-=b*u.box[1];d[0]+=.5*u.box[0]*b;
-          d[0]-=u.box[0]*std::nearbyint(d[0]/u.box[0]);d[2]-=u.box[2]*std::nearbyint(d[2]/u.box[2]);
-          double r=std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+          const auto dv=uffMinImage(u.box,d[0],d[1],d[2]);
+          double r=std::sqrt(dv.dot(dv));
           if(r>=((k>=nh&&j>=nh)?14.:10.))continue;
           auto a=pair.data()+pairStride*(typ[k]*nt+typ[j]);
           if(a[3]==3.){const double w=std::exp(a[1]*(a[2]-r));energy+=a[0]*(w*w-2.*w);}
@@ -105,23 +120,26 @@ struct JointBodies {
   void kick(double t){
     for(std::size_t i=0;i<ng;i++){
       double3 f{0.,0.,0.},tau{0.,0.,0.};
-      for(int j=0;j<3;j++){
-        auto k=3*(nh+3*i+j);
+      for(std::size_t j=0;j<ns;j++){
+        auto k=3*(nh+ns*i+j);
         double3 r{xyz[k],xyz[k+1],xyz[k+2]},F{frc[k],frc[k+1],frc[k+2]};
         f+=F;tau+=double3::cross(r-com[i],F);
       }
-      vel[i]+=(t/mass)*f;omega[i]+=(t/inertia)*tau;
+      vel[i]+=(t/mass)*f;
+      if(ns>1)omega[i]+=(t/inertia)*tau;
     }
   }
   void drift(double t){
     for(std::size_t i=0;i<ng;i++){
-      auto q=simd_quatd::fromAxisAngle(t*omega[i].length(),omega[i]);
-      const auto prev=com[i];com[i]+=t*vel[i];
-      orientation[i]=(q*orientation[i]).normalized();
-      for(int j=0;j<3;j++){
-        auto k=3*(nh+3*i+j);
-        const double3 r{xyz[k],xyz[k+1],xyz[k+2]};
-        const auto v=com[i]+q*(r-prev);
+      com[i]+=t*vel[i];
+      if(ns>1){
+        auto q=simd_quatd::fromAxisAngle(t*omega[i].length(),omega[i]);
+        orientation[i]=(q*orientation[i]).normalized();
+      }
+      const auto& q=orientation[i];
+      for(std::size_t j=0;j<ns;j++){
+        auto k=3*(nh+ns*i+j);
+        const auto v=com[i]+q*ref[j];
         xyz[k]=v.x;xyz[k+1]=v.y;xyz[k+2]=v.z;
       }
     }
@@ -130,9 +148,8 @@ struct JointBodies {
     auto gas=s.spanOfMoleculeAtoms();
     for(std::size_t i=0;i<ng;i++){
       auto& m=s.moleculeData[i];m.centerOfMassPosition=com[i];m.orientation=orientation[i];
-      for(int j=0;j<3;j++){
-        auto k=3*(nh+3*i+j);
-        gas[3*i+j].position=double3{xyz[k],xyz[k+1],xyz[k+2]};
+      for(std::size_t j=0;j<ns;j++){
+        gas[ns*i+j].position=com[i]+orientation[i]*ref[j];
       }
     }
   }
@@ -141,14 +158,14 @@ struct JointBodies {
 // Fixed-cell conditional hybrid Monte Carlo for the framework.
 // The trajectory uses a guide. Only the complete endpoint Hamiltonian enters the test.
 #ifdef RASPA_UFF_CUDA
-extern "C" int raspa_uff_gpu_force(int,const double*,const double*,const double*,const unsigned char*,int,
-                                    const int*,const double*,const double*,double*) noexcept;
+extern "C" int raspa_uff_gpu_force(std::uint64_t,int,const double*,const double*,const double*,const unsigned char*,
+                                    int,const int*,const double*,const double*,double*) noexcept;
 #endif
 namespace {
 void uffKickForce(const System::UffHost& u,const std::vector<double>& p,std::vector<double>& f)
 {
 #ifdef RASPA_UFF_CUDA
-  int status=raspa_uff_gpu_force(int(u.map.size()),p.data(),u.sigma.data(),u.epsilon.data(),u.skip.data(),
+  int status=raspa_uff_gpu_force(u.topologyId,int(u.map.size()),p.data(),u.sigma.data(),u.epsilon.data(),u.skip.data(),
       int(u.ids.size()/5),u.ids.data(),u.coeff.data(),u.box.data(),f.data());
   if(status) throw std::runtime_error(std::format("UFF HMC force failure {}",status));
 #else
@@ -207,9 +224,9 @@ UffHmcInfo uffProposal(const System::UffHost& u,RandomNumber& rng,double betaHos
       const auto& q=g.orientation[i];b[9]=q.ix;b[10]=q.iy;b[11]=q.iz;b[12]=q.r;
     }
     const int rc=raspa_uff_joint_verlet_radial6(
-       int(g.nh),int(g.ng),int(u.mdSteps),dt,conv,g.mass,g.inertia,u.mass.data(),
+       u.topologyId,int(g.nh),int(g.ns),int(g.ng),int(u.mdSteps),dt,conv,g.mass,g.inertia,u.mass.data(),
        u.sigma.data(),u.epsilon.data(),u.skip.data(),int(u.ids.size()/5),u.ids.data(),
-       u.coeff.data(),u.box.data(),int(g.nt),g.typ.data(),g.charge.data(),g.pair.data(),
+       u.coeff.data(),u.box.data(),g.refPacked.data(),int(g.nt),g.typ.data(),g.charge.data(),g.pair.data(),
        Units::CoulombicConversionFactor,state.data(),probeUFF,probePair);
     if(rc)throw std::runtime_error(std::format("Joint GPU integrator failure {}",rc));
     std::copy_n(state.begin(),n,p.begin());
@@ -265,8 +282,11 @@ UffHmcInfo uffProposal(const System::UffHost& u,RandomNumber& rng,double betaHos
   z.dKg=(g.kinetic()-Kg)*conv;
   z.dK=(kinetic(v)-K)*conv+z.dKg;
   auto axis=[](const JointBodies& h,std::size_t i){
-    auto k=3*(h.nh+3*i+1);
-    return double3{h.xyz[k]-h.xyz[k+3],h.xyz[k+1]-h.xyz[k+4],h.xyz[k+2]-h.xyz[k+5]}.normalized();
+    if(h.ns<2)return double3{1.,0.,0.};
+    const std::size_t s0=h.ns>=3?1:0,s1=h.ns>=3?2:1;
+    auto k0=3*(h.nh+h.ns*i+s0),k1=3*(h.nh+h.ns*i+s1);
+    const double3 d{h.xyz[k0]-h.xyz[k1],h.xyz[k0+1]-h.xyz[k1+1],h.xyz[k0+2]-h.xyz[k1+2]};
+    return d.length_squared()>0.?d.normalized():double3{1.,0.,0.};
   };
   for(std::size_t i=0;i<g.ng;i++){
     const auto d=g.com[i]-firstG.com[i];z.guestRMS+=double3::dot(d,d);

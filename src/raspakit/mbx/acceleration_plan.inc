@@ -192,6 +192,31 @@ struct MBXPlan
     return option != system.mbx.acceleration.requested.end() && option->second;
   }
 
+  void selectFramework(auto& input, const System& system, bool doMD)
+  {
+    if (!enabled) return;
+    // Local host MC evaluates one atom per trial: keep its CPU evaluator. HMC requires the CUDA evaluator.
+    if (!doMD) return;
+    const bool uffGPU = gpu && System::uffCudaAvailable();
+    if (uffGPU) set(input, "MBXGPUFrameworkInternal", true);
+    set(input, "MBXHMCReuseUFFEnergy", true);
+    set(input, "MBXHMCRollback", true);
+    if (cache)
+    {
+      set(input, "MBXHMCDeferEwald", true);
+      set(input, "MBXHMCDeferBareHost", true);
+    }
+    if (uffGPU)
+    {
+      set(input, "MBXGPUJointIntegration", true);
+      if (!wantsHostGuestLog(system))
+        set(input, "MBXGPUHMCHostGuest", true);
+      else
+        notes.emplace_back(
+            "MBXGPUHMCHostGuest kept false in Auto: PrintHostGuestTerms requires CPU radial endpoint pairs");
+    }
+  }
+
   void selectTrials(auto& input, const System& system)
   {
     if (!gpu || system.hasExternalField || (system.framework && !system.framework->rigid)) return;

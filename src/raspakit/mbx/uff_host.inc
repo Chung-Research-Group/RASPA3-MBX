@@ -1,8 +1,8 @@
 // In a guest sweep each host is a fixed snapshot. The next host kernel changes this
 // snapshot explicitly, with full recomputation of the Ewald state on either outcome.
 #ifdef RASPA_UFF_CUDA
-extern "C" int raspa_uff_gpu_energy(int,const double*,const double*,const double*,const unsigned char*,int,
-                                    const int*,const double*,const double*,int,double*) noexcept;
+extern "C" int raspa_uff_gpu_energy(std::uint64_t,int,const double*,const double*,const double*,const unsigned char*,
+                                    int,const int*,const double*,const double*,int,double*) noexcept;
 #endif
 namespace
 {
@@ -13,15 +13,26 @@ struct UffVector
   UffVector cross(UffVector v) const {return {y*v.z-z*v.y,z*v.x-x*v.z,x*v.y-y*v.x};}
   UffVector unit() const {double s=1/std::sqrt(dot(*this));return {x*s,y*s,z*s};}
 };
+inline UffVector uffMinImage(const std::array<double, 6>& box, double dx, double dy, double dz) noexcept
+{
+  const double ax=box[0],by=box[1],cz=box[2],bx=box[3],cx=box[4],cy=box[5];
+  UffVector v{dx,dy,dz};
+  const double nc=std::nearbyint(v.z/cz);
+  v.z-=nc*cz;
+  if(cx!=0. || cy!=0.){v.y-=nc*cy;v.x-=nc*cx;}
+  const double nb=std::nearbyint(v.y/by);
+  v.y-=nb*by;v.x-=nb*bx;
+  v.x-=ax*std::nearbyint(v.x/ax);
+  return v;
+}
 double evaluateUFF(const System::UffHost& host, const std::vector<double>& p, int target, bool gpu)
 {
   const auto n=host.sigma.size();
-  const double a=host.box[0],h=host.box[1],c=host.box[2];
   if(gpu)
   {
 #ifdef RASPA_UFF_CUDA
     double energy{};
-    int error=raspa_uff_gpu_energy(static_cast<int>(n),p.data(),host.sigma.data(),host.epsilon.data(),
+    int error=raspa_uff_gpu_energy(host.topologyId,static_cast<int>(n),p.data(),host.sigma.data(),host.epsilon.data(),
                host.skip.data(),static_cast<int>(host.ids.size()/5),host.ids.data(),host.coeff.data(),
                host.box.data(),target,&energy);
     if(error) throw std::runtime_error(std::format("UFF host CUDA error {}",error));
@@ -32,10 +43,7 @@ double evaluateUFF(const System::UffHost& host, const std::vector<double>& p, in
   }
   auto diff=[&](int i,int j)
   {
-    UffVector v{p[3*i]-p[3*j],p[3*i+1]-p[3*j+1],p[3*i+2]-p[3*j+2]};
-    const double b=std::nearbyint(v.y/h);
-    v.y-=b*h; v.x+=.5*a*b; v.x-=a*std::nearbyint(v.x/a); v.z-=c*std::nearbyint(v.z/c);
-    return v;
+    return uffMinImage(host.box,p[3*i]-p[3*j],p[3*i+1]-p[3*j+1],p[3*i+2]-p[3*j+2]);
   };
   double result=0;
   for(std::size_t t=0;t<host.ids.size()/5;t++)
@@ -84,21 +92,53 @@ std::vector<double> uffPositions(const System& s)
   return p;
 }
 }
-void System::configureUFFHost(const std::string& file,bool gpu,std::size_t steps,double amplitude,bool verify,std::size_t mdSteps,double dtFs)
+bool System::uffCudaAvailable() noexcept
+{
+#ifdef RASPA_UFF_CUDA
+  return true;
+#else
+  return false;
+#endif
+}
+void System::configureUFFHost(const std::string& file,bool gpu,std::size_t steps,std::size_t equilibrationSteps,
+                              double amplitude,bool verify,std::size_t mdSteps,double dtFs,bool trace,std::size_t writeEvery)
 {
   auto require=[](bool ok){if(!ok)throw std::runtime_error("Incompatible UFF topology, host coordinates or fixed cell");};
   std::ifstream in(file);std::size_t n{},m{};std::vector<bool> assigned;
   auto data=std::make_shared<UffHost>();
-  auto& u=*data;u.gpu=gpu;u.steps=steps;u.amplitude=amplitude;u.verify=verify;
+  auto& u=*data;u.gpu=gpu;u.steps=steps;u.equilibrationSteps=equilibrationSteps;u.writeEvery=writeEvery;
+  u.amplitude=amplitude;u.verify=verify;u.trace=trace;
   u.mdSteps=mdSteps;u.dtFs=dtFs;
-  require((!mdSteps && dtFs==0.) || (gpu && mdSteps>0 && mdSteps<=256 && dtFs>0. && dtFs<=1.0));
-  in>>n>>u.box[0]>>u.box[1]>>u.box[2];
+  require((!mdSteps && dtFs==0.) || (gpu && mdSteps>0 && mdSteps<=256 && dtFs>0. && dtFs<=5.0));
+  static std::atomic<std::uint64_t> nextTopologyId{1};
+  u.topologyId=nextTopologyId.fetch_add(1,std::memory_order_relaxed);
+  double f0{},f1{},f2{};
+  in>>n>>f0>>f1>>f2;
   const auto atoms=spanOfFrameworkAtoms();
-  require(in && n>0 && n==atoms.size() && n<=16384 && steps>0 && steps<=10*n && amplitude>0 && amplitude<=0.25);
+  require(in && n>0 && n==atoms.size() && n<=16384 && steps>0 && steps<=10*n && equilibrationSteps<=10*n &&
+          amplitude>0 && amplitude<=2.5);
   const auto shape=mbxHost().cell;
-  const std::array<double,9> expected={u.box[0],0,0,-.5*u.box[0],u.box[1],0,0,0,u.box[2]};
-  for(int i=0;i<9;i++) require(std::abs(shape[i]-expected[i])<1e-6);
-  require(u.box[0]>20 && u.box[1]>20 && u.box[2]>20);
+  require(std::abs(shape[1])<1e-8 && std::abs(shape[2])<1e-8 && std::abs(shape[5])<1e-8);
+  const double lenA=std::sqrt(shape[0]*shape[0]+shape[1]*shape[1]+shape[2]*shape[2]);
+  const double lenB=std::sqrt(shape[3]*shape[3]+shape[4]*shape[4]+shape[5]*shape[5]);
+  const double lenC=std::sqrt(shape[6]*shape[6]+shape[7]*shape[7]+shape[8]*shape[8]);
+  const bool matchesHeights=std::abs(shape[0]-f0)<1e-5 && std::abs(shape[4]-f1)<1e-5 && std::abs(shape[8]-f2)<1e-5;
+  const bool matchesLengths=std::abs(lenA-f0)<1e-5 && std::abs(lenB-f1)<1e-5 && std::abs(lenC-f2)<1e-5;
+  require(matchesHeights || matchesLengths);
+  u.box={shape[0],shape[4],shape[8],shape[3],shape[6],shape[7]};
+  // The sequential z, y, x image reduction is the minimum image only for a reduced (tilt-limited) cell whose
+  // perpendicular widths exceed twice the 10 A host LJ cutoff. Refuse other cells instead of using wrong images.
+  {
+    const double ax=u.box[0],by=u.box[1],cz=u.box[2],bx=u.box[3],cx=u.box[4],cy=u.box[5];
+    const double volume=ax*by*cz;
+    const double bcx=by*cz,bcy=-bx*cz,bcz=bx*cy-by*cx;
+    const double widthA=volume/std::sqrt(bcx*bcx+bcy*bcy+bcz*bcz);
+    const double widthB=by*cz/std::sqrt(cy*cy+cz*cz);
+    const double tol=1e-8*ax;
+    require(ax>0 && by>0 && cz>0 && std::abs(bx)<=0.5*ax+tol && std::abs(cx)<=0.5*ax+tol &&
+            std::abs(cy)<=0.5*by+1e-8*by);
+    require(widthA>20 && widthB>20 && cz>20);
+  }
   assigned.resize(n);u.skip.resize(n*n);
   for(std::size_t i=0;i<n;i++)
   {
@@ -162,7 +202,9 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
   if(std::ranges::any_of(interpolationGrids,[](const auto& v){return v.has_value();}))
     throw std::runtime_error("Fixed host interpolation grids cannot be used for UFF MC");
   endMBXTrialWindow();
-  const std::size_t repeats=(u.mdSteps && production)?u.steps:1;
+  if(!production && u.equilibrationSteps==0) return;
+  const std::size_t repeats=u.mdSteps?(production?u.steps:u.equilibrationSteps):1uz;
+  const std::size_t localSteps=production?u.steps:u.equilibrationSteps;
   // No intermediate GCMC proposal consumes the classical Ewald arrays.
   // The MBX target still sees the full displaced host on every attempt.
   const bool defer=uffDeferEwald && u.mdSteps;
@@ -183,10 +225,19 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
   auto tick=ClockHMC::now();
   auto lap=[&](){const auto now=ClockHMC::now();
     const double ms=std::chrono::duration<double,std::milli>(now-tick).count();tick=now;return ms;};
-  std::ofstream perf;
+  auto openAppendWithHeader=[](std::unique_ptr<std::ofstream>& out,const char* path,std::string_view header) -> std::ofstream&
+  {
+    if(!out){
+      out=std::make_unique<std::ofstream>(path,std::ios::app);
+      if(!*out)throw std::runtime_error(std::format("Cannot open {}",path));
+      if(out->tellp()==0)(*out)<<header;
+    }
+    return *out;
+  };
+  std::ofstream* perf=nullptr;
   if(u.mdSteps && u.verify){
-    perf.open("uff-perf.csv",std::ios::app);
-    if(perf.tellp()==0)perf<<"phase,cycle,keep,integrate_ms,extra_uff_ms,trial_ms,rollback_ms,verify_ms,finalize_ms,deferred_bare\n";
+    perf=&openAppendWithHeader(energyTermsLogSink.uffPerfStream,"uff-perf.csv",
+        "phase,cycle,keep,integrate_ms,extra_uff_ms,trial_ms,rollback_ms,verify_ms,finalize_ms,deferred_bare\n");
   }
   for(std::size_t sub=0;sub<repeats;++sub){
   tick=ClockHMC::now();
@@ -218,7 +269,7 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
     if(!uffReuseEnergy)inner=evaluateUFF(u,p,-1,u.gpu)-initial;
     extraMS=lap();
   }
-  else for(std::size_t step=0;step<u.steps;step++)
+  else for(std::size_t step=0;step<localSteps;step++)
   {
     const int i=std::min(int(rng.uniform()*u.map.size()),int(u.map.size()-1));
     const double prev=evaluateUFF(u,p,i,u.gpu);
@@ -302,33 +353,45 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
       if(!isFiniteDouble(mbx.frameworkPermanentEnergy))throw std::runtime_error("Unrestored bare host energy");
     }
     const double finalizeMS=lap();
-    if(perf.is_open())
-      perf<<std::setprecision(12)<<(production?"prod":"eq")<<','<<cycle<<','<<keep<<','<<integrateMS<<','<<extraMS<<','
-          <<trialMS<<','<<rollbackMS<<','<<verifyMS<<','<<finalizeMS<<','<<lazyBare<<'\n';
+    if(perf)
+      (*perf)<<std::setprecision(12)<<(production?"prod":"eq")<<','<<cycle<<','<<keep<<','<<integrateMS<<','<<extraMS<<','
+             <<trialMS<<','<<rollbackMS<<','<<verifyMS<<','<<finalizeMS<<','<<lazyBare<<'\n';
   }catch(...){restoreGuests();runningEnergies=refresh(old,nullptr,true);if(defer)rebuildReference();throw;}
-  if(hmc){
-    std::ofstream trace("uff-hmc.csv",std::ios::app);
-    if(trace.tellp()==0)trace<<"phase,cycle,N,MD_steps,dt_fs,keep,overlap,draw_T_K,rms_trial_A,dUFF_kcal,dK_kcal,dH_kcal,reverse_x_A,reverse_v_A_ps,fd_force_error,Uff_kcal_mol,HG_kcal_mol,MBX_kcal_mol,local_error,replay_error,attempt,com_rms_A,axis_rms_rad,guest_reverse_A,guest_reverse_v,dKguest_kcal,pair_force_FD\n";
-    trace<<std::setprecision(16)<<(production?"prod":"eq")<<','<<cycle<<','<<numberOfIntegerMolecules()<<','
-         <<u.mdSteps<<','<<u.dtFs<<','<<keep<<','<<overlap<<','<<md.temperature<<','<<md.rms<<','<<inner<<','<<md.dK<<',';
-    if(!overlap)trace<<correction;
-    trace<<','<<md.revX<<','<<md.revV<<','<<md.fdError<<','<<runningEnergies.frameworkInternal*conv<<','<<runningEnergies.frameworkMoleculeVDW*conv<<','<<runningEnergies.mbxEnergy*conv<<','<<err<<','<<replay<<','<<sub+1<<','<<md.guestRMS<<','<<md.rotRMS<<','<<md.revG<<','<<md.revGV<<','<<md.dKg<<','<<md.pairFD<<'\n';
-    if(!trace)throw std::runtime_error("UFF HMC trace write failed");
-  } else {
-  std::ofstream log("uff-host.csv",std::ios::app);
-  if(log.tellp()==0)log<<"phase,cycle,N,attempts,inner,keep,overlap,Uff_kcal_mol,HG_kcal_mol,MBX_kcal_mol,dUcorr_kcal_mol,local_error,replay_error\n";
-  log<<std::setprecision(16)<<(production?"prod":"eq")<<','<<cycle<<','<<numberOfIntegerMolecules()<<','
-     <<u.steps<<','<<accepted<<','<<keep<<','<<overlap<<','<<runningEnergies.frameworkInternal*conv<<','
-     <<runningEnergies.frameworkMoleculeVDW*conv<<','<<runningEnergies.mbxEnergy*conv<<','<<correction<<','<<err<<','<<replay<<'\n';
-  if(!log)throw std::runtime_error("UFF trace write failed");
+  if(u.trace){
+    if(hmc){
+      auto& trace=openAppendWithHeader(energyTermsLogSink.uffTraceStream,"uff-hmc.csv",
+          "phase,cycle,N,MD_steps,dt_fs,keep,overlap,draw_T_K,rms_trial_A,dUFF_kcal,dK_kcal,dH_kcal,reverse_x_A,reverse_v_A_ps,fd_force_error,Uff_kcal_mol,HG_kcal_mol,MBX_kcal_mol,local_error,replay_error,attempt,com_rms_A,axis_rms_rad,guest_reverse_A,guest_reverse_v,dKguest_kcal,pair_force_FD\n");
+      trace<<std::setprecision(16)<<(production?"prod":"eq")<<','<<cycle<<','<<numberOfIntegerMolecules()<<','
+           <<u.mdSteps<<','<<u.dtFs<<','<<keep<<','<<overlap<<','<<md.temperature<<','<<md.rms<<','<<inner<<','<<md.dK<<',';
+      if(!overlap)trace<<correction;
+      trace<<','<<md.revX<<','<<md.revV<<','<<md.fdError<<','<<runningEnergies.frameworkInternal*conv<<','<<runningEnergies.frameworkMoleculeVDW*conv<<','<<runningEnergies.mbxEnergy*conv<<','<<err<<','<<replay<<','<<sub+1<<','<<md.guestRMS<<','<<md.rotRMS<<','<<md.revG<<','<<md.revGV<<','<<md.dKg<<','<<md.pairFD<<'\n';
+      if(!trace)throw std::runtime_error("UFF HMC trace write failed");
+    } else {
+      auto& log=openAppendWithHeader(energyTermsLogSink.uffTraceStream,"uff-host.csv",
+          "phase,cycle,N,attempts,inner,keep,overlap,Uff_kcal_mol,HG_kcal_mol,MBX_kcal_mol,dUcorr_kcal_mol,local_error,replay_error\n");
+      log<<std::setprecision(16)<<(production?"prod":"eq")<<','<<cycle<<','<<numberOfIntegerMolecules()<<','
+         <<localSteps<<','<<accepted<<','<<keep<<','<<overlap<<','<<runningEnergies.frameworkInternal*conv<<','
+         <<runningEnergies.frameworkMoleculeVDW*conv<<','<<runningEnergies.mbxEnergy*conv<<','<<correction<<','<<err<<','<<replay<<'\n';
+      if(!log)throw std::runtime_error("UFF trace write failed");
+    }
   }
-  if(sub+1==repeats && (cycle==1||cycle%10==0)){
-    std::ofstream frame("uff-host.xyz",std::ios::app);
+  if(u.writeEvery>0 && sub+1==repeats && (cycle==1||cycle%u.writeEvery==0)){
+    if(!energyTermsLogSink.uffXyzStream){
+      energyTermsLogSink.uffXyzStream=std::make_unique<std::ofstream>("uff-host.xyz",std::ios::app);
+    }
+    auto& frame=*energyTermsLogSink.uffXyzStream;
     frame<<atoms.size()<<'\n'<<(production?"prod":"eq")<<" cycle="<<cycle<<" N="<<numberOfIntegerMolecules()<<'\n';
     frame<<std::setprecision(16);
     for(auto j:u.map){const auto& r=atoms[j].position;frame<<forceField.pseudoAtoms[atoms[j].type].name<<' '<<r.x<<' '<<r.y<<' '<<r.z<<'\n';}
     if(!frame)throw std::runtime_error("UFF coordinates write failed");
   }
 }
+  if(!mbx.acceleration.bufferedEnergyLog){
+    if(perf)perf->flush();
+    if(energyTermsLogSink.uffTraceStream && !energyTermsLogSink.uffTraceStream->flush())
+      throw std::runtime_error("UFF trace flush failed");
+    if(energyTermsLogSink.uffXyzStream && !energyTermsLogSink.uffXyzStream->flush())
+      throw std::runtime_error("UFF coordinates flush failed");
+  }
 
 }

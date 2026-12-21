@@ -48,19 +48,22 @@ MBXUseGPUPME|device|m:if (mbx.useGPUPME) MBXEngine|CUDA availability test. Does 
 MBXCacheFrameworkField|cache|m:return system.mbx.cacheFrameworkField|Framework plus cache policy. Dedicated guest CUDA needs rigid host and cached site field.
 MBXReuseStateEnergy|cache|e:options.reuseEnergies && facts|Cache policy. MBX memo checks model and finite coordinates before reuse.
 MBXReuseFrameworkSiteFields|cache|m:.reuseSiteFields =|Framework, cache and host field. Only identical site positions can reuse host values.
-MBXFrameworkTopology|model|mbx/uff_host.inc:System::configureUFFHost|Optional fixed-cell UFF topology for ordinary single-box MBX Monte Carlo. Requires one rigid species and mutual induction. No binary restart or AutoTune.
+MBXFrameworkTopology|model|mbx/uff_host.inc:System::configureUFFHost|Optional fixed-cell UFF topology for ordinary single-box MBX Monte Carlo. Requires one rigid species, mutual induction and a reduced X-aligned cell with perpendicular widths above 20 angstrom. No binary restart or AutoTune.
 MBXFrameworkAttempts|sampling|mbx/uff_host.inc:const std::size_t repeats|Default 1. Number of production HMC proposals per cycle or local UFF moves per host update.
-MBXFrameworkMDSteps|sampling|mbx/uff_hmc.inc:step<u.mdSteps|One to 256 guide steps per proposal for a rigid triatomic guest. Absence selects local host Monte Carlo.
-MBXFrameworkMDTimeStepFs|sampling|mbx/uff_hmc.inc:const double dt=u.dtFs|Positive and at most 1 fs. Requires MD steps and GPU UFF.
-MBXFrameworkMaxDisplacement|sampling|mbx/uff_host.inc:u.amplitude*|Local host Monte Carlo only. Default 0.03 angstrom per coordinate and maximum 0.25.
+MBXFrameworkEquilibrationAttempts|sampling|mbx/uff_host.inc:u.equilibrationSteps|Optional equilibration host attempts per cycle (0 freezes the host during equilibration). Defaults to 1 in HMC mode and MBXFrameworkAttempts in local host MC.
+MBXFrameworkTrace|report|mbx/uff_host.inc:if(u.trace)|Default true. Keep persistent buffered uff-hmc.csv or uff-host.csv proposal logs; false disables per-attempt CSV output.
+MBXFrameworkWriteEvery|report|mbx/uff_host.inc:u.writeEvery|Default 10. Cycle interval for uff-host.xyz coordinate snapshots (also writes cycle 1 when positive); 0 disables XYZ output.
+MBXFrameworkMDSteps|sampling|mbx/uff_hmc.inc:step<u.mdSteps|One to 256 guide steps per proposal for a single rigid guest (1 to 32 sites). Absence selects local host Monte Carlo.
+MBXFrameworkMDTimeStepFs|sampling|mbx/uff_hmc.inc:const double dt=u.dtFs|Positive and at most 5 fs. Requires MD steps and GPU UFF.
+MBXFrameworkMaxDisplacement|sampling|mbx/uff_host.inc:u.amplitude*|Local host Monte Carlo only. Default 0.03 angstrom per coordinate and maximum 2.5.
 MBXFrameworkVerify|report|mbx/uff_host.inc:if(u.verify|Default false. Add repeated host checks and HMC performance output.
-MBXGPUFrameworkInternal|device|mbx/uff_host.inc:int error=raspa_uff_gpu_energy|Default false. Requires BUILD_MBX_UFF_CUDA. Required for the fixed-cell HMC proposal.
-MBXGPUJointIntegration|device|mbx/uff_hmc.inc:const int rc=raspa_uff_joint_verlet|Default false. GPU rigid body and host integrator for joint HMC.
-MBXHMCReuseUFFEnergy|cache|mbx/uff_host.inc:if(hmc && uffReuseEnergy)|Default false. Read the endpoint UFF energy already included in the trial.
-MBXHMCRollback|cache|mbx/uff_host.inc:if(uffRollback && hmc)|Default false. Restore retained coordinates and energies and invalidate trial caches on rejection.
-MBXHMCDeferEwald|cache|mbx/uff_host.inc:const bool defer=uffDeferEwald|Default false. Defer the classical proposal structure factor update until the next guest sweep.
-MBXHMCDeferBareHost|cache|mbx/uff_host.inc:const bool lazyBare=uffDeferBare|Default false. Defer bare host self energy on compatible external-field CO2 paths only.
-MBXGPUHMCHostGuest|device|m:usedGPU = fullJointHG|Default false. Use CUDA for supported host-guest endpoint pairs with an unshifted 10 angstrom cutoff and CPU fallback.
+MBXGPUFrameworkInternal|device|mbx/uff_host.inc:int error=raspa_uff_gpu_energy|Default false; enabled by Auto for joint HMC when built with BUILD_MBX_UFF_CUDA and CUDA is selected. Required for the fixed-cell HMC proposal. Local host MC keeps the CPU evaluator.
+MBXGPUJointIntegration|device|mbx/uff_hmc.inc:const int rc=raspa_uff_joint_verlet|Default false; enabled by Auto for joint HMC when built with BUILD_MBX_UFF_CUDA. GPU rigid body and host integrator.
+MBXHMCReuseUFFEnergy|cache|mbx/uff_host.inc:if(hmc && uffReuseEnergy)|Default false; enabled by Auto for joint HMC. Read the endpoint UFF energy already included in the trial.
+MBXHMCRollback|cache|mbx/uff_host.inc:if(uffRollback && hmc)|Default false; enabled by Auto for joint HMC. Restore retained coordinates and energies and invalidate trial caches on rejection.
+MBXHMCDeferEwald|cache|mbx/uff_host.inc:const bool defer=uffDeferEwald|Default false; enabled by Auto with caching for joint HMC. Defer the classical proposal structure factor update until the next guest sweep.
+MBXHMCDeferBareHost|cache|mbx/uff_host.inc:const bool lazyBare=uffDeferBare|Default false; enabled by Auto with caching for joint HMC. Defer bare host self energy on compatible external-field CO2 paths only.
+MBXGPUHMCHostGuest|device|m:usedGPU = fullJointHG|Default false; enabled by Auto for joint HMC when built with BUILD_MBX_UFF_CUDA unless PrintHostGuestTerms is explicitly true.
 MBXHMCReuseEngineSlots|cache|mbx/uff_host.inc:if(uffKeepSlots && lazyBare|Default false. Retain MBX storage on the deferred bare-host path while invalidating energies.
 MBXCBMCBlockLength|sampling|b:system.mbx.cbmcBlockLength|Manual block length. No change of the chain by tuning.
 TrackMBXInductionFraction|report|d:reader.trackMBXInductionFraction|One MBX MC system. Optional observable.

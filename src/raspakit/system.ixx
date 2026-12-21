@@ -138,14 +138,17 @@ export struct System
   // topology and fixed-cell move kernel. This is not a mobile-atom MD system.
   struct UffHost
   {
-    std::array<double, 3> box{};
+    std::uint64_t topologyId{};
+    std::array<double, 6> box{};  // {ax, by, cz, bx, cx, cy} of X-aligned cell
     std::vector<double> sigma, epsilon, coeff;
     std::vector<int> ids;
     std::vector<unsigned char> skip;
     std::vector<std::size_t> map;
     std::size_t steps{};
+    std::size_t equilibrationSteps{};
+    std::size_t writeEvery{10};
     double amplitude{};
-    bool gpu{}, verify{};
+    bool gpu{}, verify{}, trace{true};
     std::size_t mdSteps{};
     double dtFs{};
     std::vector<double> mass;
@@ -154,7 +157,9 @@ export struct System
   bool uffGPUIntegrate{}, uffReuseEnergy{}, uffRollback{}, uffDeferEwald{}, uffDeferBare{}, uffGPUHostGuest{},
       uffKeepSlots{};
   std::shared_ptr<const UffHost> uffHost{};
-  void configureUFFHost(const std::string&, bool, std::size_t, double, bool, std::size_t, double);
+  static bool uffCudaAvailable() noexcept;
+  void configureUFFHost(const std::string&, bool, std::size_t, std::size_t, double, bool, std::size_t, double,
+                        bool = true, std::size_t = 10);
   double uffInternalEnergy() const;
   void sampleUFFHost(RandomNumber&, std::size_t, bool);
   [[nodiscard]] bool mbxPolarizationEnabled() const;
@@ -354,6 +359,9 @@ export struct System
     bool headerWritten{false};
     std::unique_ptr<std::ofstream> widomStream{};
     std::unique_ptr<std::ofstream> hostGuestStream{};
+    std::unique_ptr<std::ofstream> uffTraceStream{};
+    std::unique_ptr<std::ofstream> uffPerfStream{};
+    std::unique_ptr<std::ofstream> uffXyzStream{};
     std::string hostGuestElement{};
     std::string widomFilePath{};
     bool widomHeaderWritten{false};
@@ -371,6 +379,9 @@ export struct System
       headerWritten = false;
       widomStream.reset();
       hostGuestStream.reset();
+      uffTraceStream.reset();
+      uffPerfStream.reset();
+      uffXyzStream.reset();
       hostGuestElement.clear();
       widomFilePath.clear();
       widomHeaderWritten = false;
