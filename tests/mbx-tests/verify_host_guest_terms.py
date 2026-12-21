@@ -1,8 +1,9 @@
-"""Validate Final FF retained-state component logs against frames and optional old-binary run.
+"""Validate retained-state component logs against frames and optional old-binary run.
 
 Usage: python verify_host_guest_terms.py <run-dir> [--reference <pre-patch-dir>]
 Requires NumPy. For short replays only. Inputs must use one CO2 component, 120-degree cell, atom order C,O,O,
-unshifted Final FF and MBXWriteProductionFrames. HMC uses paired uff-host.xyz frames only.
+unshifted pair terms and MBXWriteProductionFrames. Angular Morse rows can have 10, 11 or 13 values.
+HMC uses paired uff-host.xyz frames only.
 """
 import argparse
 from collections import Counter
@@ -108,10 +109,17 @@ def independent(ff, unit, types, host, gas):
             r = dist[idx]
             oc = mic(c - pos)[idx[1]]
             x = (dr[idx]*oc).sum(1)/(r*np.linalg.norm(oc,axis=1))
-            shift = opt[0]*np.exp(-0.5*((x-opt[1])/opt[2])**2) if opt and entry.get('AngleDependentR0', True) else 0.
+            check(len(opt) in (0, 1, 3), 'Unknown angular Morse format')
+            scale, shift = 1., 0.
+            if len(opt) == 1:
+                check(0 < opt[0] < rc, 'Invalid angular Morse switch radius')
+                u = np.clip((r-opt[0])/(rc-opt[0]), 0., 1.)
+                scale = 1. - 10*u**3 + 15*u**4 - 6*u**5
+            elif len(opt) == 3 and entry.get('AngleDependentR0', True):
+                shift = opt[0]*np.exp(-0.5*((x-opt[1])/opt[2])**2)
             y = np.exp(-a*(r-r0-shift))
-            result[5] += (D*((1-y)**2-1)*np.exp(-k*(x-c0)**2)).sum()
-            result[6] -= (A*np.exp(-b*(r-d)-t*(x-c0)**2)).sum()
+            result[5] += (scale*D*((1-y)**2-1)*np.exp(-k*(x-c0)**2)).sum()
+            result[6] -= (scale*A*np.exp(-b*(r-d)-t*(x-c0)**2)).sum()
     orientation = ff.get('FrameworkMoleculeOrientation', {})
     basis = orientation.get('Terms', []) if orientation.get('Enabled', True) else []
     for kind in set(types):

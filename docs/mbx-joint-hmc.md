@@ -57,6 +57,33 @@ The host–guest CUDA endpoint supports unshifted 10 Å Lennard-Jones and Morse 
 
 For a short paired replay, enable `PrintEnergyTerms`, `MBXPerformanceSummary` and `MBXWriteProductionFrames`. Use the same seed, loaded coordinates and force field in two fresh run directories. Only vary the seven HMC switches. Run `python tests/mbx-tests/verify_joint_hmc.py BASE CANDIDATE` to check decisions, energies and saved coordinates. Agreement on one replay tests implementation consistency. It does not establish thermodynamic convergence.
 
+## Angular Morse cutoffs
+
+Each `FrameworkMoleculeAngularMorse.Terms` entry lists the framework site,
+guest center and guest terminal in `names`. The first ten values in
+`parameters` are `[D, a, r0, kappa, c0, A, beta, rref, localKappa, cutoff]`.
+Energies use K, lengths use Å and inverse lengths use Å⁻¹. The angle is at
+the terminal site, with `c0` expressed as a cosine.
+
+| Values | Extra parameters | Effect |
+|---|---|---|
+| 10 | None | Truncate the angular interaction at the cutoff. |
+| 11 | `switchOn` in Å | Smooth both angular energy terms from this radius to the cutoff. |
+| 13 | `dr0, centerCos, widthCos` | Apply the existing angle-dependent equilibrium distance to the Morse term. |
+
+The 11-value form requires `0 < switchOn < cutoff`. For example, a row ending
+in `5.0, 3.25` retains the full interaction through 3.25 Å and reaches zero at
+5 Å. Within this interval, set `t = (r - switchOn) / (cutoff - switchOn)`.
+The multiplier $S(t) = 1 - 10t^3 + 15t^4 - 6t^5$ applies to both `X_Morse`
+and `X_local`, including their separate log entries. The radial gradient
+includes the derivative of $S$. Radial pair and linker terms keep their own
+cutoffs. Use a 13-value row for `AngleDependentR0: true`. The two options
+cannot be combined in one row.
+
+A force field with a switched row uses binary archive version 4. All other
+inputs retain their previous layouts. Restart from the same build when using
+an experimental binary that stored the switch radius in a custom v3 layout.
+
 ## Per-cycle energy components for angular Morse sites
 
 For MBX Monte Carlo, enable `FrameworkMoleculeAngularMorse` in the force field and

@@ -4,8 +4,14 @@
 
 import std;
 
+import archive;
+import double3;
 import forcefield;
 import simulationbox;
+
+#define ORIENTATION_KERNEL_IMPORT_STD
+#include "../../src/raspakit/mbx/orientation_kernel.hpp"
+#undef ORIENTATION_KERNEL_IMPORT_STD
 
 // Force-field JSON options for the CBMC internal samplers (ring-closure Monte-Carlo tuning knobs).
 
@@ -144,4 +150,93 @@ TEST(forcefield_options, integer_valued_floating_point_options_are_read)
   std::optional<ForceField> forceField = parse(R"("EwaldPrecision": 1)");
   ASSERT_TRUE(forceField.has_value());
   EXPECT_DOUBLE_EQ(forceField->EwaldPrecision, 1.0);
+}
+
+namespace
+{
+ForceField angularForceField(std::string_view tail, bool requireShift = false)
+{
+  TemporaryDirectory dir;
+  auto input = forceFieldJson(std::format(
+      R"("FrameworkMoleculeAngularMorse": {{"Terms": [{{"names": ["X", "CH4", "X"],
+        "parameters": [120, 2, 2.4, 1, -0.5, 25, 3, 2.3, 4, 5{}]{}}}]}})",
+      tail, requireShift ? R"(, "AngleDependentR0": true)" : ""));
+  input.insert(input.find(R"("name": "CH4")"),
+               R"("name": "X", "framework": true, "print_to_output": true,
+                 "element": "Mg", "print_as": "Mg", "mass": 24.3, "charge": 0.0}, {)");
+  input.insert(input.find(R"("name": "CH4", "type")"),
+               R"("name": "X", "type": "lennard-jones", "parameters": [90, 3.1]}, {)");
+  dir.write("force_field.json", input);
+  return ForceField((dir.path() / "force_field.json").string());
+}
+}  // namespace
+
+TEST(forcefield_options, angular_morse_switch_is_distinct_from_distance_shift)
+{
+  const auto ff = angularForceField(", 3.25");
+  ASSERT_EQ(ff.orientationRows.size(), 1uz);
+  EXPECT_DOUBLE_EQ(ff.orientationRows[0].switchOn, 3.25);
+  EXPECT_DOUBLE_EQ(ff.orientationRows[0].p[10], 0.0);
+  EXPECT_THROW(angularForceField(", 0"), std::runtime_error);
+  EXPECT_THROW(angularForceField(", -1"), std::runtime_error);
+  EXPECT_THROW(angularForceField(", 5"), std::runtime_error);
+  EXPECT_THROW(angularForceField(", 6"), std::runtime_error);
+  EXPECT_THROW(angularForceField(", 3.25", true), std::runtime_error);
+}
+
+TEST(forcefield_options, angular_morse_switch_round_trip_preserves_legacy_layouts)
+{
+  TemporaryDirectory tmp;
+  const auto file = tmp.path() / "force-field.bin";
+  auto roundTrip = [&](const ForceField& ff, std::uint64_t version)
+  {
+    {
+      std::ofstream stream(file, std::ios::binary);
+      Archive<std::ofstream> archive(stream);
+      archive << ff;
+    }
+    std::ifstream stream(file, std::ios::binary);
+    Archive<std::ifstream> archive(stream);
+    std::uint64_t actual{};
+    archive >> actual;
+    ASSERT_EQ(actual, version);
+    stream.seekg(0);
+    ForceField restored;
+    archive >> restored;
+    EXPECT_EQ(restored.orientationRows, ff.orientationRows);
+  };
+  roundTrip(parse("").value(), 1);
+  roundTrip(angularForceField(""), 2);
+  roundTrip(angularForceField(", -0.06, -0.7, 0.08"), 3);
+  roundTrip(angularForceField(", 3.25"), 4);
+}
+
+TEST(forcefield_options, angular_morse_switch_energy_components_and_cartesian_derivatives)
+{
+  using OrientationKernel::angular;
+  const OrientationKernel::AngularMorse raw{120, 2, 2.4, 1, -0.5, 25, 3, 2.3, 4, 5};
+  auto p = raw;
+  p.switchOn = 3.25;
+  const double3 v{-0.4, 1.0, 0.3};
+  const double eps = 1e-5;
+  for (double r : {2.4, 3.25, 4.125, 4.9, 5.0, 5.1})
+  {
+    const double3 u{r, 0, 0};
+    double m = 0, l = 0, m0 = 0, l0 = 0;
+    auto trial = angular(u, v, p, &m, &l);
+    auto base = angular(u, v, raw, &m0, &l0);
+    const double t = std::clamp((r - p.switchOn) / (p.cutoff - p.switchOn), 0.0, 1.0);
+    const double s = 1.0 - t * t * t * (10.0 - 15.0 * t + 6.0 * t * t);
+    EXPECT_NEAR(trial.energy, s * base.energy, 1e-12);
+    EXPECT_NEAR(m, s * m0, 1e-12);
+    EXPECT_NEAR(l, s * l0, 1e-12);
+    EXPECT_NEAR(trial.energy, m + l, 1e-12);
+    for (const double3 e : {double3{1, 0, 0}, double3{0, 1, 0}, double3{0, 0, 1}})
+    {
+      double du = (angular(u + e * eps, v, p).energy - angular(u - e * eps, v, p).energy) / (2 * eps);
+      double dv = (angular(u, v + e * eps, p).energy - angular(u, v - e * eps, p).energy) / (2 * eps);
+      EXPECT_NEAR(double3::dot(trial.first, e), du, 1e-6);
+      EXPECT_NEAR(double3::dot(trial.second, e), dv, 1e-6);
+    }
+  }
 }
