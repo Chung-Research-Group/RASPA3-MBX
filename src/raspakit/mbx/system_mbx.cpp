@@ -420,10 +420,15 @@ void System::validateMBXComponentDefinitions(bool allowFlexible) const
           "Orientational host terms require a single rigid triatomic MBX guest, a framework and m=0");
     const auto& a = components.front().definedAtoms;
     for (const auto& row : forceField.orientationRows)
-      if (a[0].first.type != row.center || a[1].first.type != row.terminal || a[2].first.type != row.terminal ||
-          row.p[row.angular ? 9 : 4] > forceField.cutOffFrameworkVDW ||
+    {
+      const std::size_t nCenter =
+          (a[0].first.type == row.center) + (a[1].first.type == row.center) + (a[2].first.type == row.center);
+      const std::size_t nTerm =
+          (a[0].first.type == row.terminal) + (a[1].first.type == row.terminal) + (a[2].first.type == row.terminal);
+      if (nCenter != 1 || nTerm != 2 || row.p[row.angular ? 9 : 4] > forceField.cutOffFrameworkVDW ||
           !std::ranges::any_of(spanOfFrameworkAtoms(), [&](const Atom& site) { return site.type == row.host; }))
         throw std::invalid_argument("Invalid framework angular site mapping or cutoff");
+    }
   }
   if (!usesMBX()) return;
   if (mbx.flexibleWater && (components.size() != 1 || components.front().name != "h2o" || components.front().rigid))

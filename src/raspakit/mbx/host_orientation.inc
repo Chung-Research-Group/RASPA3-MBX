@@ -20,45 +20,73 @@ double frameworkOrientation(const ForceField& ff, const SimulationBox& box, std:
     std::vector<Gaussian> radial;
     double rmax2{};
   };
-  std::vector<Basis> byType(ff.pseudoAtoms.size());
-  for (const auto& row : ff.orientationRows)
+  struct CachedOrientationTable
   {
-    const auto& p = row.p;
-    auto& table = byType.at(row.host);
-    if (row.angular)
-      table.morse = AngularMorse{p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9],
-                                 p[10], p[11], p[10] == 0.0 ? 1.0 : p[12], row.switchOn};
-    else
+    std::size_t numPseudoAtoms{};
+    std::vector<ForceField::OrientationRow> rows{};
+    std::vector<Basis> byType{};
+    std::vector<std::uint8_t> active{};
+  };
+  thread_local CachedOrientationTable cache{};
+  if (cache.numPseudoAtoms != ff.pseudoAtoms.size() || cache.rows != ff.orientationRows)
+  {
+    cache.numPseudoAtoms = ff.pseudoAtoms.size();
+    cache.rows = ff.orientationRows;
+    cache.byType.assign(cache.numPseudoAtoms, Basis{});
+    cache.active.assign(cache.numPseudoAtoms, 0u);
+    for (const auto& row : ff.orientationRows)
     {
-      table.radial.push_back({p[0],p[1],p[2],p[3],p[4]});
-      table.rmax2 = std::max(table.rmax2,p[4]*p[4]);
+      const auto& p = row.p;
+      auto& table = cache.byType.at(row.host);
+      cache.active.at(row.host) = 1u;
+      if (row.angular)
+        table.morse = AngularMorse{p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9],
+                                   p[10], p[11], p[10] == 0.0 ? 1.0 : p[12], row.switchOn};
+      else
+      {
+        table.radial.push_back({p[0], p[1], p[2], p[3], p[4]});
+        table.rmax2 = std::max(table.rmax2, p[4] * p[4]);
+      }
     }
   }
   double energy = 0.0;
   const auto& order = ff.orientationRows.front();
   for (std::size_t i=0; i<gas.size(); i+=3)
   {
-    const Atom& center = gas[i];
-    if (center.type!=order.center || gas[i+1].type!=order.terminal || gas[i+2].type!=order.terminal)
-      throw std::runtime_error("Framework orientation requires center, terminal, terminal atom order");
-    const auto co1 = box.applyPeriodicBoundaryConditions(center.position-gas[i+1].position);
-    const auto co2 = box.applyPeriodicBoundaryConditions(center.position-gas[i+2].position);
+    std::size_t ic = 3, it1 = 3, it2 = 3;
+    for (std::size_t s = 0; s < 3; ++s)
+    {
+      if (gas[i + s].type == order.center && ic == 3)
+        ic = s;
+      else if (gas[i + s].type == order.terminal && it1 == 3)
+        it1 = s;
+      else if (gas[i + s].type == order.terminal && it2 == 3)
+        it2 = s;
+    }
+    if (ic == 3 || it1 == 3 || it2 == 3)
+      throw std::runtime_error("Framework orientation requires one center and two terminal sites per guest");
+    const std::size_t idxC = i + ic;
+    const std::size_t terms[2] = {i + it1, i + it2};
+    const Atom& center = gas[idxC];
+    const auto co1 = box.applyPeriodicBoundaryConditions(center.position - gas[terms[0]].position);
+    const auto co2 = box.applyPeriodicBoundaryConditions(center.position - gas[terms[1]].position);
     const auto axis = co2-co1;
     for (const auto& site : host)
     {
-      const auto& t = byType[site.type];
+      if (!cache.active[site.type]) continue;
+      const auto& t = cache.byType[site.type];
       if (t.morse)
-        for (std::size_t k=1; k<=2; ++k)
+        for (std::size_t k=0; k<2; ++k)
         {
-          const auto d = box.applyPeriodicBoundaryConditions(site.position-gas[i+k].position);
-          const auto b = k==1 ? co1 : co2;
+          const auto d = box.applyPeriodicBoundaryConditions(site.position - gas[terms[k]].position);
+          const auto b = k==0 ? co1 : co2;
           auto term = angular(d, b, *t.morse, parts ? &(*parts)[RunningEnergy::XMorse] : nullptr,
                               parts ? &(*parts)[RunningEnergy::XLocal] : nullptr);
           energy += term.energy;
           if (strain)
           {
-            derivatives[i].gradient += term.second;
-            derivatives[i+k].gradient -= term.first+term.second;
+            derivatives[idxC].gradient += term.second;
+            derivatives[terms[k]].gradient -= term.first+term.second;
             Interactions::accumulateStrainDerivative(*strain,term.first,d);
             Interactions::accumulateStrainDerivative(*strain,term.second,b);
           }
@@ -73,9 +101,9 @@ double frameworkOrientation(const ForceField& ff, const SimulationBox& box, std:
         energy += term.energy;
         if (strain)
         {
-          derivatives[i].gradient -= term.first;
-          derivatives[i+1].gradient += term.second;
-          derivatives[i+2].gradient -= term.second;
+          derivatives[idxC].gradient -= term.first;
+          derivatives[terms[0]].gradient += term.second;
+          derivatives[terms[1]].gradient -= term.second;
           Interactions::accumulateStrainDerivative(*strain,term.first,r);
           Interactions::accumulateStrainDerivative(*strain,term.second,axis);
         }

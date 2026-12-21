@@ -344,10 +344,19 @@ void MonteCarlo::setup()
   for (std::size_t i = 0; i < systems.size(); ++i)
   {
     System& system = systems[i];
-    if (!system.mbx.acceleration.autoTune) continue;
-    MBXTuning::tune(system, random.seed, systems.size() == 1, printEvery, numberOfProductionCycles);
-    if (outputToFiles && system.mbx.acceleration.tuneReport)
-      streams.at(i) << "MBX AutoTune " << system.mbx.acceleration.tuneReport->dump() << '\n';
+    if (system.mbx.acceleration.autoTune)
+    {
+      MBXTuning::tune(system, random.seed, systems.size() == 1, printEvery, numberOfProductionCycles);
+      if (outputToFiles && system.mbx.acceleration.tuneReport)
+        streams.at(i) << "MBX AutoTune " << system.mbx.acceleration.tuneReport->dump() << '\n';
+    }
+    if (outputToFiles)
+    {
+      const bool surrogateBlocks = mbxBlockClock.candidate ? !mbxBlockClock.classicalReference
+                                                           : configuredMBXBlockLength(system) > 0 &&
+                                                                 !system.mbx.blockClassicalReference.value_or(false);
+      system.validateHostGuestLog(surrogateBlocks);
+    }
   }
 }
 

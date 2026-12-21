@@ -181,9 +181,21 @@ struct MBXPlan
             "or explicit BinaryInteractions (type none and parameters [] to disable a pair).");
   }
 
+  // Only an explicit request keeps direct pair sums. An inherited request (PrintEnergyTerms) keeps the previous
+  // behavior: the GPU paths stay on and the component CSV is skipped with a warning at production entry.
+  static bool wantsHostGuestLog(const System& system)
+  {
+    const bool hasAngular =
+        std::ranges::any_of(system.forceField.orientationRows, [](const auto& row) { return row.angular; });
+    if (!hasAngular) return false;
+    const auto option = system.mbx.acceleration.requested.find("PrintHostGuestTerms");
+    return option != system.mbx.acceleration.requested.end() && option->second;
+  }
+
   void selectTrials(auto& input, const System& system)
   {
     if (!gpu || system.hasExternalField || (system.framework && !system.framework->rigid)) return;
+    const bool keepDirectPairs = wantsHostGuestLog(system);
     // Enable the backend for the system if any trial can use it. The scoring path
     // rechecks each actual component and box, also after an NPT volume change.
     bool trialGPU = false;
@@ -193,10 +205,17 @@ struct MBXPlan
       if (std::ranges::any_of(c.atoms, [&](const auto& site)
           { return site.type < system.interpolationGrids.size() && system.interpolationGrids[site.type].has_value(); }))
         continue;
-      if (system.framework) set(input,"MBXGPUFrameworkPairDifference",true);
+      if (system.framework && !keepDirectPairs) set(input,"MBXGPUFrameworkPairDifference",true);
       if (!usesCBMC(c)) continue;
-      trialGPU = true;
+      if (!keepDirectPairs) trialGPU = true;
       if (CBMC::rigidCO2Composition(system.forceField, c)) set(input,"MBXParallelCO2CBMC",true);
+    }
+    if (keepDirectPairs)
+    {
+      notes.emplace_back(
+          "MBXGPUFrameworkPairDifference and MBXGPUCBMCTrialEnergies kept false in Auto: "
+          "PrintHostGuestTerms requires direct CPU framework pair decomposition");
+      return;
     }
     if (!trialGPU) return;
     set(input,"MBXGPUCBMCTrialEnergies",true);

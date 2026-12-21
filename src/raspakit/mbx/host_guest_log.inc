@@ -23,6 +23,80 @@ void recordFieldComponents(RunningEnergy::HGValues& v, const MBXEngine::FieldSpl
   if (retained)
     for (std::size_t i = E::HGPerm; i < E::HGCount; ++i) v[i] -= (*retained)[i];
 }
+
+std::string_view checkHostGuestLogSupport(const System& sys, bool surrogateBlocks, std::vector<bool>& sites,
+                                          std::string& element)
+{
+  sites.clear();
+  element.clear();
+  if (sys.hasExternalField || sys.forceField.mbxCBMC.gpuTrialEnergies ||
+      sys.forceField.mbxCBMC.gpuFrameworkPairDifference ||
+      std::ranges::any_of(sys.interpolationGrids, [](const auto& grid) { return grid.has_value(); }))
+    return "direct framework pair sums without grids, external fields or GPU-only trial sums";
+  // The inner moves of a surrogate MBX block retain the terms of its reference model.
+  // Only the total is replaced at the exact end point.
+  if (surrogateBlocks) return "exact MBX terms at each accepted move, without surrogate MBX CBMC blocks";
+
+  const auto& ff = sys.forceField;
+  const auto& guest = ff.orientationRows.front();
+  if (guest.center == guest.terminal || sys.components.size() != 1 || !sys.components.front().rigid ||
+      sys.components.front().definedAtoms.size() != 3)
+    return "one rigid triatomic AB2 guest";
+  const auto& def = sys.components.front().definedAtoms;
+  const std::size_t nCenter =
+      (def[0].first.type == guest.center) + (def[1].first.type == guest.center) + (def[2].first.type == guest.center);
+  const std::size_t nTerm = (def[0].first.type == guest.terminal) + (def[1].first.type == guest.terminal) +
+                            (def[2].first.type == guest.terminal);
+  if (nCenter != 1 || nTerm != 2) return "one center and two terminal sites matching the orientation rows";
+  sites.assign(ff.pseudoAtoms.size(), false);
+  for (const auto& row : ff.orientationRows)
+  {
+    if (row.center != guest.center || row.terminal != guest.terminal) return "one oriented guest type";
+    if (row.angular) sites[row.host] = true;
+  }
+  for (const auto& row : ff.orientationRows)
+    if (!row.angular && sites[row.host]) return "distinct X and linker atom types";
+  std::vector<bool> checked(sites.size(), false);
+  for (const auto& h : sys.spanOfFrameworkAtoms())
+  {
+    if (h.scalingVDW != 1.0) return "full site coupling";
+    if (checked[h.type]) continue;
+    checked[h.type] = true;
+    if (sites[h.type])
+    {
+      const auto z = ff.pseudoAtoms[h.type].atomicNumber;
+      if (z == 0 || z >= PredefinedElements::predefinedElements.size())
+        return "an element symbol for each angular-Morse site";
+      const auto& symbol = PredefinedElements::predefinedElements[z]._chemicalSymbol;
+      if (!element.empty() && element != symbol) return "one element for X per system";
+      element = symbol;
+    }
+    for (auto guestType : {guest.center, guest.terminal})
+    {
+      const auto& p = ff(h.type, guestType);
+      using Type = VDWParameters::Type;
+      if (p.shift != 0.0 ||
+          (p.type != Type::LennardJones && p.type != Type::None && p.type != Type::Potential12_6 &&
+           !(p.type == Type::HydratedIonWater && p.parameters.z == 0.0) &&
+           !(sites[h.type] && (p.type == Type::BuckingHam || p.type == Type::Morse))))
+        return "unshifted 12-6, exp + 12-6 or X wall pairs";
+    }
+  }
+  if (element.empty() || sys.uffGPUHostGuest) return "explicit angular-Morse sites and the resolved CPU radial endpoint";
+  return {};
+}
+}
+
+void System::validateHostGuestLog(bool surrogateBlocks) const
+{
+  const auto option = mbx.acceleration.requested.find("PrintHostGuestTerms");
+  if (option == mbx.acceleration.requested.end() || !option->second || !usesMBX() ||
+      !std::ranges::any_of(forceField.orientationRows, [](const auto& row) { return row.angular; }))
+    return;
+  std::vector<bool> sites;
+  std::string element;
+  if (const auto why = checkHostGuestLogSupport(*this, surrogateBlocks, sites, element); !why.empty())
+    throw std::invalid_argument(std::format("PrintHostGuestTerms requires {}", why));
 }
 
 // The general energy log enables the companion on supported Final FF inputs.
@@ -40,59 +114,15 @@ void System::beginHostGuestLog(std::size_t id, bool resume, std::size_t complete
   // The linker correction by itself does not define an angular-Morse center X.
   if (!(explicitRequest ? option->second : writeEnergyLog) || !usesMBX() ||
       !std::ranges::any_of(forceField.orientationRows, [](const auto& row) { return row.angular; })) return;
-  auto unsupported = [&](std::string_view why) {
+  if (const auto why = checkHostGuestLogSupport(*this, surrogateBlocks, sites, element); !why.empty())
+  {
     sites.clear();
+    element.clear();
     if (explicitRequest) throw std::invalid_argument(std::format("PrintHostGuestTerms requires {}", why));
     std::println(std::cerr, "Skipping host-guest component CSV (requires {})", why);
-  };
-  if (hasExternalField || forceField.mbxCBMC.gpuTrialEnergies || forceField.mbxCBMC.gpuFrameworkPairDifference ||
-      std::ranges::any_of(interpolationGrids, [](const auto& grid){ return grid.has_value(); }))
-    return unsupported("direct framework pair sums without grids, external fields or GPU-only trial sums");
-  // The inner moves of a surrogate MBX block retain the terms of its reference model.
-  // Only the total is replaced at the exact end point.
-  if (surrogateBlocks) return unsupported("exact MBX terms at each accepted move, without surrogate MBX CBMC blocks");
-
-  const auto& ff = forceField;
-  const auto& guest = ff.orientationRows.front();
-  if (ff.pseudoAtoms[guest.center].atomicNumber != 6 || ff.pseudoAtoms[guest.terminal].atomicNumber != 8)
-    return unsupported("a C,O,O guest");
-  sites.resize(ff.pseudoAtoms.size(), false);
-  forceField.logCenterType = guest.center;
-  for (const auto& row : ff.orientationRows)
-  {
-    if (row.center != guest.center || row.terminal != guest.terminal)
-      return unsupported("one oriented guest type");
-    if (row.angular) sites[row.host] = true;
+    return;
   }
-  for (const auto& row : ff.orientationRows)
-    if (!row.angular && sites[row.host]) return unsupported("distinct X and linker atom types");
-  std::vector<bool> checked(sites.size(), false);
-  for (const auto& h : spanOfFrameworkAtoms())
-  {
-    if (h.scalingVDW != 1.0) return unsupported("full site coupling");
-    if (checked[h.type]) continue;
-    checked[h.type] = true;
-    if (sites[h.type])
-    {
-      const auto z = ff.pseudoAtoms[h.type].atomicNumber;
-      if (z == 0 || z >= PredefinedElements::predefinedElements.size())
-        return unsupported("an element symbol for each angular-Morse site");
-      const auto& symbol = PredefinedElements::predefinedElements[z]._chemicalSymbol;
-      if (!element.empty() && element != symbol) return unsupported("one element for X per system");
-      element = symbol;
-    }
-    for (auto guestType : {guest.center, guest.terminal})
-    {
-      const auto& p = ff(h.type, guestType);
-      using Type = VDWParameters::Type;
-      if (p.shift != 0.0 || (p.type != Type::LennardJones && p.type != Type::None &&
-          p.type != Type::Potential12_6 && !(p.type == Type::HydratedIonWater && p.parameters.z == 0.0) &&
-          !(sites[h.type] && p.type == Type::BuckingHam)))
-        return unsupported("unshifted 12-6, exp + 12-6 or X wall pairs");
-    }
-  }
-  if (element.empty() || uffGPUHostGuest)
-    return unsupported("explicit angular-Morse sites and the resolved CPU radial endpoint");
+  forceField.logCenterType = forceField.orientationRows.front().center;
 
   const auto path = std::filesystem::path("output") / std::format("host_guest_terms.s{}.csv", id);
   const bool append = resume && std::filesystem::exists(path) && std::filesystem::file_size(path);
