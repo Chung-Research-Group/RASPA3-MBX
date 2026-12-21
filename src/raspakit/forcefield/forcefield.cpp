@@ -504,7 +504,9 @@ ForceField::ForceField(std::string filePath)
     {
       const auto& names = item.at("names");
       const auto& params = item.at("parameters");
-      if (!names.is_array() || names.size() != 3 || !params.is_array() || (angular ? (params.size()!=10 && params.size()!=13) : params.size()!=5))
+      const bool switched = angular && params.size() == 11;
+      if (!names.is_array() || names.size() != 3 || !params.is_array() ||
+          (angular ? (params.size() != 10 && !switched && params.size() != 13) : params.size() != 5))
         throw std::runtime_error(std::format("Invalid {} row", key));
       auto type = [&](std::size_t i) {
         const auto name = names.at(i).get<std::string>();
@@ -519,6 +521,13 @@ ForceField::ForceField(std::string filePath)
         if (!params.at(i).is_number()) throw std::runtime_error("Non-numeric orientation parameter");
         p[i] = params.at(i).get<double>();
         if (!isFiniteValue(p[i])) throw std::runtime_error("Nonfinite orientation parameter");
+      }
+      // An 11-value row ends in a switch radius. Only the 13-value form supplies a distance shift.
+      if (switched)
+      {
+        row.switchOn = std::exchange(p[10], 0.0);
+        if (!(row.switchOn > 0.0 && row.switchOn < p[9]))
+          throw std::runtime_error("Angular Morse switch radius must be positive and below the cutoff");
       }
       // If supplied, the optional shift only changes the angular Morse radius.
       const bool useShift = item.value("AngleDependentR0", angular && params.size()==13);
@@ -1920,9 +1929,12 @@ std::string_view ForceField::chargeMethodName(ChargeMethod method)
 
 Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const ForceField& f)
 {
-  // Keep v1/v2 archives byte compatible unless the distance shift is active.
-  const std::uint64_t orientationVersion = f.orientationRows.empty() ? 1u :
-      (std::ranges::any_of(f.orientationRows, [](const auto& row) { return row.angular && row.p[10]!=0.0; }) ? 3u : 2u);
+  // Keep the original v1, v2 and v3 layouts for all previously supported inputs.
+  std::uint64_t orientationVersion = f.orientationRows.empty() ? 1u : 2u;
+  if (std::ranges::any_of(f.orientationRows, [](const auto& row) { return row.switchOn != 0.0; }))
+    orientationVersion = 4;
+  else if (std::ranges::any_of(f.orientationRows, [](const auto& row) { return row.angular && row.p[10] != 0.0; }))
+    orientationVersion = 3;
   archive << orientationVersion;
 
   archive << f.data;
@@ -1976,7 +1988,8 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const ForceF
     for (const auto& row : f.orientationRows)
     {
       archive << row.host << row.center << row.terminal << row.angular;
-      for (std::size_t i=0; i<(orientationVersion>=3 ? 13u : 10u); ++i) archive << row.p[i];
+      for (std::size_t i = 0; i < (orientationVersion >= 3 ? 13u : 10u); ++i) archive << row.p[i];
+      if (orientationVersion >= 4) archive << row.switchOn;
     }
   }
 
@@ -2054,8 +2067,12 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ForceField& 
       archive >> row.host >> row.center >> row.terminal >> row.angular;
       if (std::max({row.host, row.center, row.terminal}) >= f.pseudoAtoms.size())
         throw std::runtime_error("Invalid orientation type in restart");
-      for (std::size_t i=0; i<(versionNumber>=3 ? 13u : 10u); ++i) archive >> row.p[i];
+      for (std::size_t i = 0; i < (versionNumber >= 3 ? 13u : 10u); ++i) archive >> row.p[i];
+      if (versionNumber >= 4) archive >> row.switchOn;
       const auto& p = row.p;
+      if (row.switchOn != 0.0 &&
+          !(row.angular && p[10] == 0.0 && row.switchOn > 0.0 && row.switchOn < p[9] && isFiniteValue(p[9])))
+        throw std::runtime_error("Invalid angular Morse switch radius in restart");
       if (p[10] != 0.0 && !(row.angular && std::abs(p[11])<=1.0 &&
           p[12]>0 && p[12]<=std::numeric_limits<double>::max() &&
           1.0/p[12]<=std::numeric_limits<double>::max() && p[2]+p[10]>0 &&

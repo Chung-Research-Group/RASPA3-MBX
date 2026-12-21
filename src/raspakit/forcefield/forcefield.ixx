@@ -95,6 +95,7 @@ export struct ForceField
     std::size_t host{}, center{}, terminal{};
     bool angular{};
     std::array<double, 13> p{};  // [10..12] optional dr0, cos(theta_c), width in cosine
+    double switchOn{};  // Optional start of the angular taper, independent of the three distance-shift parameters.
     bool operator==(const OrientationRow&) const = default;
   };
   std::vector<OrientationRow> orientationRows{};
@@ -103,7 +104,7 @@ export struct ForceField
   // Immutable during trial evaluation, including parallel CBMC. No Hamiltonian or archive change.
   std::vector<bool> logMorseSite{};
   std::size_t logCenterType{};
-  std::uint64_t versionNumber{3};  ///< Version number of the force field format.
+  std::uint64_t versionNumber{4};  ///< Version number of the force field format.
 
   std::vector<VDWParameters>
       data{};  ///< Interaction parameters between pseudo-atoms; size is numberOfPseudoAtoms squared.
