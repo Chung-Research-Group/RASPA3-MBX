@@ -37,6 +37,13 @@ std::array<double, 2> MBXEngine::guestEwaldEndpoint(const Configuration&)
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
 }
 
+MBXEngine::DirectPolarizationProbe MBXEngine::buildDirectPolarizationProbe(
+    const std::string&, const Host&, const std::array<double, 9>&, const std::array<double, 9>&, const std::string&,
+    const std::vector<std::string>&, std::span<const double>, std::size_t, bool)
+{
+  return {};
+}
+
 struct MBXEngine::DeviceField
 {
 };

@@ -1735,6 +1735,427 @@ std::array<double, 2> MBXEngine::guestEwaldEndpoint(const Configuration& configu
   return {guestReference->sum->evaluate(xyz), guestHostEnergy(*this, xyz)};
 }
 
+MBXEngine::DirectPolarizationProbe MBXEngine::buildDirectPolarizationProbe(
+    const std::string& settings, const Host& host, const std::array<double, 9>& unitCell,
+    const std::array<double, 9>& unitInverseCell, const std::string& monomer, const std::vector<std::string>& siteNames,
+    std::span<const double> orientedPhysicalOffsets, std::size_t numberOfOrientations, bool includeOneBody)
+{
+  const std::size_t physAtoms = siteNames.size();
+  if (numberOfOrientations == 0 || physAtoms == 0 ||
+      orientedPhysicalOffsets.size() != numberOfOrientations * physAtoms * 3)
+    return {};
+
+  try
+  {
+    MBXEngine engine;
+    synchronize(engine, settings, host, false);
+    readFacts(engine);
+
+    const bool hasCharges = !engine.host.charges.empty();
+    if (hasCharges)
+    {
+      if (!(engine.facts.alpha > 0.0 && engine.facts.meshDensity > 0.0 && engine.facts.splineOrder >= 2) ||
+          !hostFieldSupports(engine.host.cell, engine.facts.cutOff))
+        return {};
+      ensureHostField(engine);
+    }
+
+    std::array<Vec, 3> scAxes{};
+    for (std::size_t i = 0; i < 3; ++i) std::copy_n(engine.host.cell.begin() + 3 * i, 3, scAxes[i].begin());
+    const double scVol = dot(scAxes[0], cross(scAxes[1], scAxes[2]));
+    if (!(scVol > 1.0e-12)) return {};
+    std::array<Vec, 3> scDual{};
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+      scDual[i] = cross(scAxes[(i + 1) % 3], scAxes[(i + 2) % 3]);
+      for (double& d : scDual[i]) d /= scVol;
+    }
+    const Vec centerSC{0.5 * (scAxes[0][0] + scAxes[1][0] + scAxes[2][0]),
+                       0.5 * (scAxes[0][1] + scAxes[1][1] + scAxes[2][1]),
+                       0.5 * (scAxes[0][2] + scAxes[1][2] + scAxes[2][2])};
+
+    DirectPolarizationProbe probe{};
+    probe.hasHostCharges = hasCharges;
+    probe.unitInverseCell = unitInverseCell;
+    probe.orientations.resize(numberOfOrientations);
+
+    MBXEngine emptyEngine;
+    Host emptyHost{};
+    emptyHost.cell = engine.host.cell;
+    Options emptyOpts{};
+    emptyOpts.withoutInduction = true;
+    emptyOpts.localWaterClusters = false;
+    emptyOpts.flexibleWater = includeOneBody;
+
+    Configuration oneMol{};
+    oneMol.runs.push_back({monomer, siteNames, 1uz});
+    oneMol.xyz.resize(3 * physAtoms, 0.0);
+
+    for (std::size_t m = 0; m < numberOfOrientations; ++m)
+    {
+      const double* off = orientedPhysicalOffsets.data() + m * physAtoms * 3;
+      for (std::size_t a = 0; a < physAtoms; ++a)
+      {
+        oneMol.xyz[3 * a] = centerSC[0] + off[3 * a];
+        oneMol.xyz[3 * a + 1] = centerSC[1] + off[3 * a + 1];
+        oneMol.xyz[3 * a + 2] = centerSC[2] + off[3 * a + 2];
+      }
+      const Terms selfTerms = emptyEngine.energy(settings, emptyHost, 0.0, oneMol, emptyOpts);
+      const double selfKcal = retainedEnergy(selfTerms, includeOneBody);
+      if (!isFiniteDouble(selfKcal) || emptyEngine.slots.empty()) return {};
+
+      auto& mbxSys = emptyEngine.slots.front().system;
+      const std::vector<double> elecXyz = mbxSys.GetXyz();
+      const std::vector<double> q = mbxSys.GetCharges();
+      const std::vector<double> pol =
+          engine.facts.permanentOnly ? std::vector<double>(q.size(), 0.0) : mbxSys.GetPolarizabilities();
+      if (q.empty() || elecXyz.size() != 3 * q.size() || pol.size() != q.size()) return {};
+      if (m == 0)
+      {
+        probe.siteCharges = q;
+        probe.sitePolarizabilities = pol;
+      }
+      else if (q.size() != probe.siteCharges.size())
+      {
+        return {};
+      }
+      else
+      {
+        for (std::size_t s = 0; s < q.size(); ++s)
+        {
+          if (!(std::abs(q[s] - probe.siteCharges[s]) <= 1.0e-12) ||
+              !(std::abs(pol[s] - probe.sitePolarizabilities[s]) <= 1.0e-12))
+            return {};
+        }
+      }
+
+      std::vector<double> permDip, indDip;
+      if (!engine.facts.permanentOnly)
+      {
+        mbxSys.GetDipoles(permDip, indDip);
+        if (indDip.size() != 3 * q.size()) return {};
+      }
+
+      auto& model = probe.orientations[m];
+      model.selfEnergyKcal = selfKcal;
+      model.sites.resize(q.size());
+      model.mu0.assign(q.size(), {0.0, 0.0, 0.0});
+      for (std::size_t s = 0; s < q.size(); ++s)
+      {
+        Vec delta{elecXyz[3 * s] - centerSC[0], elecXyz[3 * s + 1] - centerSC[1], elecXyz[3 * s + 2] - centerSC[2]};
+        const Vec shifts{std::nearbyint(dot(delta, scDual[0])), std::nearbyint(dot(delta, scDual[1])),
+                         std::nearbyint(dot(delta, scDual[2]))};
+        for (std::size_t d = 0; d < 3; ++d)
+          for (std::size_t j = 0; j < 3; ++j) delta[j] -= shifts[d] * scAxes[d][j];
+        model.sites[s] = delta;
+        if (!engine.facts.permanentOnly)
+        {
+          model.mu0[s] = {indDip[3 * s] / firstStepOfTheDipoles, indDip[3 * s + 1] / firstStepOfTheDipoles,
+                          indDip[3 * s + 2] / firstStepOfTheDipoles};
+        }
+      }
+    }
+
+    if (!hasCharges)
+    {
+      probe.valid = true;
+      return probe;
+    }
+
+    // Runtime self-check at one non-overlapping pose against full MBXEngine::energy(..., withoutInduction=true).
+    constexpr std::array<std::array<double, 3>, 4> testFracs{
+        {{0.5, 0.5, 0.5}, {0.37, 0.41, 0.53}, {0.23, 0.61, 0.19}, {0.13, 0.29, 0.71}}};
+    bool verified = false;
+    for (const auto& frac : testFracs)
+    {
+      const Vec anchor{frac[0] * scAxes[0][0] + frac[1] * scAxes[1][0] + frac[2] * scAxes[2][0],
+                       frac[0] * scAxes[0][1] + frac[1] * scAxes[1][1] + frac[2] * scAxes[2][1],
+                       frac[0] * scAxes[0][2] + frac[1] * scAxes[1][2] + frac[2] * scAxes[2][2]};
+      bool clearOfNuclei = true;
+      for (const auto& off : probe.orientations[0].sites)
+      {
+        const Vec sitePos{anchor[0] + off[0], anchor[1] + off[1], anchor[2] + off[2]};
+        for (std::size_t i = 0; i < engine.host.charges.size(); ++i)
+        {
+          Vec r{sitePos[0] - engine.host.xyz[3 * i], sitePos[1] - engine.host.xyz[3 * i + 1],
+                sitePos[2] - engine.host.xyz[3 * i + 2]};
+          const Vec shifts{std::nearbyint(dot(r, scDual[0])), std::nearbyint(dot(r, scDual[1])),
+                           std::nearbyint(dot(r, scDual[2]))};
+          for (std::size_t d = 0; d < 3; ++d)
+            for (std::size_t j = 0; j < 3; ++j) r[j] -= shifts[d] * scAxes[d][j];
+          if (dot(r, r) < 0.36)
+          {
+            clearOfNuclei = false;
+            break;
+          }
+        }
+        if (!clearOfNuclei) break;
+      }
+      if (!clearOfNuclei) continue;
+
+      const double* off0 = orientedPhysicalOffsets.data();
+      for (std::size_t a = 0; a < physAtoms; ++a)
+      {
+        oneMol.xyz[3 * a] = anchor[0] + off0[3 * a];
+        oneMol.xyz[3 * a + 1] = anchor[1] + off0[3 * a + 1];
+        oneMol.xyz[3 * a + 2] = anchor[2] + off0[3 * a + 2];
+      }
+      Options fieldOpts{};
+      fieldOpts.withoutInduction = true;
+      fieldOpts.hostField = true;
+      fieldOpts.localWaterClusters = false;
+      fieldOpts.flexibleWater = includeOneBody;
+      const Terms exactTerms = engine.energy(settings, engine.host, 0.0, oneMol, fieldOpts);
+      const double exactKcal = retainedEnergy(exactTerms, includeOneBody);
+
+      double analyticKcal = probe.orientations[0].selfEnergyKcal;
+      for (std::size_t s = 0; s < probe.siteCharges.size(); ++s)
+      {
+        const Vec sitePos{anchor[0] + probe.orientations[0].sites[s][0], anchor[1] + probe.orientations[0].sites[s][1],
+                          anchor[2] + probe.orientations[0].sites[s][2]};
+        const auto f = sampleHostField(engine.hostField, engine.host, sitePos);
+        const auto& mu = probe.orientations[0].mu0[s];
+        const double e2 = f[1] * f[1] + f[2] * f[2] + f[3] * f[3];
+        analyticKcal +=
+            MBXGuestEwald::coulomb * (probe.siteCharges[s] * f[0] - (mu[0] * f[1] + mu[1] * f[2] + mu[2] * f[3]) -
+                                      0.5 * probe.sitePolarizabilities[s] * e2);
+      }
+      if (!isFiniteDouble(exactKcal) || !isFiniteDouble(analyticKcal) || std::abs(analyticKcal - exactKcal) > 1.0e-5)
+        return {};
+      verified = true;
+      break;
+    }
+    if (!verified) return {};
+
+    // Tabulate (phi_host, E_host) over unitCellBox using a 3D fractional bin list for real-space host charges.
+    std::array<Vec, 3> ucAxes{};
+    for (std::size_t i = 0; i < 3; ++i) std::copy_n(unitCell.begin() + 3 * i, 3, ucAxes[i].begin());
+    const double ucVol = std::abs(dot(ucAxes[0], cross(ucAxes[1], ucAxes[2])));
+    if (!(ucVol > 1.0e-12)) return {};
+    std::array<double, 3> ucWidths{};
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+      const Vec nrm = cross(ucAxes[(i + 1) % 3], ucAxes[(i + 2) % 3]);
+      ucWidths[i] = ucVol / std::sqrt(dot(nrm, nrm));
+    }
+
+    double spacing = 0.35;
+    auto calcDim = [](double w, double sp)
+    { return std::max<std::size_t>(8uz, static_cast<std::size_t>(std::ceil(w / sp))); };
+    std::size_t gx = calcDim(ucWidths[0], spacing);
+    std::size_t gy = calcDim(ucWidths[1], spacing);
+    std::size_t gz = calcDim(ucWidths[2], spacing);
+    constexpr std::size_t maxFieldNodes = 512000uz;
+    if (gx * gy * gz > maxFieldNodes)
+    {
+      const double scale = std::cbrt(static_cast<double>(gx * gy * gz) / static_cast<double>(maxFieldNodes));
+      spacing *= scale;
+      gx = calcDim(ucWidths[0], spacing);
+      gy = calcDim(ucWidths[1], spacing);
+      gz = calcDim(ucWidths[2], spacing);
+    }
+    probe.fieldDims = {gx, gy, gz};
+    const std::size_t totalNodes = gx * gy * gz;
+    probe.fieldMesh.resize(totalNodes);
+
+    const auto& hf = engine.hostField;
+    std::array<int, 3> bins{};
+    for (std::size_t d = 0; d < 3; ++d)
+    {
+      const double scWidth = 1.0 / std::sqrt(dot(hf.dual[d], hf.dual[d]));
+      bins[d] = std::max(1, static_cast<int>(std::floor(scWidth / engine.facts.cutOff)));
+    }
+    const std::size_t numBins =
+        static_cast<std::size_t>(bins[0]) * static_cast<std::size_t>(bins[1]) * static_cast<std::size_t>(bins[2]);
+    std::vector<std::size_t> binHead(numBins + 1, 0uz);
+    std::vector<std::size_t> atomBin(engine.host.charges.size(), 0uz);
+    for (std::size_t i = 0; i < engine.host.charges.size(); ++i)
+    {
+      const Vec p{engine.host.xyz[3 * i], engine.host.xyz[3 * i + 1], engine.host.xyz[3 * i + 2]};
+      int bx = static_cast<int>((dot(p, hf.dual[0]) - std::floor(dot(p, hf.dual[0]))) * bins[0]);
+      int by = static_cast<int>((dot(p, hf.dual[1]) - std::floor(dot(p, hf.dual[1]))) * bins[1]);
+      int bz = static_cast<int>((dot(p, hf.dual[2]) - std::floor(dot(p, hf.dual[2]))) * bins[2]);
+      bx = std::clamp(bx, 0, bins[0] - 1);
+      by = std::clamp(by, 0, bins[1] - 1);
+      bz = std::clamp(bz, 0, bins[2] - 1);
+      const std::size_t b =
+          (static_cast<std::size_t>(bx) * static_cast<std::size_t>(bins[1]) + static_cast<std::size_t>(by)) *
+              static_cast<std::size_t>(bins[2]) +
+          static_cast<std::size_t>(bz);
+      atomBin[i] = b;
+      ++binHead[b + 1];
+    }
+    for (std::size_t b = 1; b <= numBins; ++b) binHead[b] += binHead[b - 1];
+    std::vector<std::size_t> cursor = binHead;
+    std::vector<std::size_t> binAtoms(engine.host.charges.size());
+    for (std::size_t i = 0; i < engine.host.charges.size(); ++i) binAtoms[cursor[atomBin[i]]++] = i;
+
+    const double invGx = 1.0 / static_cast<double>(gx);
+    const double invGy = 1.0 / static_cast<double>(gy);
+    const double invGz = 1.0 / static_cast<double>(gz);
+
+    auto evalNodeRange = [&](std::size_t beginNode, std::size_t endNode)
+    {
+      const int order = hf.splineOrder;
+      const auto& dims = hf.dimensions;
+      std::array<helpme::BSpline<double>, 3> spline;
+      constexpr double twoOverSqrtPi = 1.1283791670955125739;
+
+      for (std::size_t idx = beginNode; idx < endNode; ++idx)
+      {
+        const std::size_t iz = idx % gz;
+        const std::size_t tmp = idx / gz;
+        const std::size_t iy = tmp % gy;
+        const std::size_t ix = tmp / gy;
+
+        const double sx = static_cast<double>(ix) * invGx;
+        const double sy = static_cast<double>(iy) * invGy;
+        const double sz = static_cast<double>(iz) * invGz;
+        const Vec pos{unitCell[0] * sx + unitCell[3] * sy + unitCell[6] * sz,
+                      unitCell[1] * sx + unitCell[4] * sy + unitCell[7] * sz,
+                      unitCell[2] * sx + unitCell[5] * sy + unitCell[8] * sz};
+
+        std::array<int, 3> first{};
+        for (std::size_t d = 0; d < 3; ++d)
+        {
+          const double f = dot(pos, hf.dual[d]) - static_cast<double>(1.e-6f);
+          const double u = (f - std::floor(f)) * dims[d];
+          first[d] = static_cast<int>(u);
+          spline[d].update(static_cast<short>(first[d]), u - first[d], static_cast<short>(order), 1);
+        }
+
+        double phi = 0.0;
+        Vec gradient{};
+        for (int z = 0; z < order; ++z)
+        {
+          const int mz = (first[2] + z) % dims[2];
+          const double sz0 = spline[2][0][z], sz1 = spline[2][1][z];
+          for (int y = 0; y < order; ++y)
+          {
+            const int my = (first[1] + y) % dims[1];
+            const double sy0 = spline[1][0][y], sy1 = spline[1][1][y];
+            const double syz00 = sy0 * sz0, syz10 = sy1 * sz0, syz01 = sy0 * sz1;
+            const std::size_t rowBase =
+                (static_cast<std::size_t>(mz) * static_cast<std::size_t>(dims[1]) + static_cast<std::size_t>(my)) *
+                static_cast<std::size_t>(dims[0]);
+            for (int x = 0; x < order; ++x)
+            {
+              const int mx = (first[0] + x) % dims[0];
+              const double v = hf.mesh[rowBase + static_cast<std::size_t>(mx)];
+              const double sx0 = spline[0][0][x], sx1 = spline[0][1][x];
+              phi += v * sx0 * syz00;
+              gradient[0] += v * sx1 * syz00;
+              gradient[1] += v * sx0 * syz10;
+              gradient[2] += v * sx0 * syz01;
+            }
+          }
+        }
+
+        std::array<double, 4> val{phi, 0.0, 0.0, 0.0};
+        for (std::size_t i = 0; i < 3; ++i)
+          for (std::size_t d = 0; d < 3; ++d) val[i + 1] -= gradient[d] * dims[d] * hf.dual[d][i];
+
+        int cbx = static_cast<int>((dot(pos, hf.dual[0]) - std::floor(dot(pos, hf.dual[0]))) * bins[0]);
+        int cby = static_cast<int>((dot(pos, hf.dual[1]) - std::floor(dot(pos, hf.dual[1]))) * bins[1]);
+        int cbz = static_cast<int>((dot(pos, hf.dual[2]) - std::floor(dot(pos, hf.dual[2]))) * bins[2]);
+        cbx = std::clamp(cbx, 0, bins[0] - 1);
+        cby = std::clamp(cby, 0, bins[1] - 1);
+        cbz = std::clamp(cbz, 0, bins[2] - 1);
+
+        const int spanX = std::min(3, bins[0]);
+        const int spanY = std::min(3, bins[1]);
+        const int spanZ = std::min(3, bins[2]);
+        const int startX = (bins[0] >= 3) ? -1 : 0;
+        const int startY = (bins[1] >= 3) ? -1 : 0;
+        const int startZ = (bins[2] >= 3) ? -1 : 0;
+
+        for (int dx = 0; dx < spanX; ++dx)
+        {
+          const int nx = (bins[0] >= 3) ? ((cbx + startX + dx + bins[0]) % bins[0]) : dx;
+          for (int dy = 0; dy < spanY; ++dy)
+          {
+            const int ny = (bins[1] >= 3) ? ((cby + startY + dy + bins[1]) % bins[1]) : dy;
+            for (int dz = 0; dz < spanZ; ++dz)
+            {
+              const int nz = (bins[2] >= 3) ? ((cbz + startZ + dz + bins[2]) % bins[2]) : dz;
+              const std::size_t b =
+                  (static_cast<std::size_t>(nx) * static_cast<std::size_t>(bins[1]) + static_cast<std::size_t>(ny)) *
+                      static_cast<std::size_t>(bins[2]) +
+                  static_cast<std::size_t>(nz);
+              for (std::size_t pIdx = binHead[b]; pIdx < binHead[b + 1]; ++pIdx)
+              {
+                const std::size_t i = binAtoms[pIdx];
+                Vec r{pos[0] - engine.host.xyz[3 * i], pos[1] - engine.host.xyz[3 * i + 1],
+                      pos[2] - engine.host.xyz[3 * i + 2]};
+                const Vec shifts{std::nearbyint(dot(r, hf.dual[0])), std::nearbyint(dot(r, hf.dual[1])),
+                                 std::nearbyint(dot(r, hf.dual[2]))};
+                for (std::size_t d = 0; d < 3; ++d)
+                  for (std::size_t j = 0; j < 3; ++j) r[j] -= shifts[d] * hf.lattice[d][j];
+                const double r2 = dot(r, r);
+                if (r2 >= hf.cutOffSquared) continue;
+                // Clamp nuclear-core singularity (r < 0.5 A); classical VDW rejects probe sites inside ~1.5 A.
+                const double r2Eff = std::max(r2, 0.25);
+                const double distance = std::sqrt(r2Eff), a = hf.alpha * distance;
+                const double g = std::erfc(a) / distance;
+                const double coeff = engine.host.charges[i] * (g + twoOverSqrtPi * hf.alpha * std::exp(-a * a)) / r2Eff;
+                val[0] += engine.host.charges[i] * g;
+                for (std::size_t d = 0; d < 3; ++d) val[d + 1] += coeff * r[d];
+              }
+            }
+          }
+        }
+        probe.fieldMesh[idx] = val;
+      }
+    };
+
+    // An exception that leaves a std::jthread terminates the process: record it and fall back to the exact path.
+    std::atomic<bool> nodeFailure{false};
+    const auto guardedRange = [&](std::size_t beginNode, std::size_t endNode) noexcept
+    {
+      try
+      {
+        evalNodeRange(beginNode, endNode);
+      }
+      catch (...)
+      {
+        nodeFailure.store(true, std::memory_order_relaxed);
+      }
+    };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t numWorkers = (totalNodes >= 4096uz && hw > 1u) ? std::min<std::size_t>(hw, 8uz) : 1uz;
+    if (numWorkers > 1uz)
+    {
+      const std::size_t chunk = totalNodes / numWorkers;
+      const std::size_t rem = totalNodes % numWorkers;
+      std::vector<std::jthread> workers;
+      workers.reserve(numWorkers - 1uz);
+      std::size_t cur = 0uz;
+      for (std::size_t w = 0; w + 1uz < numWorkers; ++w)
+      {
+        const std::size_t next = cur + chunk + (w < rem ? 1uz : 0uz);
+        workers.emplace_back(guardedRange, cur, next);
+        cur = next;
+      }
+      guardedRange(cur, totalNodes);
+    }
+    else
+    {
+      guardedRange(0uz, totalNodes);
+    }
+    if (nodeFailure.load()) return {};
+    for (const auto& node : probe.fieldMesh)
+      for (const double component : node)
+        if (!isFiniteDouble(component)) return {};
+
+    probe.valid = true;
+    return probe;
+  }
+  catch (...)
+  {
+    return {};
+  }
+}
+
 namespace
 {
 // The prepared CUDA water kernel increments this thread-local count only after a full

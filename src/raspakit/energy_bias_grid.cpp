@@ -380,6 +380,7 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
   MBXEngine warmMBX{};
   MBXEngine::Host mbxHost{};
   MBXEngine::Options mbxOptions{};
+  MBXEngine::DirectPolarizationProbe directProbe{};
   std::vector<std::string> mbxSiteNames{};
   if (useMBXBackend)
   {
@@ -397,8 +398,34 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
       mbxSiteNames[s] = std::to_string(static_cast<std::size_t>(component.atoms[s].type));
     }
 
-    // Pre-build the host PME field mesh once on 'warmMBX' so copied worker engines inherit the plain-data mesh.
-    if (mbxOptions.hostField)
+    if (resolvedMode == EnergyBiasMode::MBXDirectPolarization && templateOffsets.size() == component.atoms.size())
+    {
+      std::array<double, 9> ucCell{}, ucInv{};
+      for (std::size_t i = 0; i < 3; ++i)
+      {
+        for (std::size_t j = 0; j < 3; ++j)
+        {
+          ucCell[3 * i + j] = unitCellBox.cell.mm[i][j];
+          ucInv[3 * i + j] = unitCellBox.inverseCell.mm[i][j];
+        }
+      }
+      std::vector<double> orientedOffsets;
+      orientedOffsets.reserve(orientations.size() * templateOffsets.size() * 3uz);
+      for (const double3x3& rot : orientations)
+      {
+        for (const double3& d : templateOffsets)
+        {
+          const double3 rd = rot * d;
+          orientedOffsets.insert(orientedOffsets.end(), {rd.x, rd.y, rd.z});
+        }
+      }
+      directProbe = MBXEngine::buildDirectPolarizationProbe(input.mbxSettings, mbxHost, ucCell, ucInv, component.name,
+                                                            mbxSiteNames, orientedOffsets, orientations.size(),
+                                                            input.mbxFlexibleWater);
+    }
+
+    // Pre-build the host PME field mesh once on 'warmMBX' when per-pose MBXEngine::energy calls are needed.
+    if (!directProbe.valid && mbxOptions.hostField)
     {
       MBXEngine::Configuration oneMol{};
       oneMol.runs.push_back({component.name, mbxSiteNames, 1uz});
@@ -441,10 +468,11 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
     EwaldStructureFactor localStoredEik = baseFrameworkEik;
     EwaldStructureFactor localTrialEik = baseFrameworkEik;
 
-    MBXEngine localMBX = warmMBX;
+    MBXEngine localMBX{};
     MBXEngine::Configuration localConfig{};
-    if (useMBXBackend)
+    if (useMBXBackend && !directProbe.valid)
     {
+      localMBX = warmMBX;
       localConfig.runs.push_back({component.name, mbxSiteNames, 1uz});
       localConfig.xyz.resize(3uz * templateAtoms.size(), 0.0);
     }
@@ -468,8 +496,9 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
       const double3 centerPos = unitCellBox.cell * fracCenter;
 
       logTerms.clear();
-      for (const double3x3& rot : orientations)
+      for (std::size_t orientIdx = 0; orientIdx < orientations.size(); ++orientIdx)
       {
+        const double3x3& rot = orientations[orientIdx];
         for (std::size_t k = 0; k < probe.size(); ++k)
         {
           probe[k].position = centerPos + rot * templateOffsets[k];
@@ -509,15 +538,23 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
 
         if (useMBXBackend)
         {
-          for (std::size_t k = 0; k < probe.size(); ++k)
+          double mbxKcal = 0.0;
+          if (directProbe.valid)
           {
-            localConfig.xyz[3uz * k] = probe[k].position.x;
-            localConfig.xyz[3uz * k + 1uz] = probe[k].position.y;
-            localConfig.xyz[3uz * k + 2uz] = probe[k].position.z;
+            mbxKcal = directProbe.evaluate(orientIdx, centerPos.x, centerPos.y, centerPos.z);
           }
-          const MBXEngine::Terms terms =
-              localMBX.energy(input.mbxSettings, mbxHost, input.mbxFrameworkPermanentEnergy, localConfig, mbxOptions);
-          const double mbxKcal = MBXEngine::retainedEnergy(terms, input.mbxFlexibleWater);
+          else
+          {
+            for (std::size_t k = 0; k < probe.size(); ++k)
+            {
+              localConfig.xyz[3uz * k] = probe[k].position.x;
+              localConfig.xyz[3uz * k + 1uz] = probe[k].position.y;
+              localConfig.xyz[3uz * k + 2uz] = probe[k].position.z;
+            }
+            const MBXEngine::Terms terms =
+                localMBX.energy(input.mbxSettings, mbxHost, input.mbxFrameworkPermanentEnergy, localConfig, mbxOptions);
+            mbxKcal = MBXEngine::retainedEnergy(terms, input.mbxFlexibleWater);
+          }
           if (!isFiniteDouble(mbxKcal)) continue;
           totalEnergy += mbxKcal * Units::KCalPerMolToEnergy;
         }
