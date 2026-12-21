@@ -187,12 +187,12 @@ TEST(forcefield_options, self_interactions_of_the_pseudo_atoms_equal_those_of_th
 
 namespace
 {
-ForceField angularForceField(std::string_view tail, bool requireShift = false)
+ForceField angularForceField(std::string_view tail, std::string_view extraFields = "")
 {
   TemporaryDirectory dir;
   auto input = forceFieldJson(std::format(R"("FrameworkMoleculeAngularMorse": {{"Terms": [{{"names": ["X", "CH4", "X"],
         "parameters": [120, 2, 2.4, 1, -0.5, 25, 3, 2.3, 4, 5{}]{}}}]}})",
-                                          tail, requireShift ? R"(, "AngleDependentR0": true)" : ""));
+                                          tail, extraFields));
   input.insert(input.find(R"("name": "CH4")"),
                R"("name": "X", "framework": true, "print_to_output": true,
                  "element": "Mg", "print_as": "Mg", "mass": 24.3, "charge": 0.0}, {)");
@@ -213,7 +213,28 @@ TEST(forcefield_options, angular_morse_switch_is_distinct_from_distance_shift)
   EXPECT_THROW(angularForceField(", -1"), std::runtime_error);
   EXPECT_THROW(angularForceField(", 5"), std::runtime_error);
   EXPECT_THROW(angularForceField(", 6"), std::runtime_error);
-  EXPECT_THROW(angularForceField(", 3.25", true), std::runtime_error);
+  EXPECT_THROW(angularForceField(", 3.25", R"(, "AngleDependentR0": true)"), std::runtime_error);
+}
+
+TEST(forcefield_options, angular_morse_combines_switch_and_shift_via_14_values_or_named_keys)
+{
+  const auto inline14 = angularForceField(", -0.06, -0.7, 0.08, 3.25");
+  const auto named = angularForceField("", R"(, "ShiftParameters": [-0.06, -0.7, 0.08], "SwitchOn": 3.25)");
+  const auto mixed13 = angularForceField(", -0.06, -0.7, 0.08", R"(, "SwitchOn": 3.25)");
+  const auto mixed11 = angularForceField(", 3.25", R"(, "ShiftParameters": [-0.06, -0.7, 0.08])");
+  ASSERT_EQ(inline14.orientationRows.size(), 1uz);
+  EXPECT_DOUBLE_EQ(inline14.orientationRows[0].switchOn, 3.25);
+  EXPECT_DOUBLE_EQ(inline14.orientationRows[0].p[10], -0.06);
+  EXPECT_DOUBLE_EQ(inline14.orientationRows[0].p[11], -0.7);
+  EXPECT_DOUBLE_EQ(inline14.orientationRows[0].p[12], 0.08);
+  EXPECT_EQ(named.orientationRows, inline14.orientationRows);
+  EXPECT_EQ(mixed13.orientationRows, inline14.orientationRows);
+  EXPECT_EQ(mixed11.orientationRows, inline14.orientationRows);
+  EXPECT_THROW(angularForceField(", 3.25", R"(, "SwitchOn": 3.25)"), std::runtime_error);
+  EXPECT_THROW(angularForceField(", -0.06, -0.7, 0.08", R"(, "ShiftParameters": [-0.06, -0.7, 0.08])"),
+               std::runtime_error);
+  EXPECT_THROW(angularForceField("", R"(, "SwitchOn": 6)"), std::runtime_error);
+  EXPECT_THROW(angularForceField("", R"(, "ShiftParameters": [-0.06, -0.7])"), std::runtime_error);
 }
 
 TEST(forcefield_options, angular_morse_switch_round_trip_preserves_legacy_layouts)
@@ -241,6 +262,7 @@ TEST(forcefield_options, angular_morse_switch_round_trip_preserves_legacy_layout
   roundTrip(angularForceField(""), 2);
   roundTrip(angularForceField(", -0.06, -0.7, 0.08"), 3);
   roundTrip(angularForceField(", 3.25"), 4);
+  roundTrip(angularForceField(", -0.06, -0.7, 0.08, 3.25"), 4);
 }
 
 TEST(forcefield_options, angular_morse_switch_energy_components_and_cartesian_derivatives)
