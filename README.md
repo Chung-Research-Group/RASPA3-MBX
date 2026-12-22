@@ -41,20 +41,32 @@
 
 ## Building
 
+CMake automatically fetches and compiles [MBX v1.4.0](https://github.com/paesanilab/MBX/releases/tag/v1.4.0) with the same compiler and C++ runtime during the build (or pass `-DMBX_ROOT=/path/to/mbx` to link an existing MBX installation).
+
+**macOS (Apple Silicon & Intel, Conda):**
+
+```bash
+git clone https://github.com/Chung-Research-Group/RASPA3-MBX.git
+cd RASPA3-MBX
+conda env create -f env-mbx-macos.yml
+conda activate raspa3-mbx
+cmake --preset raspa-mbx-macos
+cmake --build build-mbx-app --target raspa3 --parallel 4
+```
+
+**Linux (x86-64, Conda):**
+
 ```bash
 git clone https://github.com/Chung-Research-Group/RASPA3-MBX.git
 cd RASPA3-MBX
 conda env create -f env-mbx.yml
 conda activate raspa3-mbx
-
-# After installing MBX v1.4.0 into $CONDA_PREFIX (see INSTALLATION.md):
-export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-cmake --preset raspa-mbx -DMBX_ROOT="$CONDA_PREFIX"
+cmake --preset raspa-mbx
 cmake --build build-mbx-app --target raspa3 --parallel 4
 ```
 
-- **CPU build instructions:** [INSTALLATION.md](INSTALLATION.md#optional-mbx-support)
-- **CUDA GPU acceleration (`BUILD_MBX_GPU_PME=ON`):** [src/raspakit/mbx/gpu-pme/README.md](src/raspakit/mbx/gpu-pme/README.md) — validated on **NVIDIA RTX 4090, RTX 6000, A100, and H200** GPUs.
+- **macOS (Homebrew) & detailed CPU build options:** [INSTALLATION.md](INSTALLATION.md#optional-mbx-support)
+- **CUDA GPU acceleration (`BUILD_MBX_GPU_PME=ON`, Linux):** [src/raspakit/mbx/gpu-pme/README.md](src/raspakit/mbx/gpu-pme/README.md) — validated on **NVIDIA RTX 4090, RTX 6000, A100, and H200** GPUs.
 
 ## Examples
 
