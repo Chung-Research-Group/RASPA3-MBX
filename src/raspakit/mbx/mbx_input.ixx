@@ -42,6 +42,7 @@ export class MBXSystemInput : public MBXSystemOptions
   void parse(MBXInputJSON& value, const MBXRunDescription& run, const std::filesystem::path& inputDirectory);
   void configure(MBXInputJSON& value, System& current, const MBXRunDescription& run, bool hasExternalField,
                  CIFReader::UseChargesFrom useChargesFrom);
+  [[nodiscard]] double minimumImageCutOff() const;
 
   // the options of the run that are given with its system
   std::optional<bool> trackInductionFraction{};
@@ -68,4 +69,5 @@ export class MBXSystemInput : public MBXSystemOptions
   std::optional<bool> polarization{};
   std::optional<bool> mutualInduction{};
   std::size_t effectiveBlockLength{0};
+  bool hasFrameworkTopology{false};
 };

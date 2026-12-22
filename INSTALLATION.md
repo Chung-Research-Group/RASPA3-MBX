@@ -69,11 +69,15 @@ cmake --build build-mbx-app --target raspa3 --parallel 4
 > ```bash
 > (
 >   set -e
+>   raspa_src="$PWD"
 >   mbx_src=$(mktemp -d)
 >   git clone --depth 1 --branch v1.4.0 https://github.com/paesanilab/MBX.git "$mbx_src"
+>   python3 "$raspa_src/src/raspakit/mbx/gpu-pme/prepare.py" --without-device-hooks "$mbx_src"
 >   cd "$mbx_src"
 >   autoreconf -fi
 >   FFTW_HOME="$CONDA_PREFIX" CC="$CONDA_PREFIX/bin/clang" CXX="$CONDA_PREFIX/bin/clang++" \
+>     CPPFLAGS="-I$CONDA_PREFIX/include -Dfftw_cleanup=raspa_mbx_fftw_cleanup" \
+>     CXXFLAGS="-O2 -include algorithm" \
 >     LDFLAGS="-L$CONDA_PREFIX/lib" ./configure --prefix="$CONDA_PREFIX"
 >   make -j4
 >   make install
@@ -110,13 +114,16 @@ ninja -C build
 
 ### 2.4 Linux System Package Builds (Classical)
 
+> **Toolchain requirement:** These upstream Linux distribution presets require **CMake >= 4.3** and **Clang >= 20** with `libc++.modules.json` installed under `/usr/lib/x86_64-unknown-linux-gnu/libc++.modules.json` (for example from an upstream LLVM release archive and Kitware CMake). On standard Ubuntu 24.04 or Fedora 40 workstations without those upgrades, use the Conda recipe in Section 2.2 with `--preset raspa-classical` (or `--preset raspa-mbx`).
+
 #### Ubuntu 24.04
 
 ```bash
 sudo apt install -y git ca-certificates cmake ninja-build \
   llvm lld clang clang-tidy libc++-dev libc++abi-dev \
-  libomp-dev libclang-rt-dev libfftw3-dev python3 python3-dev \
-  liblapack64-dev libblas64-dev
+  libomp-dev libclang-rt-dev libunwind-dev zlib1g-dev \
+  ocl-icd-opencl-dev opencl-headers libfftw3-dev \
+  python3 python3-dev liblapack64-dev libblas64-dev
 
 git clone https://github.com/Chung-Research-Group/RASPA3-MBX.git
 cd RASPA3-MBX
@@ -128,8 +135,9 @@ ninja -C build
 
 ```bash
 sudo dnf install -y git llvm lld cmake clang clang-tools-extra ninja-build \
-  libomp-devel libcxx libcxx-devel libcxxabi libcxxabi-devel \
-  fftw-devel lapack64 blas64 python3 python3-devel
+  libomp-devel libcxx libcxx-devel libcxx-static libcxxabi libcxxabi-devel libcxxabi-static \
+  llvm-libunwind-static zlib-devel ocl-icd-devel opencl-headers \
+  fftw-devel lapack-devel blas-devel python3 python3-devel
 
 git clone https://github.com/Chung-Research-Group/RASPA3-MBX.git
 cd RASPA3-MBX

@@ -448,7 +448,7 @@ void MBXSystemInput::parse(MBXInputJSON& value, const MBXRunDescription& run, co
   {
     throw std::runtime_error("[Input reader]: 'MBXSettingsFile' must be a string path");
   }
-
+  hasFrameworkTopology = enabled && value.contains("MBXFrameworkTopology");
   if (enabled)
   {
 #ifndef BUILD_MBX
@@ -1140,4 +1140,20 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
     throw std::runtime_error(
         "UseMBX requires MonteCarlo, EnergyEvaluation, Minimization or single-box "
         "MonteCarloTransitionMatrix");
+}
+
+double MBXSystemInput::minimumImageCutOff() const
+{
+  if (!enabled) return 0.0;
+#ifdef BUILD_MBX
+  if (!settingsPath || settingsPath->empty()) return 0.0;
+  std::ifstream stream(*settingsPath, std::ios::binary);
+  const std::string content((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+  MBXEngine engine{};
+  double cutOff = engine.largestCutOff(content);
+  if (hasFrameworkTopology) cutOff = std::max(cutOff, 10.0);
+  return cutOff > 0.0 ? std::nextafter(cutOff, std::numeric_limits<double>::infinity()) : 0.0;
+#else
+  return 0.0;
+#endif
 }

@@ -9,7 +9,7 @@ For rigid guests, the Monte Carlo potential is
 ```text
 U = U_external_field + U_framework_guest_vdw + U_framework_tail
   + E_2B + E_3B + E_4B + E_dispersion
-  + (E_permanent − E_bare_framework_permanent) + E_induction .
+  + (E_permanent - E_bare_framework_permanent) + E_induction .
 ```
 
 RASPA evaluates the external potential and the short-range framework–guest pair and tail terms. MBX evaluates the many-body terms and electrostatics. The bare-framework reference removes the constant contribution of the fixed framework charges. The raw one-body term is reported separately. MBX energies in kcal/mol are converted to RASPA internal units before summation. See [site order, units and energy calls](mbx-maintenance.md).
@@ -40,7 +40,7 @@ The MBX systems are kept between evaluations: a move updates the coordinates of 
 | Single-point energies | `EnergyEvaluation` reads a rigid-guest coordinate snapshot and evaluates the energy. [Snapshot inputs](manual/restart.md#evaluating-the-energy-of-a-coordinate-snapshot) |
 | Nested Monte Carlo | Rigid pure fluids and mixtures in one bulk box or fixed framework. Fixed-composition bulk NPT uses separate full-energy volume trials. The [block acceptance rule](mbx-cbmc-block.md#acceptance-rule) restores the full induction energy. |
 
-The reported pressure tensor is the molecular virial of the sampled energy: the retained classical terms plus the gradients and virial of MBX. NPT volume moves use the imposed reservoir pressure and the recomputed full energy. Hybrid MC integrates the rigid molecules with the same gradients and accepts the trajectory on the full energy. Flexible-guest sampling, molecular dynamics, CFCMC, Gibbs and reaction moves fall outside the rigid-molecule interface.
+The reported pressure tensor is the molecular virial of the sampled energy: the retained classical terms plus the gradients and virial of MBX. NPT volume moves use the imposed reservoir pressure and the recomputed full energy. Hybrid MC integrates the rigid molecules with the same gradients and accepts the trajectory on the full energy. Separate opt-in modes cover flexible bulk MB-pol water (`MBXFlexibleWater`), live flexible frameworks via `HybridMC` (`docs/energy-bias-insertion.md`), and fixed-cell UFF host sampling (`docs/mbx-joint-hmc.md`), while general flexible-guest sampling, molecular dynamics, CFCMC, Gibbs and reaction moves fall outside the rigid-molecule interface.
 
 For Mg-MOF-74 Morse comparisons, check the tail correction in both force fields. The legacy fork omitted the Morse tail even when requested. Use the direct CPU pair calculation for Morse interactions. [Historical Morse audit](https://github.com/Chung-Research-Group/RASPA3-MBX/blob/fcf3d7a96044f471212f8b3191952b7d92ce362a/docs/mbx-upstream-sync.md#scientific-compatibility-warning)
 
@@ -60,7 +60,7 @@ For a manual merge, fetch the target and source first. From a checkout of the la
 
 ```sh
 git fetch upstream main
-python .github/scripts/sync_release.py merge-branch upstream/main lab-feature pr/lab-feature
+python3 .github/scripts/sync_release.py merge-branch upstream/main lab-feature pr/lab-feature
 git diff --exit-code upstream/main...pr/lab-feature -- README.md
 ```
 

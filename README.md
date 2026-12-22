@@ -104,6 +104,8 @@ David Dubbeldam, University of Amsterdam<br>
 Francesco Paesani, University of California, San Diego<br>
 Yongchul G. Chung, Pusan National University
 
+<a id="citation-and-credit"></a>
+
 ## Citing
 
 - **RASPA3–MBX:** Y. Chen, M. Hassan, E. F. Bull-Vulpe, Y. A. Ran, S. Saha, D. Dubbeldam, F. Paesani, and Y. G. Chung, _"Efficient Monte Carlo Sampling of Many-Body Molecular Interactions across Thermodynamic Ensembles"_ (manuscript in preparation)

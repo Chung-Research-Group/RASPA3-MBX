@@ -13,7 +13,7 @@
       "inherits": "mbx-common",
       "binaryDir": "${sourceDir}/build-mbx",
       "cacheVariables": {
-        "BUILD_CLI": true,
+        "BUILD_APP": true,
         "BUILD_TESTING": true,
         "BUILD_TESTING_MBX": true
       }

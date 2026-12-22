@@ -29,6 +29,8 @@ For a new system, keep the MBX potential, site order, sampling moves, and propos
 
 Enable the full scalar CUDA path with `MBX_GPU_ELECTROSTATICS=1`. For framework electrostatics also set `MBX_GPU_FRAMEWORK_FIELD=1`. Individual input flags override generated defaults, subject to the existing compatibility checks. Automatic selection leaves delayed acceptance, move probabilities, tolerances and energy logging under user control.
 
+<a id="rigid-co2-adsorption-with-polarization-disabled"></a>
+
 ### Rigid CO₂ adsorption with polarization disabled
 
 For a controlled comparison, start with the same built-in `co2` input and change only
@@ -125,7 +127,7 @@ A candidate must reproduce the Auto move sequence, draw counts, acceptance count
 
 The tuning report records the second-stage reference (`stage2_baseline`) and the two mean times used for `gain_vs_auto`. `molecular_da_tests` counts only the timed molecular tests. With `RASPA_MBX_TRACE_FLEX_TRIALS=1`, flexible trial diagnostics use the production evaluation path and omit pilot moves. The report records `production_flex_trial_trace`.
 
-Run `python tests/mbx_autotune_replay.py /path/to/raspa3 /path/to/prepared/input` on a CUDA host to compare the seeded Auto and AutoTune paths, including explicit false overrides and invalid control values.
+Run `python3 tests/mbx_autotune_replay.py /path/to/raspa3 /path/to/prepared/input` on a CUDA host to compare the seeded Auto and AutoTune paths, including explicit false overrides and invalid control values.
 
 ### Scope by system
 
@@ -255,7 +257,7 @@ Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]`
 | `MBXLocalMonomerEnergy` | `false` | Monte Carlo. Recompute the deformation energy of changed monomers and reuse the accepted coordinates for eligible delayed-acceptance trials. |
 | `MBXMinimizationGPUWaterTrimer` | `false` | In fixed-cell minimization of three isolated MB-pol waters, evaluate the three-body polynomial energy and its Cartesian gradient on CUDA. The remaining terms use native MBX. Set this option again to use CUDA when resuming a minimization. |
 | `MBXGPUFlexibleWaterPressureVirial` | `false` | Evaluate isotropic pressure from two GPU energy evaluations at fixed PME dimensions. An explicit electrostatic or dispersion grid, a strain that crosses a mesh or cutoff boundary, or a non-orthorhombic cell selects the native analytic molecular virial of the same Hamiltonian in the unstrained cell. Even with CPU trial energies, set `MBX_GPU_ELECTROSTATICS=1` (checked at startup) and use matching MBX and CUDA libraries with water electrostatics, dimer, trimer and dispersion support. Native MBX provides analytic forces and the pressure tensor. Rigid bulk MB-pol water Monte Carlo can also select this estimator with `MBXUseGPUPME`; its default remains the native analytic virial, and `MBXGPURigidWaterPressureVirial` takes precedence when both are set. Both strained energies use the local GPU cluster, trimer and dispersion route; with the CUDA trial backend they add only the per-call solver schedules (no graph capture, warm start, energy memo, ESP validation or pair, field and block caches), and each strained endpoint keeps a persistent engine between samples. Changing the option requires a coordinate restart. |
-| `MBXPolarization` | `true` | Set to `false` to omit both direct and mutual polarization in [rigid CO₂ adsorption](#rigid-co₂-adsorption-with-polarization-disabled). |
+| `MBXPolarization` | `true` | Set to `false` to omit both direct and mutual polarization in [rigid CO₂ adsorption](#rigid-co2-adsorption-with-polarization-disabled). |
 | `MBXMutualInduction` | `true` | Solve for mutually induced dipoles. Disabling this option selects a direct-polarization model. |
 | `MBXDelayedAcceptance` | `true` | Screen eligible molecular moves with the classical force field and apply the MBX correction to proposals that pass. |
 | `MBXVolumeDelayedAcceptance` | `false` | Isotropic volume moves use a direct MBX acceptance test by default. Enable both delayed-acceptance flags to screen them with the classical force field. |
@@ -333,7 +335,7 @@ These Boolean keys belong in `Systems[]`. They are off by default except for the
 
 `MBXGPUInductionNeighborPreconditioner`, `MBXGPUWaterCuFFTDx`, `MBXGPUWaterMixedGuess` and `MBXGPUWaterESPGuess` (as well as internal-deformation `MBXWaterOneBodyDA` and `MBXWaterCBMCSharedNeighbors`) require flexible bulk MB-pol water in Monte Carlo with GPU molecular PCG and are rejected for rigid water. Choose at most one initial estimate. Both estimates retain the final PME residual check. The full `MBXGPUWaterESP` operator excludes both predictors and cuFFTDx. FP32 defect correction excludes conditional graphs and the neighbor preconditioner.
 
-A checkpoint with an unfinished block saves the reference and numerical settings for that proposal. Use the updated executable to read it. Rebuild the CUDA companion library alongside the executable. For a flexible-water replay, run `python tests/mbx-tests/verify_water_extensions.py /path/to/raspa3 NEW_RESULT_DIR`. To check block acceptance and restart behavior, run `python tests/mbx-tests/verify_classical_block.py /path/to/raspa3 --output NEW_RESULT_DIR` with or without `--gpu`.
+A checkpoint with an unfinished block saves the reference and numerical settings for that proposal. Use the updated executable to read it. Rebuild the CUDA companion library alongside the executable. For a flexible-water replay, run `python3 tests/mbx-tests/verify_water_extensions.py /path/to/raspa3 NEW_RESULT_DIR`. To check block acceptance and restart behavior, run `python3 tests/mbx-tests/verify_classical_block.py /path/to/raspa3 --output NEW_RESULT_DIR` with or without `--gpu`.
 
 ## PME parameters
 
@@ -372,4 +374,4 @@ Set `RASPA_MBX_CACHE_STATS=1` for energy, cache-hit and fallback counters, `MBX_
 
 ## Build options
 
-`BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` and `BUILD_TESTING_MBX` default to `OFF`. Enable `BUILD_MBX` for MBX support and `BUILD_MBX_GPU_PME` for the CUDA PME extension. The Linux x86-64 `raspa-mbx` preset selects an installed MBX library. [Installation and library selection](../INSTALLATION.md#optional-mbx-support)
+`BUILD_MBX`, `BUILD_MBX_GPU_PME`, `RASPA_USE_SYSTEM_MBX` and `BUILD_TESTING_MBX` default to `OFF`. Enable `BUILD_MBX` for MBX support and `BUILD_MBX_GPU_PME` for the CUDA PME extension. The `raspa-mbx`, `raspa-mbx-macos` and `raspa-mbx-homebrew` presets fetch and compile MBX v1.4.0 automatically; pass `-DMBX_ROOT=/path/to/mbx` or `-DRASPA_USE_SYSTEM_MBX=ON` to select a pre-installed MBX library instead. [Installation and library selection](../INSTALLATION.md#optional-mbx-support)

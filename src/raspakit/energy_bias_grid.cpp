@@ -430,14 +430,51 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
       MBXEngine::Configuration oneMol{};
       oneMol.runs.push_back({component.name, mbxSiteNames, 1uz});
       oneMol.xyz.resize(3uz * component.atoms.size(), 0.0);
-      for (std::size_t s = 0; s < component.atoms.size(); ++s)
+      std::vector<Atom> warmAtoms(templateAtoms);
+      bool warmed = false;
+      for (std::size_t ix = 0; ix < 4uz && !warmed; ++ix)
       {
-        const double3 p = unitCellBox.cell * double3(0.5, 0.5, 0.5) + templateOffsets[s];
-        oneMol.xyz[3uz * s] = p.x;
-        oneMol.xyz[3uz * s + 1uz] = p.y;
-        oneMol.xyz[3uz * s + 2uz] = p.z;
+        for (std::size_t iy = 0; iy < 4uz && !warmed; ++iy)
+        {
+          for (std::size_t iz = 0; iz < 4uz && !warmed; ++iz)
+          {
+            const double3 fracCenter =
+                (ix == 0 && iy == 0 && iz == 0)
+                    ? double3(0.5, 0.5, 0.5)
+                    : double3((static_cast<double>(ix) + 0.375) * 0.25, (static_cast<double>(iy) + 0.375) * 0.25,
+                              (static_cast<double>(iz) + 0.375) * 0.25);
+            const double3 center = unitCellBox.cell * fracCenter;
+            for (std::size_t s = 0; s < warmAtoms.size(); ++s)
+            {
+              warmAtoms[s].position = center + templateOffsets[s];
+            }
+            const std::optional<RunningEnergy> screen =
+                input.frameworkCellList
+                    ? Interactions::computeFrameworkMoleculeEnergyDifference(
+                          vdwOnlyFF, input.superCellBox, activeGrids, std::optional<Framework>(input.framework),
+                          *input.frameworkCellList, input.frameworkAtoms, warmAtoms, {})
+                    : Interactions::computeFrameworkMoleculeEnergyDifference(vdwOnlyFF, input.superCellBox, activeGrids,
+                                                                             std::optional<Framework>(input.framework),
+                                                                             input.frameworkAtoms, warmAtoms, {});
+            if (!screen.has_value()) continue;
+            for (std::size_t s = 0; s < component.atoms.size(); ++s)
+            {
+              const double3 p = center + templateOffsets[s];
+              oneMol.xyz[3uz * s] = p.x;
+              oneMol.xyz[3uz * s + 1uz] = p.y;
+              oneMol.xyz[3uz * s + 2uz] = p.z;
+            }
+            try
+            {
+              (void)warmMBX.energy(input.mbxSettings, mbxHost, input.mbxFrameworkPermanentEnergy, oneMol, mbxOptions);
+              warmed = true;
+            }
+            catch (const std::exception&)
+            {
+            }
+          }
+        }
       }
-      (void)warmMBX.energy(input.mbxSettings, mbxHost, input.mbxFrameworkPermanentEnergy, oneMol, mbxOptions);
     }
   }
 
@@ -551,9 +588,16 @@ void EnergyBiasGrid::build(std::ostream& stream, const BuildInput& input)
               localConfig.xyz[3uz * k + 1uz] = probe[k].position.y;
               localConfig.xyz[3uz * k + 2uz] = probe[k].position.z;
             }
-            const MBXEngine::Terms terms =
-                localMBX.energy(input.mbxSettings, mbxHost, input.mbxFrameworkPermanentEnergy, localConfig, mbxOptions);
-            mbxKcal = MBXEngine::retainedEnergy(terms, input.mbxFlexibleWater);
+            try
+            {
+              const MBXEngine::Terms terms = localMBX.energy(
+                  input.mbxSettings, mbxHost, input.mbxFrameworkPermanentEnergy, localConfig, mbxOptions);
+              mbxKcal = MBXEngine::retainedEnergy(terms, input.mbxFlexibleWater);
+            }
+            catch (const std::exception&)
+            {
+              continue;
+            }
           }
           if (!isFiniteDouble(mbxKcal)) continue;
           totalEnergy += mbxKcal * Units::KCalPerMolToEnergy;

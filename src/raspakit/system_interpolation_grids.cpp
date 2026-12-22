@@ -933,25 +933,26 @@ void System::createEnergyBiasGrids(std::ostream& stream, bool verbose)
     if (components[compId].atoms.empty()) continue;
 
     EnergyBiasGrid grid{};
-    grid.build(stream, EnergyBiasGrid::BuildInput{.hasExternalField = hasExternalField,
-                                                  .forceField = forceField,
-                                                  .superCellBox = simulationBox,
-                                                  .framework = framework.value(),
-                                                  .frameworkAtoms = fwAtoms,
-                                                  .frameworkCellList = activeFwCellList,
-                                                  .interpolationGrids = interpolationGrids,
-                                                  .externalFieldInterpolationGrid = externalFieldInterpolationGrid,
-                                                  .allComponents = components,
-                                                  .componentId = compId,
-                                                  .netChargeFramework = netChargeFramework,
-                                                  .beta = beta,
-                                                  .usesMBX = usesMBX(),
-                                                  .mbxFlexibleWater = mbx.flexibleWater,
-                                                  .mbxSettings = mbx.settings,
-                                                  .mbxFrameworkPermanentEnergy = mbx.frameworkPermanentEnergy,
-                                                  .settings = energyBiasSettings,
-                                                  .hasDynamicFramework = static_cast<bool>(uffHost),
-                                                  .verbose = verbose});
+    grid.build(stream, EnergyBiasGrid::BuildInput{
+                           .hasExternalField = hasExternalField,
+                           .forceField = forceField,
+                           .superCellBox = simulationBox,
+                           .framework = framework.value(),
+                           .frameworkAtoms = fwAtoms,
+                           .frameworkCellList = activeFwCellList,
+                           .interpolationGrids = interpolationGrids,
+                           .externalFieldInterpolationGrid = externalFieldInterpolationGrid,
+                           .allComponents = components,
+                           .componentId = compId,
+                           .netChargeFramework = netChargeFramework,
+                           .beta = beta,
+                           .usesMBX = usesMBX(),
+                           .mbxFlexibleWater = mbx.flexibleWater,
+                           .mbxSettings = mbx.settings,
+                           .mbxFrameworkPermanentEnergy = mbx.frameworkPermanentEnergy,
+                           .settings = energyBiasSettings,
+                           .hasDynamicFramework = static_cast<bool>(uffHost) || framework->hasMobileAtoms(),
+                           .verbose = verbose});
     energyBiasGrids[compId] = std::move(grid);
   }
 

@@ -10,6 +10,9 @@ Configure energy biasing in `Systems[]` (with optional per-species overrides in 
 
 ```json
 {
+  "SimulationType": "MonteCarlo",
+  "NumberOfProductionCycles": 1000,
+  "ForceField": ".",
   "Systems": [
     {
       "Type": "Framework",
@@ -17,6 +20,7 @@ Configure energy biasing in `Systems[]` (with optional per-species overrides in 
       "FrameworkDefinition": "framework",
       "FrameworkType": "Flexible",
       "NumberOfUnitCells": [1, 1, 1],
+      "UseChargesFrom": "PseudoAtoms",
       "ExternalTemperature": 298.0,
       "ExternalPressure": 10000.0,
       "ChargeMethod": "Ewald",
@@ -35,11 +39,13 @@ Configure energy biasing in `Systems[]` (with optional per-species overrides in 
     {
       "Name": "co2",
       "MoleculeDefinition": ".",
+      "FugacityCoefficient": 1.0,
       "UseEnergyBias": true,
       "TranslationProbability": 1.0,
       "RotationProbability": 1.0,
       "SwapProbability": 4.0,
-      "ReinsertionProbability": 1.0
+      "ReinsertionProbability": 1.0,
+      "CreateNumberOfMolecules": 0
     }
   ]
 }

@@ -55,7 +55,7 @@ Each HMC proposal draws Gaussian momenta. A reversible velocity Verlet guide mov
 
 The host–guest CUDA endpoint supports unshifted 10 Å Lennard-Jones and Morse interactions at full coupling. Unsupported interactions and ambiguous cutoff cases use CPU evaluation. `MBXFrameworkVerify` enables repeated energy replay tests and writes `uff-perf.csv` in HMC mode. `uff-hmc.csv` records every joint proposal. Local host MC writes `uff-host.csv`. The host frames in `uff-host.xyz` precede each associated guest sweep. The guest restart alone cannot reproduce a moving host.
 
-For a short paired replay, enable `PrintEnergyTerms`, `MBXPerformanceSummary` and `MBXWriteProductionFrames`. Use the same seed, loaded coordinates and force field in two fresh run directories. Only vary the seven HMC switches. Run `python tests/mbx-tests/verify_joint_hmc.py BASE CANDIDATE` to check decisions, energies and saved coordinates. Agreement on one replay tests implementation consistency. It does not establish thermodynamic convergence.
+For a short paired replay, enable `PrintEnergyTerms`, `MBXPerformanceSummary` and `MBXWriteProductionFrames`. Use the same seed, loaded coordinates and force field in two fresh run directories. Only vary the seven HMC switches. Run `python3 tests/mbx-tests/verify_joint_hmc.py BASE CANDIDATE` to check decisions, energies and saved coordinates. Agreement on one replay tests implementation consistency. It does not establish thermodynamic convergence.
 
 ## Angular Morse cutoffs
 
@@ -177,15 +177,15 @@ checkpoint. Preserve an earlier Mg-prefixed CSV separately and start a new
 output segment when upgrading.
 
 For a short Final FF replay use `MBXWriteProductionFrames`, then run
-`python tests/mbx-tests/verify_host_guest_terms.py CANDIDATE --reference BASE`.
-This NumPy check independently evaluates the nine terms on synchronized
+`python3 tests/mbx-tests/verify_host_guest_terms.py CANDIDATE --reference BASE`
+(requires `numpy`). This NumPy check independently evaluates the nine terms on synchronized
 host and guest frames for the hexagonal P1 fixture. The reference must have
 the same input, seed and accepted-move logging.
 
 For an independent field test use a fixed host and converged mutual induction.
 Run three otherwise identical cases scaling all framework CIF charges by
 0.9999, 1 and 1.0001. Run
-`python tests/mbx-tests/verify_host_guest_terms.py MID --charge-scan MINUS PLUS`.
+`python3 tests/mbx-tests/verify_host_guest_terms.py MID --charge-scan MINUS PLUS`.
 At matched nonempty coordinates the derivative of the permanent energy with
 respect to that scale is `Eperm_hg`. Half the induction derivative gives
 `Eind_host_field` because the linear dipole response is stationary at the

@@ -27,7 +27,7 @@ RASPA3_EXECUTABLE=/absolute/path/to/raspa3 ./run-example.sh 5_water_npt
 | Directory | System & Ensemble | Key Features |
 | --- | --- | --- |
 | [`6_gcmc_co2_mg_mof74/`](6_gcmc_co2_mg_mof74/) | $\mathrm{CO_2}$ in Mg-MOF-74 (`GCMC`) | CBMC insertion/deletion/reinsertion with fitted open-metal-site LJ parameters (includes `simulation.production.json`) |
-| [`7_gcmc_co2_irmof1/`](7_gcmc_co2_irmof1/) | $\mathrm{CO_2}$ in IRMOF-1 (`GCMC`) | Generic UFF (`force_field.json`) or DREIDING (`force_field.dreiding.json`) framework–guest parameters |
+| [`7_gcmc_co2_irmof1/`](7_gcmc_co2_irmof1/) | $\mathrm{CO_2}$ in IRMOF-1 (`GCMC`) | Generic UFF (`force_field.json`) or DREIDING (`force_field.dreiding.json`) parameters; also includes flexible-framework `HybridMC` + energy-biased insertion (`simulation_flexible_energy_bias.json`) |
 | [`4_gcmc_co2_adsorption/`](4_gcmc_co2_adsorption/) | $\mathrm{CO_2}$ in all-silica MFI (`GCMC`) | Conventional insertion and deletion with cached rigid-framework fields |
 | [`2_widom_zero_loading_qst/`](2_widom_zero_loading_qst/) | $\mathrm{CO_2}$ in MFI (`Widom`) | Zero-loading isosteric heat of adsorption ($Q_{\mathrm{st}}^0$) |
 
@@ -69,8 +69,8 @@ Requires the [CUDA GPU-PME / ESP companion build](../../src/raspakit/mbx/gpu-pme
 
 MBX adsorption simulations (CPU and CUDA) are not restricted to the example frameworks above. Any porous crystal CIF (e.g., from the CoRE MOF Database or IZA zeolites) works when four conditions are met:
 
-1. **Rigid framework (any crystal system):** Orthorhombic, monoclinic, hexagonal, and general **triclinic** cells are supported by both CPU and CUDA adsorption kernels (RASPA3 automatically aligns CIF lattice vectors into the required upper-triangular orientation). Flexible frameworks are not supported.
-2. **Minimum-image supercell ($h_k > 2 r_c$):** Every perpendicular cell width must exceed twice the real-space cutoff. Set `"NumberOfUnitCells": "auto"` (with numeric cutoffs in `force_field.json` at least as large as MBX's `realspace_cutoff`, e.g., `12.0` Å $\ge$ `9.0` Å) or specify `[nx, ny, nz]` explicitly.
+1. **Framework geometry (any crystal system):** Orthorhombic, monoclinic, hexagonal, and general **triclinic** cells are supported by both CPU and CUDA adsorption kernels (RASPA3 automatically aligns CIF lattice vectors into the required upper-triangular orientation). Cached-field and CUDA framework-field kernels require a rigid framework, whereas CPU MBX also supports live flexible frameworks via `"FrameworkType": "Flexible"` and `HybridMC` (see [`docs/energy-bias-insertion.md`](../../docs/energy-bias-insertion.md)) or fixed-cell UFF host sampling (`MBXFrameworkTopology`).
+2. **Minimum-image supercell ($h_k > 2 r_c$):** Every perpendicular cell width must exceed twice the largest active real-space / many-body cutoff. Set `"NumberOfUnitCells": "auto"` (which automatically checks both `force_field.json` and `mbx.json` cutoffs) or specify `[nx, ny, nz]` explicitly.
 3. **Host–guest & screening `force_field.json`:** MBX evaluates guest–guest many-body interactions, permanent electrostatics, and mutual induction, while `force_field.json` (`Lennard-Jones` or `Morse`) supplies framework–guest vdW interactions and classical CBMC / delayed-acceptance screening. Use generic UFF/DREIDING rules (template: [`7_gcmc_co2_irmof1/`](7_gcmc_co2_irmof1/)) or fitted parameters (template: [`6_gcmc_co2_mg_mof74/`](6_gcmc_co2_mg_mof74/)).
 4. **Framework partial charges:** Provide atomic charges in the CIF (`"UseChargesFrom": "CIF_File"`) or in `force_field.json` (`"UseChargesFrom": "PseudoAtoms"`), with `"ChargeMethod": "Ewald"`.
 
