@@ -1394,9 +1394,9 @@ reported separately at the end of the simulation.
 ### Simulation duration <a name="simulation-duration"></a>
 
 -   `"NumberOfProductionCycles" : integer` or `"auto"`\
-    `"ReweightedHistogram"` accepts `"auto"` for precision-based stopping
-    with `"WHAMTargetRelativeError"` and `"WHAMMaximumProductionCycles"`.
-    `"ParallelTMMC"` has separate automatic production controls.
+    `"ReweightedHistogram"` and `"ParallelTMMC"` accept `"auto"` for
+    precision-based stopping. Choose loading, BET area, or both with the
+    corresponding `WHAM` or `TMMC` targets below.
 
     The number of cycles in the production run. For Monte Carlo a cycle consists
     of $N$ steps, where $N$ is the number of molecules with a minimum of 20. On
@@ -1594,12 +1594,16 @@ reported separately at the end of the simulation.
     The default is `"Stable"`. An explicit `"FugacityCoefficient"` takes
     precedence. For a pure probe a value of `1.0` makes fugacity equal to pressure.
 
--   `"WHAMTargetRelativeError" : floating-point-number`\
-    Requires `"NumberOfProductionCycles": "auto"`. The default is `0.01`.
-    At every requested point the jackknife loading error must be at most the
-    target times the larger of the mean loading and one molecule per simulation
-    box. BET also requires the relative jackknife error of the fixed-window
-    area to meet the target. Two consecutive checks must pass.
+-   `"WHAMTargetRelativeLoadingError" : number` and
+    `"WHAMTargetRelativeBETAreaError" : number`\
+    Precision targets for automatic `ReweightedHistogram` production.
+    Each is a fraction strictly between zero and one. Omitting both selects
+    1% loading precision. Supplying only the BET target disables loading-based
+    stopping. Supplying both requires both. Every enabled target must pass
+    twice in succession. The BET area must also change by at most its
+    target fraction between checks. BET stopping requires `ComputeBET`,
+    a framework and reweighting at the first sampled temperature.
+    Multiple temperatures require a loading target.
 
 -   `"WHAMMaximumProductionCycles" : integer`\
     Caps automatic WHAM production at `100000` cycles by default. Checks are
@@ -1669,6 +1673,16 @@ reported separately at the end of the simulation.
 -   `"TMMCMinimumWalkersPerWindow" : integer`\
     The minimum number of independent walkers in each window. Default is `1`.
 
+-   `"TMMCTargetRelativeLoadingError" : number` and
+    `"TMMCTargetRelativeBETAreaError" : number`\
+    Precision targets for automatic `ParallelTMMC` production. Supply
+    fractions strictly between zero and one. Omitting both selects a 1%
+    loading target. Supplying only the BET target disables loading-based
+    stopping. Supplying both requires both. BET stopping requires
+    `ComputeBET`, a framework and two successive precise, stable fits
+    at the first temperature. Multiple temperatures require a loading
+    target. See [Parallel TMMC](\ref driver_parallel_tmmc).
+
 -   `"TMMCNumberOfWalkers" : integer`\
     Total primary walker budget for automatic windows. Supply a positive
     multiple of the temperature count times `"TMMCMinimumWalkersPerWindow"`.
@@ -1702,12 +1716,14 @@ reported separately at the end of the simulation.
     or a CFCMC or CB/CFCMC chain with at least two lambda bins.
     Each chain link gets its own reference. This can change the bias,
     crossing tests and trajectory.
-    The production comparison has a separate switch.
+    The production estimator has a separate switch.
 
 -   `"TMMCLocalFugacity" : boolean`\
-    Enable a second production estimator for the same swap types in
-    `ParallelTMMC`. The default is `false`. Both estimates use the same
-    trajectories. Only the original estimator controls convergence.
+    Use local reference weights for automatic production checks, reweighted
+    isotherms and BET fits in `ParallelTMMC`. The default is `false` and uses
+    the global reference. When enabled, the driver also reports a paired
+    global estimate from the same proposals. The supported swap types are
+    the same as for local refinement.
     See [Parallel TMMC](\ref driver_parallel_tmmc) for the comparison output.
 
 -   `"TMMCEOSRoot"` accepts `"Stable"` (default) or `"Vapor"` in ParallelTMMC.

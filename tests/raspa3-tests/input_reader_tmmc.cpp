@@ -20,6 +20,10 @@ import json;
 import thermobarostat;
 import units;
 import parallel_tempering;
+import parallel_tmmc;
+import reweighted_histogram;
+import double3;
+import archive;
 import parallel_tempering_molecular_dynamics;
 
 namespace
@@ -918,7 +922,7 @@ TEST(INPUT_READER, wham_tolerance_defaults_and_accepts_override)
   input["NumberOfEquilibrationCycles"] = "auto";
   input["NumberOfProductionCycles"] = "auto";
   input["WHAMMaximumProductionCycles"] = 40000;
-  input["WHAMTargetRelativeError"] = 0.02;
+  input["WHAMTargetRelativeLoadingError"] = 0.02;
   input["WHAMAdaptivePressureLadder"] = false;
   input["WHAMOptimizeLambda"] = false;
   input["WHAMEOSRoot"] = "Vapor";
@@ -928,7 +932,7 @@ TEST(INPUT_READER, wham_tolerance_defaults_and_accepts_override)
   EXPECT_TRUE(reader.automaticEquilibration);
   EXPECT_TRUE(reader.wham.automaticProduction);
   EXPECT_EQ(reader.numberOfProductionCycles, 40000uz);
-  EXPECT_DOUBLE_EQ(reader.wham.targetRelativeError, 0.02);
+  EXPECT_DOUBLE_EQ(reader.wham.targetRelativeLoadingError.value(), 0.02);
   EXPECT_EQ(reader.wham.threads, 2uz);
   EXPECT_TRUE(reader.wham.vaporRoot);
   EXPECT_FALSE(reader.wham.optimizeLambda);
@@ -2219,6 +2223,181 @@ TEST(INPUT_READER, the_polarizability_of_a_pseudo_atom_is_read_under_its_own_nam
   EXPECT_TRUE(status.dump().contains("polarizability"));
 }
 
+TEST(INPUT_READER_TMMC, automatic_production_targets)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = readParallelTMMCExample();
+  input["NumberOfProductionCycles"] = "auto";
+  input["ReweightingPressureRange"] = {1.0, 40000.0};
+  setBETProbeProperties(input["Components"][0]);
+  auto read = [&](const auto& data)
+  {
+    TemporaryInput file(data, "targets", workspace.path());
+    return InputReader(file.path().filename().string());
+  };
+  EXPECT_DOUBLE_EQ(read(input).tmmcTargetRelativeLoadingError.value(), 0.01);
+  input["TMMCTargetRelativeBETAreaError"] = 0.01;
+  EXPECT_THROW(read(input), std::runtime_error);
+  input["ComputeBET"] = true;
+  auto bet = read(input);
+  EXPECT_FALSE(bet.tmmcTargetRelativeLoadingError);
+  EXPECT_DOUBLE_EQ(bet.tmmcTargetRelativeBETAreaError.value(), 0.01);
+  for (const auto& value : nlohmann::json::array({-0.1, 0, 1, 1.1, true, "0.01", nullptr}))
+  {
+    auto bad = input;
+    bad["TMMCTargetRelativeBETAreaError"] = value;
+    EXPECT_THROW(read(bad), std::runtime_error);
+  }
+  auto fixed = input;
+  fixed["NumberOfProductionCycles"] = 10000;
+  EXPECT_THROW(read(fixed), std::runtime_error);
+  input["TMMCMaximumProductionCycles"] = 2uz * bet.numberOfBlocks - 1uz;
+  EXPECT_THROW(read(input), std::runtime_error);
+  input["TMMCMaximumProductionCycles"] = 2uz * bet.numberOfBlocks;
+  input["Systems"][0].erase("ExternalTemperature");
+  input["Systems"][0]["ExternalTemperatures"] = {111.58, 120.0};
+  EXPECT_THROW(read(input), std::runtime_error);
+  input["TMMCTargetRelativeLoadingError"] = 0.05;
+  auto both = read(input);
+  EXPECT_DOUBLE_EQ(both.tmmcTargetRelativeLoadingError.value(), 0.05);
+  EXPECT_DOUBLE_EQ(both.tmmcTargetRelativeBETAreaError.value(), 0.01);
+}
+
+static nlohmann::json betStoppingInput()
+{
+  auto input = readParallelTMMCExample();
+  input["NumberOfProductionCycles"] = "auto";
+  input["TMMCTargetRelativeBETAreaError"] = 0.01;
+  input["ComputeBET"] = true;
+  input["ReweightingPressureRange"] = {1.0, 40000.0};
+  input["ReweightingNumberOfPressures"] = 101;
+  input["Systems"][0]["ExternalPressure"] = 101325.0;
+  input["Systems"][0]["MacroStateMaximumNumberOfMolecules"] = 32;
+  input["NumberOfWindows"] = 1;
+  input["Components"][0]["FugacityCoefficient"] = 1.0;
+  setBETProbeProperties(input["Components"][0]);
+  return input;
+}
+
+TEST(PARALLEL_TMMC_BET, precise_first_fit_keeps_sampling_until_confirmed_across_restart)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = betStoppingInput();
+  TemporaryInput file(input, "confirmation", workspace.path());
+  InputReader reader(file.path().filename().string());
+  ParallelTMMC driver(reader);
+  driver.setup();
+  driver.productionTravel.resize(1);
+  driver.productionTravel[0].crossings = driver.requiredWindowCrossings;
+  auto& rows = driver.systems[0].tmmc.cmatrix;
+  driver.productionStartCollectionMatrices.push_back(rows);
+  // Z = 1 + C (x + x^2 + ...), C = 100. Identical blocks leave no
+  // individual contribution above threshold to trigger the second check.
+  auto batch = [&](ParallelTMMC& run)
+  {
+    auto& matrix = run.systems[0].tmmc.cmatrix;
+    for (std::size_t b = 0; b < run.numberOfBlocks; ++b)
+    {
+      for (std::size_t n = 0; n < matrix.size(); ++n) matrix[n] += n ? double3(1, 198, 1) : double3(0, 100, 100);
+      run.blockCollectionMatrices[0].push_back(matrix);
+    }
+  };
+  batch(driver);
+  EXPECT_FALSE(driver.checkProduction(10000));
+  const auto& first = driver.outputJson["output"]["tmmc"]["productionChecks"][0];
+  ASSERT_EQ(first.at("betConsecutivePasses"), 1) << first.dump();
+  EXPECT_TRUE(first.at("betErrorIncrements").empty());
+  EXPECT_TRUE(first.at("loadingConverged").is_null());
+  EXPECT_EQ(driver.activeWalkers, std::vector<std::size_t>{1});
+  {
+    std::ofstream out("checkpoint.bin", std::ios::binary);
+    Archive<std::ofstream> archive(out);
+    archive << driver;
+  }
+  InputReader second(file.path().filename().string());
+  ParallelTMMC resumed(second);
+  resumed.targetRelativeBETAreaError.reset();
+  resumed.targetRelativeLoadingError = 0.1;
+  {
+    std::ifstream in("checkpoint.bin", std::ios::binary);
+    Archive<std::ifstream> archive(in);
+    archive >> resumed;
+  }
+  EXPECT_FALSE(resumed.targetRelativeLoadingError);
+  ASSERT_EQ(resumed.targetRelativeBETAreaError, 0.01);
+  batch(resumed);
+  EXPECT_TRUE(resumed.checkProduction(20000));
+  auto& history = resumed.outputJson["output"]["tmmc"]["productionCheckHistory"][0];
+  ASSERT_EQ(history.size(), 2uz);
+  EXPECT_EQ(history.back()["betConsecutivePasses"], 2);
+  EXPECT_EQ(history.back()["betConverged"], true);
+  history.back()["estimator"] = "local";
+  batch(resumed);
+  EXPECT_FALSE(resumed.checkProduction(30000));
+  EXPECT_EQ(history.back()["betConsecutivePasses"], 1);
+  EXPECT_TRUE(history.back()["betRelativeChange"].is_null());
+  history.back()["betArea"] = 2.0 * first.at("betArea").get<double>();
+  batch(resumed);
+  EXPECT_FALSE(resumed.checkProduction(40000));
+  EXPECT_EQ(history.back()["betConsecutivePasses"], 1);
+  EXPECT_NEAR(history.back()["betRelativeChange"].get<double>(), 0.5, 1e-10);
+  resumed.reweightingNumberOfPressures = 2;
+  EXPECT_FALSE(resumed.checkProduction(50000));
+  EXPECT_EQ(history.back()["betValid"], false);
+  EXPECT_EQ(history.back()["betConsecutivePasses"], 0);
+}
+
+// Changing just C changes the dilute loading but leaves the fitted monolayer
+// capacity unchanged. The two precision criteria should disagree.
+TEST(PARALLEL_TMMC_BET, combined_targets_keep_sampling_for_dilute_loading)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = betStoppingInput();
+  input["TMMCTargetRelativeLoadingError"] = 0.05;
+  TemporaryInput file(input, "combined", workspace.path());
+  InputReader reader(file.path().filename().string());
+  ParallelTMMC driver(reader);
+  driver.setup();
+  driver.productionTravel.resize(1);
+  driver.productionTravel[0].crossings = driver.requiredWindowCrossings;
+  auto& rows = driver.systems[0].tmmc.cmatrix;
+  driver.productionStartCollectionMatrices.push_back(rows);
+  auto collect = [&](double variation)
+  {
+    for (std::size_t b = 0; b < driver.numberOfBlocks; ++b)
+    {
+      const double c = b == 0 ? 120.0 : b + 1uz == driver.numberOfBlocks ? 80.0 : 100.0;
+      rows[0] += double3(0, 200 - c, c);
+      for (std::size_t n = 1; n < rows.size(); ++n) rows[n] += double3(1, 198, 1);
+      if (b == 0) rows[1] += double3(0, -variation, variation);
+      driver.blockCollectionMatrices[0].push_back(rows);
+    }
+  };
+  collect(0.0);
+  EXPECT_FALSE(driver.checkProduction(10000));
+  collect(0.0);
+  EXPECT_FALSE(driver.checkProduction(20000));
+  const auto& check = driver.outputJson["output"]["tmmc"]["productionChecks"][0];
+  EXPECT_EQ(check.at("betConverged"), true) << check.dump();
+  EXPECT_EQ(check.at("loadingConverged"), false);
+  EXPECT_GT(check.at("maxRelativeLoadingError").get<double>(), 0.05);
+  driver.targetRelativeLoadingError.reset();
+  collect(0.0);
+  EXPECT_TRUE(driver.checkProduction(30000));
+  EXPECT_GT(check.at("maxRelativeLoadingError").get<double>(), 0.05);
+  // A noisy second increment changes the area itself and should be targeted.
+  collect(1.0);
+  std::array<double, 1> priority{};
+  EXPECT_FALSE(driver.checkProduction(40000, priority));
+  EXPECT_EQ(check.at("betConsecutivePasses"), 0) << check.dump();
+  EXPECT_GT(check.at("betRelativeAreaError").get<double>(), 0.01);
+  EXPECT_EQ(check.at("dominantBETIncrement").at("N"), 1);
+  EXPECT_GT(priority[0], 0.0);
+}
+
 TEST(INPUT_READER_TMMC, parallel_adaptive_controls_and_decoupled_cbmc)
 {
   TemporaryDirectory workspace = makeTmmcWorkspace();
@@ -2356,7 +2535,7 @@ TEST(INPUT_READER_TMMC, parallel_adaptive_controls_and_decoupled_cbmc)
   EXPECT_EQ(reader.tmmcSwapEvery, 50uz);
   EXPECT_TRUE(reader.tmmcAutomaticProduction);
   EXPECT_EQ(reader.numberOfProductionCycles, 30000uz);
-  EXPECT_DOUBLE_EQ(reader.tmmcTargetRelativeLoadingError, 0.02);
+  EXPECT_DOUBLE_EQ(reader.tmmcTargetRelativeLoadingError.value(), 0.02);
   for (const char* key : {"TMMCMinimumWalkersPerWindow", "TMMCMaximumProductionCycles", "TMMCTargetRelativeLoadingError"})
   {
     auto bad = input;
@@ -2365,6 +2544,178 @@ TEST(INPUT_READER_TMMC, parallel_adaptive_controls_and_decoupled_cbmc)
   }
   input["Components"][0]["SwapConventionalProbability"] = 1.0;
   EXPECT_FALSE(refusalOf(input, "unsupported_mix", workspace.path()).empty());
+}
+
+static nlohmann::json whamStoppingInput()
+{
+  auto input = betStoppingInput();
+  input.erase("TMMCTargetRelativeBETAreaError");
+  input.erase("NumberOfWindows");
+  input["SimulationType"] = "ReweightedHistogram";
+  auto& system = input["Systems"][0];
+  system.erase("ExternalTemperature");
+  system.erase("ExternalPressure");
+  system["ExternalTemperatures"] = {111.58};
+  system["ExternalPressures"] = {40530.0, 50662.5};
+  return input;
+}
+
+TEST(INPUT_READER, wham_independent_production_targets)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = whamStoppingInput();
+  auto read = [&](const auto& data)
+  {
+    TemporaryInput file(data, "wham_targets", workspace.path());
+    return InputReader(file.path().filename().string());
+  };
+  auto defaults = read(input);
+  EXPECT_EQ(defaults.wham.targetRelativeLoadingError, 0.01);
+  EXPECT_FALSE(defaults.wham.targetRelativeBETAreaError);
+  input["WHAMTargetRelativeBETAreaError"] = 0.01;
+  auto area = read(input);
+  EXPECT_FALSE(area.wham.targetRelativeLoadingError);
+  EXPECT_EQ(area.wham.targetRelativeBETAreaError, 0.01);
+  auto invalid = input;
+  invalid["ComputeBET"] = false;
+  EXPECT_THROW(read(invalid), std::runtime_error);
+  invalid = input;
+  invalid["ReweightingTemperatures"] = {120.0};
+  EXPECT_THROW(read(invalid), std::runtime_error);
+  input["Systems"][0]["ExternalTemperatures"] = {111.58, 120.0};
+  EXPECT_THROW(read(input), std::runtime_error);
+  input["WHAMTargetRelativeLoadingError"] = 0.05;
+  auto both = read(input);
+  EXPECT_EQ(both.wham.targetRelativeLoadingError, 0.05);
+  EXPECT_EQ(both.wham.targetRelativeBETAreaError, 0.01);
+}
+
+// For Z = 1 + C(x + x^2 + ...), changing C across blocks changes the
+// Henry slope but leaves the BET area fixed. Squaring Z doubles the area.
+static void whamBETSamples(ReweightedHistogram& simulation, bool doubled = false)
+{
+  simulation.reweightingSamples.assign(simulation.numberOfReplicas, {});
+  for (std::size_t i = 0; i < simulation.numberOfReplicas; ++i)
+    for (std::uint32_t block = 0; block < 5; ++block)
+    {
+      const double c = doubled ? 100.0 : 80.0 + 10.0 * block;
+      double power = 1.0;
+      for (std::uint32_t n = 0; n <= 32; ++n)
+      {
+        const double coefficient = n == 0 ? 1.0 : doubled ? 2 * c + (n - 1) * c * c : c;
+        simulation.reweightingSamples[i].push_back({0.0, n, block, 1000.0 * coefficient * power});
+        power *= simulation.pressures[i] / 101325.0;
+      }
+    }
+}
+
+TEST(REWEIGHTED_HISTOGRAM_WHAM, bet_only_confirms_across_restart_and_requires_stable_area)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = whamStoppingInput();
+  input["WHAMTargetRelativeBETAreaError"] = 0.01;
+  TemporaryInput file(input, "wham_bet", workspace.path());
+  InputReader reader(file.path().filename().string());
+  ReweightedHistogram driver(reader);
+  driver.setup();
+  whamBETSamples(driver);
+  EXPECT_FALSE(driver.checkProductionPrecision(10000));
+  const auto& first = driver.outputJson["output"]["productionChecks"][0];
+  ASSERT_EQ(first.at("betConsecutivePasses"), 1) << first.dump();
+  EXPECT_TRUE(first.at("loadingConverged").is_null());
+  EXPECT_GT(first.at("maxRelativeLoadingError").get<double>(), 0.05);
+  {
+    std::ofstream out("restart.bin", std::ios::binary);
+    Archive<std::ofstream> archive(out);
+    archive << driver;
+  }
+  InputReader other(file.path().filename().string());
+  ReweightedHistogram resumed(other);
+  resumed.wham.targetRelativeLoadingError = 0.1;
+  resumed.wham.targetRelativeBETAreaError.reset();
+  {
+    std::ifstream in("restart.bin", std::ios::binary);
+    Archive<std::ifstream> archive(in);
+    archive >> resumed;
+  }
+  EXPECT_FALSE(resumed.wham.targetRelativeLoadingError);
+  EXPECT_EQ(resumed.wham.targetRelativeBETAreaError, 0.01);
+  EXPECT_TRUE(resumed.checkProductionPrecision(20000));
+  auto& checks = resumed.outputJson["output"]["productionChecks"];
+  EXPECT_EQ(checks.back().at("betConverged"), true);
+  whamBETSamples(resumed, true);
+  EXPECT_FALSE(resumed.checkProductionPrecision(30000));
+  EXPECT_EQ(checks.back().at("betConsecutivePasses"), 1) << checks.back().dump();
+  EXPECT_NEAR(checks.back().at("betRelativeChange").get<double>(), 1.0, 0.001);
+  EXPECT_TRUE(resumed.checkProductionPrecision(40000));
+  resumed.reweightingNumberOfPressures = 2;
+  EXPECT_FALSE(resumed.checkProductionPrecision(50000));
+  EXPECT_EQ(checks.back().at("betValid"), false);
+  EXPECT_EQ(resumed.successfulChecks, 0uz);
+}
+
+TEST(REWEIGHTED_HISTOGRAM_WHAM, combined_targets_require_dilute_loading_precision)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = whamStoppingInput();
+  input["WHAMTargetRelativeBETAreaError"] = 0.01;
+  input["WHAMTargetRelativeLoadingError"] = 0.05;
+  TemporaryInput file(input, "wham_both", workspace.path());
+  InputReader reader(file.path().filename().string());
+  ReweightedHistogram driver(reader);
+  driver.setup();
+  whamBETSamples(driver);
+  EXPECT_FALSE(driver.checkProductionPrecision(10000));
+  EXPECT_FALSE(driver.checkProductionPrecision(20000));
+  const auto& last = driver.outputJson["output"]["productionChecks"].back();
+  EXPECT_EQ(last.at("betConverged"), true) << last.dump();
+  EXPECT_EQ(last.at("loadingConverged"), false);
+  EXPECT_EQ(driver.successfulChecks, 0uz);
+  whamBETSamples(driver, true);
+  EXPECT_FALSE(driver.checkProductionPrecision(30000));
+  EXPECT_TRUE(driver.checkProductionPrecision(40000));
+
+  // The same precise samples cannot certify either target after unsuccessful equilibration.
+  driver.automaticEquilibration = true;
+  driver.stationaryChecks = 0uz;
+  EXPECT_FALSE(driver.checkProductionPrecision(50000));
+  const auto& ineligible = driver.outputJson["output"]["productionChecks"].back();
+  EXPECT_EQ(ineligible.at("complete"), true);
+  EXPECT_EQ(ineligible.at("betValid"), true);
+  EXPECT_EQ(ineligible.at("loadingConverged"), false);
+  EXPECT_EQ(ineligible.at("betConverged"), false);
+  EXPECT_EQ(ineligible.at("consecutive"), 0);
+}
+
+TEST(REWEIGHTED_HISTOGRAM_WHAM, incomplete_temperature_grid_omits_partial_bet_estimates)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = whamStoppingInput();
+  input["WHAMTargetRelativeBETAreaError"] = 0.01;
+  input["WHAMTargetRelativeLoadingError"] = 0.05;
+  TemporaryInput file(input, "wham_incomplete_grid", workspace.path());
+  InputReader reader(file.path().filename().string());
+  ReweightedHistogram driver(reader);
+  driver.setup();
+  whamBETSamples(driver);
+  EXPECT_FALSE(driver.checkProductionPrecision(10000));
+  const auto& checks = driver.outputJson["output"]["productionChecks"];
+  ASSERT_EQ(checks.back().at("betValid"), true);
+
+  // The colder target puts almost all the weight on sparsely sampled high loadings.
+  driver.reweightingTemperatures.push_back(10.0);
+  EXPECT_FALSE(driver.checkProductionPrecision(20000));
+  const auto& incomplete = checks.back();
+  EXPECT_EQ(incomplete.at("cycles"), 20000);
+  EXPECT_EQ(incomplete.at("complete"), false);
+  EXPECT_EQ(incomplete.at("betValid"), false);
+  EXPECT_EQ(incomplete.at("betConsecutivePasses"), 0);
+  for (const auto* key : {"betArea", "betAreaError", "betRelativeAreaError", "betWindow", "maxRelativeLoadingError"})
+    EXPECT_FALSE(incomplete.contains(key)) << key;
 }
 
 TEST(INPUT_READER, wham_rejects_invalid_ladder_and_stopping_options)
@@ -2385,10 +2736,13 @@ TEST(INPUT_READER, wham_rejects_invalid_ladder_and_stopping_options)
   };
   input["NumberOfProductionCycles"] = 10000;
   reject("WHAMMaximumProductionCycles", 20000);
-  reject("WHAMTargetRelativeError", 0.02);
+  reject("WHAMTargetRelativeLoadingError", 0.02);
+  reject("WHAMTargetRelativeBETAreaError", 0.02);
   input["NumberOfProductionCycles"] = "auto";
-  reject("WHAMTargetRelativeError", 0.0);
-  reject("WHAMTargetRelativeError", 1.0);
+  reject("WHAMTargetRelativeLoadingError", 0.0);
+  reject("WHAMTargetRelativeLoadingError", 1.0);
+  for (const auto& value : nlohmann::json::array({-0.1, 0, 1.0, 1.1, true, "0.01", nullptr}))
+    reject("WHAMTargetRelativeBETAreaError", value);
   reject("WHAMMaximumProductionCycles", 0);
   input["NumberOfBlocks"] = 5;
   reject("WHAMMaximumProductionCycles", 9);

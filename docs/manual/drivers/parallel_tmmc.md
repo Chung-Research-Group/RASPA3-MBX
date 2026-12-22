@@ -238,19 +238,33 @@ entire fractional chain. Initialization counts are discarded in both methods.
    Setting a stricter link limit than the window limit requires disjoint
    batch agreement. Changes in contributors, window bounds or reference
    weights and crossing failures restart the stability check.
-6. All final windows must pass a frozen crossing test. After a failure
-   the driver restarts refinement. If a walker completes fewer than half
-   the required crossings or fails at least twice, the driver first
-   reopens the link with the largest adjacent log visit difference
-   (one added to each count). Exploration continues across that link for
-   at least the initial test duration and until all links have sufficient
-   support for refinement. The driver caps the exploration clock at
+6. Every final window needs four end-to-end crossings by one walker
+   under one frozen bias. The first integer test starts with 10,000
+   cycles and retries start with 20,000. For fractional windows the
+   initial budget is 10,000 cycles per 32 chain links, rounded up and
+   bounded between 20,000 and 40,000 cycles. Each molecule adds one link
+   per lambda bin. At the deadline the walker earns 20,000 additional
+   cycles per completed crossing, counted once for each of the first
+   three crossings. A 120-link chain can therefore use up to 100,000
+   cycles. The test ends as soon as the walker passes. Extensions keep
+   the bias, last endpoint, crossings and visit histogram intact and
+   never extend the overall equilibration limit.
+
+   A partial timeout keeps the refined transition counts and local
+   references. The first new baseline reports `partialCrossingTimeout`
+   in `refinement.lastCheck.result`. The next test requires fresh stability
+   checks and starts with zero crossings. If a test ends without any
+   crossings and time remains for recovery, the driver reopens the link
+   with the largest adjacent log visit difference (one added to each count).
+   Exploration continues across that link for at least 10,000 cycles and
+   until all links have sufficient support for refinement. The driver caps the exploration clock at
    `256S`. The same per-interval limit applies during recovery. Before
    clearing the exploration counts, the driver restores the reopened
    link's bias increment from the measured forward and reverse rates.
    Fresh refinement samples must still pass the usual stability checks.
    `biasRecoveries.reopenedLink` gives the zero-based local chain link.
-   Retry durations are capped at twice the initial test length.
+   `windowTravel[].crossingTestExtensions` records each deadline change,
+   including the number of crossings and the old and new cycle budgets.
 
 `windowTravel` reports the phase, exploration attempts and held samples.
 The three limits are positive finite numbers in natural log units.
@@ -301,21 +315,12 @@ qualification interval. `exploration.lastCoverageCorrection` and
 in each phase, including the link and trial counts.
 The usual support and stability requirements still apply.
 
-Version 18 checkpoints preserve the saved bias, stability counter,
-directional second moments, seed probes and pinned equilibration helpers.
-On resuming earlier checkpoints, the driver starts new batch comparisons
-and bounds historical second moments using the stored maxima and sums.
-Version 17 checkpoints remember which links received a provisional
-reference correction. Version 16 and later restore the saved refinement tolerances. Earlier
-checkpoints use the new defaults. On restart, the driver caps any longer
-scheduled batch wait at 40,000 cycles and retains the accumulated counts.
-Version 15 checkpoints also save the directional trial counts at the
-last local reference adjustment on a fractional chain.
-Version 14 checkpoints preserve progress towards coverage and its timing.
-Version 13 preserves local reference adjustments and the timing of
-coverage corrections. Version 12 retains local statistics and batch
-history. Earlier HybridTM checkpoints use global refinement and need
-a fresh pair of batches for unfinished windows.
+Restart format 2 preserves the bias, stability counter, refinement
+tolerances, directional counts and second moments, seed probes, local
+reference adjustments, coverage history, batch comparisons and pinned
+helpers. RASPA 3.1.0 checkpoints use format 1 and resume with fixed
+windows and run lengths. Checkpoints from intermediate development
+builds are unsupported.
 
 ### Local fugacity during HybridTM refinement
 
@@ -395,7 +400,7 @@ Exploration, subdivision and ceiling decisions continue to use global
 counts. A failed test that restarts exploration clears local statistics.
 The reference pressure for actual moves stays fixed, but bias updates can
 change subsequent trajectories. Production always starts with fresh counts.
-`TMMCLocalFugacity` independently enables the paired production report.
+`TMMCLocalFugacity` independently selects the local production estimator.
 Its local ratios are estimated again at the end of equilibration.
 
 ### Sharing the bias during equilibration
@@ -508,8 +513,9 @@ reports the actual comparison with the target. A walker can have
 `targetMet` false and `passedWithPooledBias` true.
 
 With HybridTM and `TMMCAdaptiveWalkers`, a qualified walker can lend its
-idle thread to a final window that is still exploring or refining. Its
-own configuration remains parked. Each helper samples a private copy
+idle thread to a final window that is still exploring or refining.
+If no final window at that temperature can use a new helper, unsplit
+parent windows can receive one. The donor configuration remains parked. Each helper samples a private copy
 with an independent random stream. It receives the target's current bias
 at every barrier, including checkpoints between pooled bias updates.
 Its transition weights, directional trials, maxima and second
@@ -519,21 +525,22 @@ starts, the window or grid changes, or the slot is needed again. Only the
 primary walker takes the frozen crossing test. Assignment events appear
 in `output.tmmc.equilibrationHelpers`.
 
-Production uses one walker per final window with its tested bias frozen
-and fresh statistics. `output.tmmc.productionWindows` lists the bounds in
-walker order. Group transfers and production helpers are disabled in this
-mode. Configuration exchange and automatic production checks still work.
+Production starts with one primary walker per final window, its tested
+bias frozen and fresh statistics. `output.tmmc.productionWindows` lists
+the bounds in walker order. Group transfers stay disabled. HybridTM can
+use spare threads for independent production helpers during automatic
+production with `TMMCAdaptiveWalkers`. Shared Wang–Landau runs keep only
+the primary walkers. Configuration exchange and automatic production
+checks still work.
 Shared equilibration can correlate walkers. Check production overlap,
 loading uncertainties and independent seeds before interpreting the result.
-Version 8 checkpoints preserve the last shared increments and weights,
-the test qualification and the ceiling decision. Version 7 checkpoints
-need a fresh weight measurement before pooled qualification. Earlier
-versions resume with sharing disabled.
+Checkpoints preserve the last shared increments and weights, window
+qualification and the ceiling decision.
 
 ### Comparing local and global fugacity estimates
 
-Add `"TMMCLocalFugacity": true` to compare two estimators during
-production. The option defaults to `false` and works with either
+Add `"TMMCLocalFugacity": true` to use local reference weights for production.
+The option defaults to `false` and works with either
 Wang–Landau or HybridTM. Both local options support integer CBMC
 (including multi-trial) or a CFCMC or CB/CFCMC chain. Mixed direct
 and fractional swaps, conventional swaps and joint matrices are
@@ -567,12 +574,23 @@ Both estimators use the same directional proposal counts, including
 hard rejections. An integer increment is the sum of the corrected
 increments along the entire path. It requires support on every link.
 No additional energy calculations or random draws are required.
-Sampling, automatic stopping and the primary isotherm files stay unchanged.
+The actual swap acceptance and frozen sampling bias stay unchanged.
+With local production enabled, the corrected local counts determine
+window overlap, block connectivity, loading errors, ceiling checks and
+automatic stopping. Scheduling and run length can therefore change.
+The same estimates determine the primary ln Pi, isotherms, coexistence
+and BET results, including the fit window and jackknife uncertainties.
+Missing local links remain unsupported even if the global matrix contains
+a measurement. The raw per-walker statistics files retain global counts.
 
 In `output/output.parallel_tmmc.json`, `initialization.localFugacity`
-records whether the comparison is enabled. When enabled,
+records the production option. `output.tmmc.productionEstimator` and the
+`estimator` field of each production check identify the selected estimate
+as `local` or `global`. When local production is enabled,
 `output.tmmc.localFugacity` holds one entry per temperature. The
-following quantities use the same production blocks for both estimators.
+`connected` and `globalConnected` flags describe local and global
+support respectively. The following quantities use the same production
+blocks for both estimators.
 
 - `lambdaIncrements` on fractional chains reports paired estimates and
   errors for every hop. `N` and the zero-based `lambdaBin` identify its
@@ -591,13 +609,14 @@ following quantities use the same production blocks for both estimators.
 global. The three corresponding `Error` fields report 95% jackknife
 confidence half-widths. The driver recomputes the difference for each
 omitted block to account for correlation. Missing values are `null`.
-Errors require at least three blocks and valid paired estimates for
-every omission. A smaller uncertainty on a link need not reduce the
+Each error requires at least three blocks and a valid estimate for
+every omission. The difference error requires both estimates for every
+omission. A smaller uncertainty on a link need not reduce the
 uncertainty of the fitted BET area.
 
-Since version 11, ParallelTMMC checkpoints save the production option. Version 5
-transition matrices save the frozen ratios and partial counts. Earlier
-checkpoints continue with the original estimator alone.
+Checkpoints save the production estimator, frozen local ratios, partial
+counts and production check history. RASPA 3.1.0 checkpoints resume
+with the global reference.
 
 ### Reservoir and BET conventions
 
@@ -825,7 +844,7 @@ Both sites remain occupied. Check fixed-bias window crossings independently.
 primary production walker. Tracing can be switched on at restart.
 
 The older top-level `TMMCFractionalIdentityExchangeFraction` still works
-for existing inputs and version 5 checkpoints. It uses the original extra
+for existing inputs. It uses the original extra
 random draw to split reinsertion attempts during equilibration and production.
 Use only one exchange setting at a time.
 
@@ -920,9 +939,9 @@ With `TMMCSharedBias` enabled, a complete, stable pooled estimate can also
 qualify the window as described above. In the test the bias of the window
 is held fixed, as in production, and the walker has to go from one end of the
 window to the other four times. For a fractional chain, only visits at
-the decoupled bin count at either endpoint. The first test may take
-10,000 cycles. HybridTM uses the refinement and recovery procedure
-described above.
+the decoupled bin count at either endpoint. HybridTM uses the bounded
+extensions and recovery procedure described above. The first Wang–Landau
+test may take 10,000 cycles.
 
 With Wang–Landau, a failed test restarts adaptation for as long as the
 test took, and the next test may take twice as many cycles. If time
@@ -961,6 +980,55 @@ blocks. The default cap is 1,000,000 cycles. A walker that passes its local
 checks can pause while others continue. Both sides of a disagreement
 continue. A walker can take part again in a later batch.
 
+Choose the precision targets independently. Each target must be a finite
+fraction strictly between zero and one.
+
+| Inputs supplied | Precision required |
+| --- | --- |
+| Neither | At most 1% relative loading error at every pressure |
+| Only `TMMCTargetRelativeLoadingError` | The requested loading precision at every pressure |
+| Only `TMMCTargetRelativeBETAreaError` | The requested precision and stability of the equilibrium BET area |
+| Both | Both requirements must pass |
+
+For example, to screen for 1% BET precision with a 5% loading limit, include
+these keys in the simulation input.
+
+```json
+{
+  "NumberOfProductionCycles": "auto",
+  "ComputeBET": true,
+  "TMMCTargetRelativeLoadingError": 0.05,
+  "TMMCTargetRelativeBETAreaError": 0.01
+}
+```
+
+Omit the loading target for BET-only screening. Loading errors are still
+reported. The denominator is the mean loading, including below one molecule
+per box. A precise BET area alone gives no guarantee of accurate loadings
+outside the fit window.
+
+BET stopping requires a framework, a probe with BET properties and
+`ComputeBET` enabled. It applies at the first temperature, where the probe's
+saturation pressure is defined. For a temperature ladder, also supply a
+loading target. It applies at every temperature.
+
+Each BET check selects a conventional BET window from the full equilibrium
+isotherm and refits that window for every leave-one-block-out isotherm.
+All fits must give positive areas. A plateau reading cannot qualify.
+The relative jackknife confidence half-width must meet the target at two
+consecutive checks using the same estimator. The absolute area change
+divided by the previous area must also meet the target. The fitted window
+may move between checks. `TMMCMaximumProductionCycles` must allow at least
+two cycles per block. A structure without a valid linear window can reach
+the production cap without converging.
+
+To schedule extra samples, the driver differentiates the fixed-window
+area with respect to each log probability increment. It combines the signed
+contributions across the fit window before multiplying by the increment
+error. The first precise fit still requires a confirmation batch. If the
+driver cannot identify contributing increments, all walkers at that
+temperature resume.
+
 At every pressure where the loading misses its precision target, the
 driver estimates how much each increment contributes to the uncertainty.
 Changing the increment from \f$N\f$ to \f$N+1\f$ shifts the log weights
@@ -976,10 +1044,13 @@ test still uses the jackknife error of the full reweighted loading.
 When fewer primary walkers need to run than there are worker threads,
 `TMMCAdaptiveWalkers` can use spare slots for extra trajectories at the
 same temperature. It prioritizes windows with larger estimated contributions
-to the loading error. Each helper starts with the target's configuration and
-frozen bias and a separate random stream. It must pass the fixed-bias crossing
-test. The driver discards every warm-up batch through the one in which the
-helper passes. Starting a helper requires at least two batches remaining.
+to the requested errors relative to their targets. Once precision is met,
+HybridTM shares spare slots equally among windows still failing other checks.
+Neighbours active only for exchange receive no helpers. Each helper starts
+with the target's configuration, frozen bias and a separate random stream.
+It must pass the fixed-bias crossing test. The driver discards every
+warm-up batch through the one in which the helper passes. Starting a helper
+requires at least two batches remaining.
 
 Only subsequent complete batches enter the pooled TMMC estimates and visit
 histogram. Each trajectory contributes consecutive samples to equal-duration
@@ -1009,8 +1080,7 @@ The following checks must pass together.
 - The pooled distribution is connected in every block and every
   leave-one-block-out estimate. The jackknife error of each increment is at
   most 0.5 natural log units.
-- At every requested pressure, the equilibrium loading error divided by the
-  mean is at most `TMMCTargetRelativeLoadingError` (default 0.01). The
+- All enabled precision targets pass. At every requested pressure, the
   probability at the upper molecule count must be at most 0.0001.
 
 Raw pathway differences remain in `pathways`. A mixed-path difference
@@ -1018,7 +1088,7 @@ can block production when both direct rows have at least 64 trials, both
 direct acceptance sums reach 16, and the difference exceeds both 0.5 and
 twice the square root of the sum of reciprocal directional acceptance
 weights along both paths. This screen approximates counting noise.
-The block jackknife still tests loading uncertainty.
+The block jackknife tests the requested precision targets.
 
 Three successive checks with connected blocks and an upper-edge probability
 more than three jackknife errors above the threshold stop production early.
@@ -1031,7 +1101,16 @@ this flag to false. `productionChecks` gives the last checks per temperature
 and `productionTravel` gives cycles and crossings per walker. In each check,
 `maxRelativeLoadingErrorPressurePa` gives the pressure of the largest
 relative loading error. `loadingErrorIncrements` lists the lower molecule
-counts of the increments selected across all failing pressures. Increase the
+counts of the increments selected across all failing pressures.
+For BET stopping, inspect `betValid`, `betWindow` (relative pressure),
+`betArea` and `betAreaError` (m²/g), `betRelativeAreaError`,
+`betRelativeChange`, `betConsecutivePasses` and `betConverged`.
+`betErrorIncrements` lists the increments selected for more sampling.
+`productionCheckHistory` retains the checks across binary restarts.
+Restarts use the saved targets. RASPA 3.1.0 checkpoints resume with fixed
+production lengths.
+
+Increase the
 upper bound if `isothermSupport.ceilingPressuresPa` lists pressures.
 Longer sampling alone cannot correct a truncated range. For a disconnected
 distribution the isotherm files give `nan` for loadings and errors and the

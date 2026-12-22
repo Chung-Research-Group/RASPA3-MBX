@@ -73,7 +73,11 @@ export struct WHAMSettings
   bool optimizeLambda{true};
   bool vaporRoot{false};
   bool automaticProduction{false};
-  double targetRelativeError{0.01};
+  std::optional<double> targetRelativeLoadingError;
+  std::optional<double> targetRelativeBETAreaError;
+
+  void validateTargets(bool computeBET, bool hasFramework, std::span<const double> temperatures,
+                       std::span<const double> reweightingTemperatures);
 };
 
 /// HybridTM qualification limits in natural log units, independent of production errors.
@@ -214,7 +218,8 @@ export struct InputReader
   bool tmmcTraceFractionalMolecule{false};
   double tmmcFractionalIdentityExchangeFraction{0.0};
   std::size_t tmmcSwapEvery{0};
-  double tmmcTargetRelativeLoadingError{0.01};
+  std::optional<double> tmmcTargetRelativeLoadingError{0.01};
+  std::optional<double> tmmcTargetRelativeBETAreaError;
   bool tmmcOptimizeLambda{true};
   bool tmmcAdaptiveCeiling{true};
   bool tmmcSharedBias{false};

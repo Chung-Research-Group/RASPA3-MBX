@@ -429,6 +429,13 @@ std::vector<double> tmmcReconstructLogPi(const std::vector<double3>& collectionM
   return reconstructWithDirect(collectionMatrix, numberOfMacrostates, nLambda, logZero, logZeroThreshold, {});
 }
 
+static bool validProductionTargets(std::optional<double> loading, std::optional<double> area)
+{
+  const auto valid = [](std::optional<double> target)
+  { return !target || (isFiniteValue(*target) && *target > 0.0 && *target < 1.0); };
+  return (loading || area) && valid(loading) && valid(area);
+}
+
 ParallelTMMC::ParallelTMMC(InputReader& reader)
     : random(reader.randomSeed),
       numberOfProductionCycles(reader.numberOfProductionCycles),
@@ -442,6 +449,7 @@ ParallelTMMC::ParallelTMMC(InputReader& reader)
       minimumWalkersPerWindow(reader.tmmcMinimumWalkersPerWindow),
       swapEvery(reader.tmmcSwapEvery),
       targetRelativeLoadingError(reader.tmmcTargetRelativeLoadingError),
+      targetRelativeBETAreaError(reader.tmmcTargetRelativeBETAreaError),
       optimizeLambda(reader.tmmcOptimizeLambda),
       adaptiveWalkers(reader.tmmcAdaptiveWalkers),
       sharedBias(reader.tmmcSharedBias),
@@ -546,8 +554,7 @@ ParallelTMMC::ParallelTMMC(InputReader& reader)
     prepareCeiling(systems.front());
 }
 
-ParallelTMMC::ParallelTMMC(System templateSystem, std::vector<double> temperatures_,
-                           ParallelTMMCParameters parameters)
+ParallelTMMC::ParallelTMMC(System templateSystem, std::vector<double> temperatures_, ParallelTMMCParameters parameters)
     : random(parameters.randomSeed),
       numberOfProductionCycles(parameters.numberOfProductionCycles),
       numberOfPreInitializationCycles(parameters.numberOfPreInitializationCycles),
@@ -562,6 +569,7 @@ ParallelTMMC::ParallelTMMC(System templateSystem, std::vector<double> temperatur
       minimumWalkersPerWindow(parameters.minimumWalkersPerWindow),
       swapEvery(parameters.swapEvery),
       targetRelativeLoadingError(parameters.targetRelativeLoadingError),
+      targetRelativeBETAreaError(parameters.targetRelativeBETAreaError),
       optimizeLambda(parameters.optimizeLambda),
       adaptiveWalkers(parameters.adaptiveWalkers),
       sharedBias(parameters.sharedBias),
@@ -734,9 +742,19 @@ void ParallelTMMC::initializeWalkers(System templateSystem)
     minimumWalkersPerWindow = 1uz;
     numberOfWalkers = numberOfTemperatures * numberOfWindows;
   }
+  if (!targetRelativeLoadingError && !targetRelativeBETAreaError) targetRelativeLoadingError = 0.01;
+  if (targetRelativeBETAreaError)
+  {
+    if (!automaticProduction || !computeBET || !templateSystem.framework ||
+        numberOfProductionCycles / numberOfBlocks < 2uz || (!targetRelativeLoadingError && numberOfTemperatures > 1uz))
+      throw std::runtime_error(
+          "[ParallelTMMC]: BET stopping requires automatic production, ComputeBET, a framework, "
+          "two cycles per block and a loading target for multiple temperatures");
+    requireBETProbeProperties(templateSystem.components.at(templateSystem.tmmcComponent()));
+  }
   if (automaticProduction &&
       (numberOfBlocks < 3uz || reweightingNumberOfPressures == 0uz || numberOfProductionCycles < numberOfBlocks ||
-       !(targetRelativeLoadingError > 0.0 && targetRelativeLoadingError < 1.0)))
+       !validProductionTargets(targetRelativeLoadingError, targetRelativeBETAreaError)))
     throw std::runtime_error(
         "[ParallelTMMC]: automatic production requires a pressure grid, at least three blocks, a cycle per block and a "
         "relative error between zero and one");
@@ -852,6 +870,20 @@ void ParallelTMMC::run()
   runStage(SimulationStage::Equilibration, numberOfEquilibrationCycles);
   runStage(SimulationStage::Production, numberOfProductionCycles);
   output();
+}
+
+// Give longer fractional chains time to reach the opposite wall. Each
+// completed traversal buys more time on this exact bias, up to three
+// extensions. Neither a long chain nor a single lucky crossing can defer
+// zero-progress recovery indefinitely.
+static std::size_t hybridTravelBudget(const TransitionMatrix& m, const WindowTravelTest& test, std::size_t base)
+{
+  const auto links = std::max(1uz, m.numberOfChainStates() - 1uz);
+  const auto initial =
+      m.lambdaChain() ? std::clamp(1uz + (links - 1uz) / 32uz, 2uz, 4uz) : (test.failedTests ? 2uz : 1uz);
+  const auto units = initial + 2uz * std::min(test.crossings, 3uz);
+  constexpr auto limit = std::numeric_limits<std::size_t>::max();
+  return base > limit / units ? limit : base * units;
 }
 
 void WindowTravelTest::visit(std::size_t N, std::size_t lowest, std::size_t highest, std::size_t lambdaBin)
@@ -978,6 +1010,9 @@ void ParallelTMMC::writeAutomaticEquilibration()
         if (walkerJsons[walkerId].contains("exploration"))
           travel["exploration"] = walkerJsons[walkerId]["exploration"];
         travel["heldSamples"] = test.heldSamples;
+        if (test.biasHeld) travel["testCycles"] = test.testCycles;
+        if (walkerJsons[walkerId].contains("crossingTestExtensions"))
+          travel["crossingTestExtensions"] = walkerJsons[walkerId]["crossingTestExtensions"];
         if (test.refining && walkerJsons[walkerId].contains("refinement"))
         {
           auto& report = travel["refinement"];
@@ -1296,6 +1331,14 @@ void ParallelTMMC::setup()
   outputJson["initialization"]["walkersPerWindow"] = minimumWalkersPerWindow;
   outputJson["initialization"]["automaticWindows"] = automaticWindows;
   outputJson["initialization"]["automaticProduction"] = automaticProduction;
+  if (automaticProduction)
+  {
+    auto& init = outputJson["initialization"];
+    init["targetRelativeLoadingError"] = nullptr;
+    init["targetRelativeBETAreaError"] = nullptr;
+    if (targetRelativeLoadingError) init["targetRelativeLoadingError"] = *targetRelativeLoadingError;
+    if (targetRelativeBETAreaError) init["targetRelativeBETAreaError"] = *targetRelativeBETAreaError;
+  }
   outputJson["initialization"]["adaptiveCeiling"] = adaptiveCeiling;
   outputJson["initialization"]["sharedBias"] = sharedBias;
   outputJson["initialization"]["biasMethod"] = hybridTM ? "HybridTM" : "WangLandau";
@@ -1417,8 +1460,8 @@ bool correctWindowBias(TransitionMatrix& matrix, std::size_t heldSamples)
 
 namespace
 {
-// Older checkpoints only have maxima. For historical samples use the upper
-// bound sum(p^2) <= max(p) sum(p) so resuming cannot invent support.
+// For counts collected before tracking second moments, use the conservative
+// bound sum(p^2) <= max(p) sum(p).
 void initializeMoments(std::span<const double3> rows, std::vector<double3>& squares, std::vector<double>& up,
                        std::vector<double>& down)
 {
@@ -1610,6 +1653,17 @@ void ParallelTMMC::performWalkerCycle(std::size_t walkerId, SimulationStage stag
     auto& test = windowTravelTests[walkerId];
     auto& matrix = system.tmmc;
     const bool held = test.biasHeld;
+    if (hybridTM && held && !test.passed && test.crossings < requiredWindowCrossings &&
+        test.cycles + 1uz >= test.testCycles)
+    {
+      const auto budget = hybridTravelBudget(matrix, test, windowTestCycles);
+      if (budget > test.testCycles)
+      {
+        walkerJsons[walkerId]["crossingTestExtensions"].push_back(
+            {{"cycle", completedCycles}, {"crossings", test.crossings}, {"from", test.testCycles}, {"to", budget}});
+        test.testCycles = budget;
+      }
+    }
     test.endCycle(!sharedBias && matrix.wangLandauFactor <= wangLandauTarget, requiredWindowCrossings, windowTestCycles);
     if (held != test.biasHeld)
     {
@@ -1620,10 +1674,17 @@ void ParallelTMMC::performWalkerCycle(std::size_t walkerId, SimulationStage stag
                                                                {"window", {matrix.minMacrostate, matrix.maxMacrostate}},
                                                                {"testCycles", test.testCycles},
                                                                {"crossings", test.crossings}});
-      // Only correct a failed test if there is time to adapt and retest.
-      if (held && completedCycles < numberOfEquilibrationCycles &&
-          numberOfEquilibrationCycles - completedCycles > test.testCycles &&
-          (hybridTM || correctWindowBias(matrix, test.heldSamples)))
+      // An extended test must not lengthen the cooldown before a retry.
+      // Partial travel demonstrates connectivity. Keep the refined counts
+      // and references but take fresh stability and batch baselines.
+      if (held && hybridTM) test.testCycles = windowTestCycles;
+      if (held && hybridTM && test.crossings > 0uz)
+      {
+        test.batchCycle = test.stabilityCycle = completedCycles;
+      }
+      else if (held && completedCycles < numberOfEquilibrationCycles &&
+               numberOfEquilibrationCycles - completedCycles > test.testCycles &&
+               (hybridTM || correctWindowBias(matrix, test.heldSamples)))
       {
         if (hybridTM)
         {
@@ -1638,9 +1699,7 @@ void ParallelTMMC::performWalkerCycle(std::size_t walkerId, SimulationStage stag
           test.localMaxUp.clear();
           test.localMaxDown.clear();
           test.localAttemptStart.clear();
-          test.testCycles = windowTestCycles;
-          const bool stalled = test.failedTests >= 2uz || test.crossings < requiredWindowCrossings - test.crossings;
-          if (stalled && matrix.bias.size() > 1uz)
+          if (matrix.bias.size() > 1uz)
           {
             // Reopen the steepest drop in the held histogram. Reheating
             // alone cannot move the relative weights of a connected chain.
@@ -2913,7 +2972,10 @@ bool refinementReady(WindowTravelTest& test, std::span<const PooledLink> links,
   auto& totals = test.batchTotals;
   // A stability snapshot may precede the first complete disjoint batch.
   const bool changed = (!totals.empty() || !test.savedBias.empty()) && members != test.batchMembers;
-  const bool differentStart = totals.empty() && !aligned;
+  // A partial crossing timeout retains the pool, including data from
+  // before the test. Exclude these counts from the next disjoint batch.
+  const bool differentStart = totals.empty() && (!aligned || test.batchCycle != test.refinementStart);
+  const bool partialTimeout = test.failedTests && test.crossings && test.batchCycle != test.refinementStart;
   auto snapshot = [&]
   {
     test.batchCycle = cycle;
@@ -2926,7 +2988,8 @@ bool refinementReady(WindowTravelTest& test, std::span<const PooledLink> links,
   {
     if (report)
     {
-      (*report)["lastCheck"] = {{"cycle", cycle}, {"result", "poolChanged"}};
+      (*report)["lastCheck"] = {{"cycle", cycle},
+                                {"result", !changed && partialTimeout ? "partialCrossingTimeout" : "poolChanged"}};
       report->erase("lastComparison");
     }
     snapshot();
@@ -3284,6 +3347,7 @@ void ParallelTMMC::updateSharedBias(std::size_t completedCycles)
         test.startTest(windowTestCycles);
         if (test.biasHeld)
         {
+          if (hybridTM) test.testCycles = hybridTravelBudget(m, test, windowTestCycles);
           test.pooledBias = !reachedTarget;
           if (test.pooledBias) ++pooledStarts;
           std::ranges::fill(m.wangLandauHistogram, 0.0);
@@ -3709,19 +3773,24 @@ void ParallelTMMC::scheduleEquilibrationHelpers(std::size_t cycle)
     const auto end = first + walkersPerTemperature();
     auto target = end;
     double best = 0.0;
+    bool bestIsParent = true;
     for (auto id = first; id < end; ++id)
     {
       const auto& test = windowTravelTests[id];
       const auto& m = systems[id].tmmc;
-      if (test.biasHeld || test.passed || (id > first && sameBounds(m, systems[id - 1uz].tmmc)) ||
-          (id + 1uz < end && sameBounds(m, systems[id + 1uz].tmmc)))
-        continue;
+      if (test.biasHeld || test.passed) continue;
+      // Unsplit siblings already share a range. Use spare capacity there
+      // only when no final window can accept a helper.
+      const bool parent = (id > first && sameBounds(m, systems[id - 1uz].tmmc)) ||
+                          (id + 1uz < end && sameBounds(m, systems[id + 1uz].tmmc));
+      if (parent && !bestIsParent) continue;
       // Prioritize unexplored length and windows with failed crossings.
       const double score = std::sqrt(static_cast<double>(m.bias.size())) * (test.refining ? 1.0 : 2.0) *
                            static_cast<double>(1uz + std::min(2uz, test.failedTests)) /
                            static_cast<double>(1uz + load[id]);
-      if (score > best)
+      if ((!parent && bestIsParent) || score > best)
       {
+        bestIsParent = parent;
         best = score;
         target = id;
       }
@@ -3802,6 +3871,8 @@ void ParallelTMMC::scheduleHelpers(std::size_t completedCycles, bool canStart, s
       auto& helper = helpers.emplace_back(ProductionHelper{slot, id, {}, RandomNumber(seed), systems[id]});
       helper.travel.biasHeld = true;
       helper.system.tmmc.clearStatisticsKeepBias();
+      helper.system.invalidateCellList();
+      helper.system.rebuildConfigurationDerivedState();
       log.push_back({{"cycle", completedCycles}, {"slot", slot}, {"target", id}, {"seed", seed}, {"event", "start"}});
     }
   }
@@ -3868,22 +3939,170 @@ void ParallelTMMC::collectHelpers(std::size_t block)
   }
 }
 
+// Merge frozen references once per temperature. Include the two outward
+// proposals at each wall, since those rows also enter the pooled estimate.
+static std::vector<double> productionLogRatios(const ParallelTMMC& driver, std::size_t temperature)
+{
+  if (!driver.localFugacity) return {};
+  const auto bins = driver.systems.front().tmmc.lambdaBinCount();
+  const auto count = (driver.maxMacrostate - driver.minMacrostate) * bins;
+  std::vector<double> ratios(count + 2uz, 0.0);
+  for (std::size_t w = 0; w < driver.walkersPerTemperature(); ++w)
+  {
+    const auto& m = driver.systems[driver.walkerIndex(temperature, w)].tmmc;
+    if (m.lambdaBinCount() != bins || m.localCMatrix.size() != m.numberOfChainStates() ||
+        m.localFugacityRatio.size() != m.localCMatrix.size() + 1uz || !m.directCBMC.empty() ||
+        (bins > 1uz && m.lambdaAttempts.size() != m.localCMatrix.size()))
+      throw std::runtime_error("ParallelTMMC: invalid local production matrix");
+    const auto offset = (m.minMacrostate - driver.minMacrostate) * bins;
+    for (std::size_t j = 0; j < m.localFugacityRatio.size(); ++j)
+    {
+      const auto value = m.localFugacityRatio[j];
+      if (!isFiniteValue(value) || value <= 0.0) throw std::runtime_error("ParallelTMMC: invalid local reference");
+      auto& ratio = ratios.at(offset + j);
+      if (ratio > 0.0 && ratio != value)
+        throw std::runtime_error("ParallelTMMC: inconsistent fugacities on overlapping links");
+      ratio = value;
+    }
+  }
+  std::vector<double> shifts(count);
+  for (std::size_t k = 0; k < count; ++k)
+  {
+    if (!(ratios[k + 1uz] > 0.0)) throw std::runtime_error("ParallelTMMC: missing local reference");
+    shifts[k] = std::log(ratios[k + 1uz]);
+  }
+  return shifts;
+}
+
+// Independent primary walkers must use the same estimator as the pooled
+// convergence check. Helpers contribute only to the pooled estimate.
+static std::vector<double> productionIncrements(const TransitionMatrix& m, std::span<const double3> globalRows,
+                                                std::size_t minimum, std::span<const double> shifts)
+{
+  const auto bins = m.lambdaBinCount();
+  if (!shifts.empty()) shifts = shifts.subspan((m.minMacrostate - minimum) * bins, m.localCMatrix.size() - 1uz);
+  return tmmcLogIncrements(shifts.empty() ? globalRows : std::span(m.localCMatrix), m.numberOfMoleculeStates(), bins,
+                           -1e300, -1e299, m.lambdaAttempts, shifts);
+}
+
+std::vector<double> tmmcBETLogAreaGradient(const std::vector<double>& logPi, std::size_t lowest,
+                                           std::span<const SimulatedIsothermPoint> points,
+                                           std::span<const double> logFugacityShifts, double saturationPressure,
+                                           const BETSurfaceArea& fit)
+{
+  if (logPi.size() < 2uz || points.size() != logFugacityShifts.size())
+    throw std::invalid_argument("TMMC BET sensitivity requires a connected chain and one shift per pressure");
+  // For a fixed OLS window, slope + intercept is the predicted ordinate at x = 1.
+  std::vector<std::size_t> window;
+  double meanX = 0.0, sxx = 0.0;
+  for (std::size_t i = 0; i < points.size(); ++i)
+  {
+    const double x = points[i].pressure / saturationPressure;
+    if (x <= 0.0 || x >= 1.0 - 1.e-12 || x < fit.windowLow || x > fit.windowHigh || points[i].moleculesPerCell <= 0.0)
+      continue;
+    window.push_back(i);
+    const double diff = x - meanX;
+    meanX += diff / static_cast<double>(window.size());
+    sxx += diff * (x - meanX);
+  }
+  std::vector<double> gradient(logPi.size() - 1uz), probabilities(logPi.size());
+  if (window.size() < 3uz || !(sxx > 0.0)) return gradient;
+  for (auto i : window)
+  {
+    const double x = points[i].pressure / saturationPressure;
+    const double weight = 1.0 / static_cast<double>(window.size()) + (1.0 - meanX) * (x - meanX) / sxx;
+    const double y = x / ((1.0 - x) * points[i].moleculesPerCell);
+    const double mean = meanAndCeiling(logPi, logFugacityShifts[i], lowest, probabilities).first;
+    if (!(mean > 0.0)) continue;
+    // n_m*y uses unit cells. The centered tail moment and mean both count the entire box.
+    double tail = 0.0;
+    for (auto k = logPi.size() - 1uz; k > 0uz; --k)
+    {
+      tail += (static_cast<double>(lowest + k) - mean) * probabilities[k];
+      gradient[k - 1uz] += weight * fit.monolayerCapacity * y * (tail / mean);
+    }
+  }
+  return gradient;
+}
+
+namespace
+{
+double gridPressure(std::pair<double, double> range, std::size_t count, std::size_t index)
+{
+  if (count == 1uz) return range.first;
+  const double low = std::log(range.first);
+  return std::exp(low + static_cast<double>(index) * (std::log(range.second) - low) / static_cast<double>(count - 1uz));
+}
+
+bool validBETArea(const BETSurfaceArea& fit)
+{
+  return !fit.plateauReading && fit.windowHigh > fit.windowLow && fit.monolayerCapacity > 0.0 &&
+         isFiniteValue(fit.gravimetricArea) && fit.gravimetricArea > 0.0;
+}
+
+struct BETPrecision
+{
+  std::vector<SimulatedIsothermPoint> points;
+  std::vector<std::vector<SimulatedIsothermPoint>> jack;
+  std::vector<double> shifts;
+  BETSurfaceArea fit{};
+  double error{};
+  double relativeError{};
+  std::optional<double> change;
+  std::size_t passes{};
+
+  bool evaluate(const System& system, const BETProbeProperties& probe, double cells, double target,
+                const nlohmann::json& history, const std::string& estimator, std::size_t cycles)
+  {
+    const double mass = system.frameworkMass().value_or(system.framework->unitCellMass * cells) / cells;
+    const double volume = system.simulationBox.volume / cells;
+    fit = fitNitrogenBET(points, mass, volume, probe);
+    if (!validBETArea(fit)) return false;
+    std::vector<double> areas;
+    for (const auto& omitted : jack)
+    {
+      const auto refit = fitNitrogenBETFixedWindow(omitted, mass, volume, fit.windowLow, fit.windowHigh, probe);
+      if (!validBETArea(refit)) return false;
+      areas.push_back(refit.gravimetricArea);
+    }
+    error = jackknifeErrorEstimate(areas, fit.gravimetricArea, areas.size());
+    relativeError = error / fit.gravimetricArea;
+    if (!isFiniteValue(relativeError)) return false;
+    if (relativeError <= target) passes = 1uz;
+    if (!history.empty())
+    {
+      const auto& previous = history.back();
+      if (previous.value("betValid", false) && previous.value("estimator", "") == estimator &&
+          previous.value("cycles", 0uz) < cycles)
+      {
+        const double prior = previous.at("betArea").get<double>();
+        change = std::abs(fit.gravimetricArea - prior) / prior;
+        if (passes && previous.value("betConsecutivePasses", 0uz) && *change <= target) passes = 2uz;
+      }
+    }
+    return true;
+  }
+};
+}  // namespace
+
 bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double> priority)
 {
   // Each test uses only frozen-bias production samples. Keep collecting for
   // both sides of a discrepancy, since we do not know which side is wrong.
+  std::ranges::fill(priority, 0.0);
   std::vector<std::size_t> extend(numberOfWalkers, 0uz);
   for (std::size_t t = 0; t < numberOfTemperatures; ++t)
   {
     const auto first = walkerIndex(t, 0uz);
     const auto end = first + walkersPerTemperature();
+    const auto shifts = productionLogRatios(*this, t);
     // Adjacent comparisons alone can miss a gradual spread across seeds.
     std::vector<double> lowest(maxMacrostate - minMacrostate, 1e300);
     std::vector<double> highest(maxMacrostate - minMacrostate, -1e300);
     for (std::size_t id = first; id < end; ++id)
     {
       const auto& m = systems[id].tmmc;
-      auto g = tmmcLogIncrements(m.cmatrix, m.numberOfMoleculeStates(), m.lambdaBinCount(), -1e300, -1e299, m.lambdaAttempts);
+      const auto g = productionIncrements(m, m.cmatrix, minMacrostate, shifts);
       if (productionTravel[id].crossings < requiredWindowCrossings || !connected(g)) extend[id] = 1uz;
       if (!m.directCBMC.empty())
       {
@@ -3911,7 +4130,7 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
       }
     };
     std::vector<std::size_t> pathDisagreements;
-    const auto full = pooledLogPi(t, std::nullopt, false, false, &pathDisagreements);
+    const auto full = pooledLogPi(t, std::nullopt, false, false, &pathDisagreements, shifts);
     for (auto n : pathDisagreements) extendAt(n);
     for (std::size_t i = 0; i < lowest.size(); ++i)
       if (highest[i] - lowest[i] > poorlyConvergedIncrementError) extendAt(minMacrostate + i);
@@ -3920,8 +4139,8 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
     bool allBlocksConnected = true;
     for (std::size_t b = 0; b < numberOfBlocks; ++b)
     {
-      allBlocksConnected &= connected(pooledLogPi(t, b, false));
-      jack.push_back(pooledLogPi(t, b, true));
+      allBlocksConnected &= connected(pooledLogPi(t, b, false, false, nullptr, shifts));
+      jack.push_back(pooledLogPi(t, b, true, false, nullptr, shifts));
       supported &= connected(jack.back());
     }
     auto flags = std::span(extend).subspan(first, end - first);
@@ -3931,6 +4150,14 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
     std::size_t dominantIncrement = 0uz;
     double ceiling = 0.0, ceilingError = 0.0;
     std::vector<std::size_t> loadingIncrements;
+    auto& history = outputJson["output"]["tmmc"]["productionCheckHistory"][t];
+    const std::string estimator = localFugacity ? "local" : "global";
+    const auto betTarget = t == 0uz ? targetRelativeBETAreaError : std::nullopt;
+    BETPrecision bet;
+    bool betValid = false;
+    double dominantBETError = 0.0;
+    std::size_t dominantBETIncrement = 0uz;
+    std::vector<std::size_t> betIncrements;
     bool extendAll = !supported || !allBlocksConnected;
     if (supported)
     {
@@ -3947,14 +4174,18 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
       std::vector<double> needed(incrementErrors.size(), 0.0);
       const auto& system = systems[first];
       const auto& component = system.components[system.tmmcComponent()];
+      double cells = 1.0;
+      if (betTarget)
+      {
+        const auto counts = system.framework->numberOfUnitCells;
+        cells = static_cast<double>(counts.x * counts.y * counts.z);
+        bet.jack.resize(numberOfBlocks);
+      }
       const double reference = system.pressure * component.molFraction * component.fugacityCoefficient.value_or(1.0);
       for (std::size_t i = 0; i < reweightingNumberOfPressures; ++i)
       {
-        const double fraction =
-            static_cast<double>(i) / static_cast<double>(std::max(2uz, reweightingNumberOfPressures) - 1uz);
-        const double p = std::exp(
-            std::lerp(std::log(reweightingPressureRange.first), std::log(reweightingPressureRange.second), fraction));
-        const double delta = std::log(tmmcFugacity(system, numberOfTemperatures, p, vaporRoot) / reference);
+        const double p = gridPressure(reweightingPressureRange, reweightingNumberOfPressures, i);
+        const double delta = std::log(tmmcFugacity(system, numberOfTemperatures, p, vaporRoot)) - std::log(reference);
         const auto [mean, tail] = meanAndCeiling(full, delta, minMacrostate, probabilities);
         if (tail > ceiling)
         {
@@ -3965,6 +4196,12 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
         }
         for (std::size_t b = 0; b < numberOfBlocks; ++b)
           values[b] = meanAndCeiling(jack[b], delta, minMacrostate).first;
+        if (betTarget)
+        {
+          bet.shifts.push_back(delta);
+          bet.points.push_back({p, mean / cells});
+          for (std::size_t b = 0; b < numberOfBlocks; ++b) bet.jack[b].push_back({p, values[b] / cells});
+        }
         const double error = jackknifeErrorEstimate(values, mean, numberOfBlocks);
         const double relativeError = mean > 0.0 ? error / mean : 1.0;
         const bool worst = i == 0uz || relativeError > worstError;
@@ -3974,13 +4211,14 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
           worstPressure = p;
           largestContribution = 0.0;
         }
-        const bool failing = relativeError > targetRelativeLoadingError;
+        const bool failing = targetRelativeLoadingError && relativeError > *targetRelativeLoadingError;
         if (!worst && !failing) continue;
 
         // Changing increment j shifts log Pi at every N above j. The derivative
         // of the mean is the centered first moment of that upper tail. Use it
         // only to schedule work. The full jackknife still decides convergence.
-        const double share = mean * targetRelativeLoadingError / static_cast<double>(incrementErrors.size());
+        const double share =
+            mean * targetRelativeLoadingError.value_or(0.0) / static_cast<double>(incrementErrors.size());
         double sensitivity = 0.0;
         bool located = false;
         for (std::size_t k = full.size() - 1uz; k > 0uz; --k)
@@ -3994,17 +4232,48 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
           }
           if (failing && contribution > share)
           {
-            needed[k - 1uz] = std::max(needed[k - 1uz], contribution / std::max(mean, 1.0e-300));
+            needed[k - 1uz] =
+                std::max(needed[k - 1uz], contribution / std::max(mean, 1.0e-300) / *targetRelativeLoadingError);
             located = true;
           }
         }
         if (failing && !located) extendAll = true;
       }
       for (std::size_t i = 0; i < needed.size(); ++i)
+        if (needed[i] > 0.0) loadingIncrements.push_back(minMacrostate + i);
+
+      if (betTarget && allBlocksConnected)
+      {
+        const auto probe = requireBETProbeProperties(component);
+        betValid = bet.evaluate(system, probe, cells, *betTarget, history, estimator, completedCycles);
+        if (betValid)
+        {
+          const auto gradient =
+              tmmcBETLogAreaGradient(full, minMacrostate, bet.points, bet.shifts, probe.saturationPressure, bet.fit);
+          const double share = *betTarget / static_cast<double>(gradient.size());
+          for (std::size_t i = 0; i < gradient.size(); ++i)
+          {
+            const double contribution = std::abs(gradient[i]) * incrementErrors[i];
+            if (contribution > dominantBETError)
+            {
+              dominantBETError = contribution;
+              dominantBETIncrement = minMacrostate + i;
+            }
+            if (bet.passes < 2uz && contribution > share)
+            {
+              betIncrements.push_back(minMacrostate + i);
+              needed[i] = std::max(needed[i], contribution / *betTarget);
+            }
+          }
+        }
+        // Even a precise first fit needs a fresh confirmation batch. Loading
+        // priorities alone need not cover any part of the fitted isotherm.
+        if (bet.passes < 2uz && betIncrements.empty()) extendAll = true;
+      }
+      for (std::size_t i = 0; i < needed.size(); ++i)
       {
         if (needed[i] <= 0.0) continue;
         const auto n = minMacrostate + i;
-        loadingIncrements.push_back(n);
         extendAt(n);
         if (!priority.empty())
           for (std::size_t id = first; id < end; ++id)
@@ -4014,13 +4283,22 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
           }
       }
     }
+    // Without a dominant precision target, share spare slots among the windows
+    // still failing their own checks. Score before adding exchange neighbours.
+    // Extra samples improve pooled estimates, never a primary's crossing count.
+    if (hybridTM && !priority.empty() && supported && loadingIncrements.empty() && betIncrements.empty())
+      for (auto id = first; id < end; ++id)
+        if (extend[id]) priority[id] = 1.0;
+
     // A frozen range cannot grow. Stop only after repeated, well resolved
     // violations at successive production checks with connected blocks.
-    auto& history = outputJson["output"]["tmmc"]["productionCheckHistory"][t];
     const bool excessive = supported && allBlocksConnected && ceiling - 3.0 * ceilingError > maxBoundaryProbability;
-    const bool insufficient = excessive && history.size() >= 2uz &&
-        history.back().value("cycles", 0uz) < completedCycles && history.back().value("excessiveEdge", false) &&
-        history[history.size() - 2uz].value("excessiveEdge", false);
+    // Count consecutive ceiling violations only for the same estimator.
+    const auto excessiveWithSameEstimator = [&](const nlohmann::json& check)
+    { return check.value("excessiveEdge", false) && check.value("estimator", "global") == estimator; };
+    const bool insufficient =
+        excessive && history.size() >= 2uz && history.back().value("cycles", 0uz) < completedCycles &&
+        excessiveWithSameEstimator(history.back()) && excessiveWithSameEstimator(history[history.size() - 2uz]);
     productionRangeInsufficient |= insufficient;
     if (extendAll || ceiling > maxBoundaryProbability) std::ranges::fill(flags, 1uz);
     if (swapEvery && hybridTM)
@@ -4035,11 +4313,14 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
     }
     auto& status = outputJson["output"]["tmmc"]["productionChecks"][t];
     status = {{"temperature", temperatures[t]},
+              {"estimator", estimator},
               {"cycles", completedCycles},
               {"connected", supported},
               {"allBlocksConnected", allBlocksConnected},
               {"pathDisagreements", pathDisagreements},
-              {"targetRelativeLoadingError", targetRelativeLoadingError},
+              {"targetRelativeLoadingError", nullptr},
+              {"loadingConverged", nullptr},
+              {"targetRelativeBETAreaError", nullptr},
               {"maxRelativeLoadingError", nullptr},
               {"maxRelativeLoadingErrorPressurePa", nullptr},
               {"loadingErrorIncrements", loadingIncrements},
@@ -4047,6 +4328,41 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
               {"maxCeilingProbability", nullptr},
               {"walkersToExtend", std::ranges::count(flags, 1uz)},
               {"walkerIds", nlohmann::json::array()}};
+    if (targetRelativeLoadingError)
+    {
+      status["targetRelativeLoadingError"] = *targetRelativeLoadingError;
+      status["loadingConverged"] = supported && allBlocksConnected && worstError <= *targetRelativeLoadingError;
+    }
+    if (betTarget)
+    {
+      status["targetRelativeBETAreaError"] = *betTarget;
+      status["betValid"] = betValid;
+      status["betConsecutivePasses"] = bet.passes;
+      status["betConverged"] = bet.passes == 2uz;
+      status["betErrorIncrements"] = betIncrements;
+      for (auto key : {"betArea", "betAreaError", "betRelativeAreaError", "betRelativeChange", "betWindow",
+                       "dominantBETIncrement"})
+        status[key] = nullptr;
+      if (betValid)
+      {
+        status["betArea"] = bet.fit.gravimetricArea;
+        status["betAreaError"] = bet.error;
+        status["betRelativeAreaError"] = bet.relativeError;
+        if (bet.change) status["betRelativeChange"] = *bet.change;
+        status["betWindow"] = {bet.fit.windowLow, bet.fit.windowHigh};
+        if (dominantBETError > 0.0)
+          status["dominantBETIncrement"] = {{"N", dominantBETIncrement},
+                                            {"estimatedRelativeAreaError", dominantBETError}};
+        std::print(stream,
+                   "BET at cycle {}: {:.6g} +/- {:.3g} m^2/g, relative error {:.4g} (target {:.4g}), {}/2 passes\n",
+                   completedCycles, bet.fit.gravimetricArea, bet.error, bet.relativeError, *betTarget, bet.passes);
+      }
+      else
+        std::print(stream, "BET at cycle {}: {}\n", completedCycles,
+                   bet.fit.plateauReading
+                       ? "plateau reading cannot establish BET convergence"
+                       : "a connected isotherm and valid full and fixed-window block fits are required");
+    }
     for (std::size_t id = first; id < end; ++id)
       if (extend[id]) status["walkerIds"].push_back(id);
     if (supported)
@@ -4431,7 +4747,9 @@ void ParallelTMMC::runStage(SimulationStage stage, std::size_t numberOfCycles)
   const bool exchange = swapEvery > 0uz && (stage == SimulationStage::Production || (automatic && hybridTM));
   // Bound checkpoint memory to 100 batches. Each contains numberOfBlocks
   // snapshots, so consecutive samples can be regrouped at every check.
-  const std::size_t batches = adaptive ? std::clamp(numberOfCycles / std::max(10000uz, numberOfBlocks), 1uz, 100uz) : 1uz;
+  const std::size_t batches = adaptive ? std::clamp(numberOfCycles / std::max(10000uz, numberOfBlocks),
+                                                    targetRelativeBETAreaError ? 2uz : 1uz, 100uz)
+                                       : 1uz;
   const std::size_t snapshotCount = numberOfBlocks * batches;
   bool productionEnded = false;
 
@@ -4689,7 +5007,7 @@ void ParallelTMMC::runStage(SimulationStage stage, std::size_t numberOfCycles)
     {
       std::vector<double> priority(numberOfWalkers);
       productionConverged = checkProduction(completedCycles, priority);
-      if (adaptiveWalkers && !sharedBias && !productionConverged && !productionRangeInsufficient &&
+      if (adaptiveWalkers && (hybridTM || !sharedBias) && !productionConverged && !productionRangeInsufficient &&
           completedCycles < numberOfCycles)
         scheduleHelpers(completedCycles, completedCycles * batches / numberOfCycles + 1uz < batches, priority);
       else if (!helpers.empty())
@@ -4749,7 +5067,7 @@ void ParallelTMMC::runStage(SimulationStage stage, std::size_t numberOfCycles)
     else if (!productionConverged)
       std::print(stream,
                  "WARNING: automatic production reached {} cycles without convergence. Check coverage, overlap, "
-                 "loading errors and the upper bound.\n",
+                 "precision targets and the upper bound.\n",
                  numberOfCycles);
   }
   if (automatic) writeAutomaticEquilibration();
@@ -4842,11 +5160,9 @@ void ParallelTMMC::output()
     constexpr auto move = Move::Types::FractionalIdentityExchange;
     if (fractionalIdentityExchangeFraction == 0.0 && component.mc_moves_probabilities.getProbability(move) == 0.0)
       continue;
-    // Early version 5 checkpoints kept counts outside the shared move statistics.
     const auto& counts = std::get<MoveStatistics<double>>(component.mc_moves_statistics[move]);
-    stats["fractionalIdentityExchange"][id] = {
-        {"trials", static_cast<std::size_t>(counts.totalCounts) + (identityTrials.empty() ? 0uz : identityTrials[id])},
-        {"accepted", static_cast<std::size_t>(counts.totalAccepted) + (identityAccepted.empty() ? 0uz : identityAccepted[id])}};
+    stats["fractionalIdentityExchange"][id] = {{"trials", static_cast<std::size_t>(counts.totalCounts)},
+                                               {"accepted", static_cast<std::size_t>(counts.totalAccepted)}};
   }
   stats["helperSteps"] = helperSteps;
   stats["helperWarmupSteps"] = helperWarmupSteps;
@@ -4909,8 +5225,9 @@ void ParallelTMMC::output()
     outputJson["output"]["tmmc"]["coverage"][walkerId] = {
         {"temperature", system.temperature},
         {"window", std::vector<std::size_t>{system.tmmc.minMacrostate, system.tmmc.maxMacrostate}},
-        {"missingLinks", missingLinks(system.tmmc.cmatrix, system.tmmc.lambdaAttempts, system.tmmc.minMacrostate,
-                                      system.tmmc.lambdaBinCount())},
+        {"missingLinks",
+         missingLinks(localFugacity ? system.tmmc.localCMatrix : system.tmmc.cmatrix, system.tmmc.lambdaAttempts,
+                      system.tmmc.minMacrostate, system.tmmc.lambdaBinCount())},
         {"visited", visited},
         {"states", histogram.size()},
         {"minVisits", minVisits},
@@ -4948,7 +5265,7 @@ void ParallelTMMC::output()
 
 // Compare neighboring walkers at the same temperature before pooling their production rows.
 // The absolute tolerance is a diagnostic on the same log scale as the block-error warning.
-static void reportWindowOverlap(ParallelTMMC& driver, std::size_t temperatureIndex, double logZero,
+static void reportWindowOverlap(ParallelTMMC& driver, std::size_t temperatureIndex, std::span<const double> shifts,
                                 double logZeroThreshold)
 {
   if (driver.walkersPerTemperature() < 2uz) return;
@@ -4960,8 +5277,7 @@ static void reportWindowOverlap(ParallelTMMC& driver, std::size_t temperatureInd
     const std::size_t walker = driver.walkerIndex(temperatureIndex, window);
     const TransitionMatrix& matrix = driver.systems[walker].tmmc;
     const auto rows = driver.productionCollectionMatrix(walker);
-    return tmmcLogIncrements(std::span(rows).first(matrix.cmatrix.size()), matrix.numberOfMoleculeStates(),
-                             matrix.lambdaBinCount(), logZero, logZeroThreshold, matrix.lambdaAttempts);
+    return productionIncrements(matrix, std::span(rows).first(matrix.cmatrix.size()), driver.minMacrostate, shifts);
   };
 
   std::vector<double> left = increments(0uz);
@@ -5025,11 +5341,11 @@ namespace
 // The uncertainty of their difference includes their covariance.
 struct PairedEstimate
 {
-  std::vector<double> local;
-  std::vector<std::vector<double>> jackknife;
+  std::vector<double> global;
+  std::vector<std::vector<double>> globalJackknife;
 
   template <typename Measure>
-  nlohmann::json compare(const std::vector<double>& global, const std::vector<std::vector<double>>& samples,
+  nlohmann::json compare(const std::vector<double>& local, const std::vector<std::vector<double>>& samples,
                          Measure measure) const
   {
     nlohmann::json result = {{"global", nullptr}, {"local", nullptr}, {"difference", nullptr},
@@ -5038,66 +5354,32 @@ struct PairedEstimate
     const auto b = measure(local);
     if (a) result["global"] = *a;
     if (b) result["local"] = *b;
-    if (!a || !b) return result;
-    result["difference"] = *b - *a;
+    if (a && b) result["difference"] = *b - *a;
     const auto blocks = samples.size();
     if (blocks < 3uz) return result;
     std::vector<double> x, y, difference;
     for (std::size_t i = 0; i < blocks; ++i)
     {
-      const auto u = measure(samples[i]);
-      const auto v = measure(jackknife[i]);
-      if (!u || !v) return result;
-      x.push_back(*u);
-      y.push_back(*v);
-      difference.push_back(*v - *u);
+      const auto u = measure(globalJackknife[i]);
+      const auto v = measure(samples[i]);
+      if (u) x.push_back(*u);
+      if (v) y.push_back(*v);
+      if (u && v) difference.push_back(*v - *u);
     }
-    result["globalError"] = jackknifeErrorEstimate(x, *a, blocks);
-    result["localError"] = jackknifeErrorEstimate(y, *b, blocks);
-    result["differenceError"] = jackknifeErrorEstimate(difference, *b - *a, blocks);
+    if (a && x.size() == blocks) result["globalError"] = jackknifeErrorEstimate(x, *a, blocks);
+    if (b && y.size() == blocks) result["localError"] = jackknifeErrorEstimate(y, *b, blocks);
+    if (a && b && difference.size() == blocks)
+      result["differenceError"] = jackknifeErrorEstimate(difference, *b - *a, blocks);
     return result;
   }
 };
 
-struct LocalFugacityComparison
-{
-  std::vector<double> shifts;
-  PairedEstimate distribution, chain;
-
-  void collect(ParallelTMMC& driver, std::size_t temperature, std::size_t blocks)
-  {
-    const auto bins = driver.systems.front().tmmc.lambdaBinCount();
-    const auto count = (driver.maxMacrostate - driver.minMacrostate) * bins;
-    std::vector<double> ratios(count + 2uz, 0.0);
-    for (std::size_t w = 0; w < driver.walkersPerTemperature(); ++w)
-    {
-      const auto& m = driver.systems[driver.walkerIndex(temperature, w)].tmmc;
-      const auto offset = (m.minMacrostate - driver.minMacrostate) * bins;
-      for (std::size_t j = 0; j < m.localFugacityRatio.size(); ++j)
-      {
-        auto& ratio = ratios.at(offset + j);
-        if (ratio > 0.0 && ratio != m.localFugacityRatio[j])
-          throw std::runtime_error("ParallelTMMC: inconsistent fugacities on overlapping links");
-        ratio = m.localFugacityRatio[j];
-      }
-    }
-    for (std::size_t i = 1; i <= count; ++i)
-    {
-      if (!(ratios[i] > 0.0)) throw std::runtime_error("ParallelTMMC: missing local reference");
-      shifts.push_back(std::log(ratios[i]));
-    }
-    distribution.local = driver.pooledLogPi(temperature, std::nullopt, false, false, nullptr, shifts,
-                                             bins > 1uz ? &chain.local : nullptr);
-    for (std::size_t b = 0; b < blocks; ++b)
-      distribution.jackknife.push_back(driver.pooledLogPi(temperature, b, true, false, nullptr, shifts,
-                                                           bins > 1uz ? &chain.jackknife.emplace_back() : nullptr));
-  }
-};
 }  // namespace
 
 void ParallelTMMC::performTransitionMatrixAnalysis()
 {
   reweightedIsotherms.clear();
+  outputJson["output"]["tmmc"]["productionEstimator"] = localFugacity ? "local" : "global";
   outputJson["output"]["tmmc"]["windowOverlap"] = nlohmann::json::array();
   outputJson["output"]["tmmc"]["pathways"] = nlohmann::json::array();
 
@@ -5259,7 +5541,8 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
     auto fugacityOfPressure = [&](double pressurePa)
     { return tmmcFugacity(windowFront, numberOfTemperatures, pressurePa, vaporRoot); };
 
-    reportWindowOverlap(*this, temperatureIndex, logZero, logZeroThreshold);
+    const auto shifts = productionLogRatios(*this, temperatureIndex);
+    reportWindowOverlap(*this, temperatureIndex, shifts, logZeroThreshold);
 
     std::size_t availableBlocks = numberOfBlocks;
     for (std::size_t windowIndex = 0; windowIndex < walkersPerTemperature(); ++windowIndex)
@@ -5271,15 +5554,15 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
     const bool compareChain = localFugacity && nLambda > 1uz;
     std::vector<double> chain;
     std::vector<std::vector<double>> jackknifeChain;
-    const auto logPi = pooledLogPi(temperatureIndex, std::nullopt, false, true, nullptr, {},
-                                   compareChain ? &chain : nullptr);
+    const auto logPi =
+        pooledLogPi(temperatureIndex, std::nullopt, false, true, nullptr, shifts, compareChain ? &chain : nullptr);
     std::vector<std::vector<double>> blockLogPi;
     std::vector<std::vector<double>> jackknifeLogPi;
     for (std::size_t block = 0; block < availableBlocks; ++block)
     {
-      blockLogPi.push_back(pooledLogPi(temperatureIndex, block, false));
-      jackknifeLogPi.push_back(pooledLogPi(temperatureIndex, block, true, false, nullptr, {},
-                                            compareChain ? &jackknifeChain.emplace_back() : nullptr));
+      blockLogPi.push_back(pooledLogPi(temperatureIndex, block, false, false, nullptr, shifts));
+      jackknifeLogPi.push_back(pooledLogPi(temperatureIndex, block, true, false, nullptr, shifts,
+                                           compareChain ? &jackknifeChain.emplace_back() : nullptr));
     }
 
     // How well the collection matrix supports every increment ln Pi(N+1) - ln Pi(N): the number of blocks that
@@ -5410,6 +5693,7 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
       std::print(lnpiFile, "# at the reference fugacity {:.6e} [Pa] (reference pressure {:.6e} [Pa])\n",
                  referenceFugacity * Units::PressureConversionFactor, referencePressure);
       std::print(lnpiFile, "# window collection matrices pooled on the global macrostate grid (production only)\n");
+      if (localFugacity) std::print(lnpiFile, "# local transition weights corrected to the reference fugacity\n");
       if (nLambda > 1uz)
       {
         std::print(lnpiFile,
@@ -5477,38 +5761,48 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
     const bool errorsAvailable =
         fullSupport && availableBlocks >= 3uz && std::ranges::all_of(jackknifeLogPi, connected);
     auto& validity = outputJson["output"]["tmmc"]["isothermSupport"][temperatureIndex];
-    LocalFugacityComparison comparison;
+    PairedEstimate pairedPi, hops;
     if (localFugacity)
     {
-      comparison.collect(*this, temperatureIndex, availableBlocks);
+      // Reconstruct the global control separately, without overwriting
+      // primary support diagnostics or the selected isotherm.
+      pairedPi.global =
+          pooledLogPi(temperatureIndex, std::nullopt, false, false, nullptr, {}, compareChain ? &hops.global : nullptr);
+      for (std::size_t b = 0; b < availableBlocks; ++b)
+        pairedPi.globalJackknife.push_back(pooledLogPi(temperatureIndex, b, true, false, nullptr, {},
+                                                       compareChain ? &hops.globalJackknife.emplace_back() : nullptr));
       auto& report = outputJson["output"]["tmmc"]["localFugacity"][temperatureIndex];
-      report = {{"temperature", temperature}, {"connected", connected(comparison.distribution.local)},
+      report = {{"temperature", temperature},
+                {"connected", fullSupport},
+                {"globalConnected", connected(pairedPi.global)},
                 {"ceilingProbabilityLimit", maxBoundaryProbability},
                 {"referenceFugacityPa", referenceFugacity * Units::PressureConversionFactor}};
       // Each hop has its own normalization, including the last-bin crossing.
       // Keep the existing integer report indexed by N, with the net log shift.
       for (std::size_t k = 0; k < chain.size(); ++k)
       {
-        auto hop = comparison.chain.compare(chain, jackknifeChain, [&](const auto& values) -> std::optional<double>
-        {
-          if (values[k] <= logZeroThreshold) return std::nullopt;
-          return values[k];
-        });
+        auto hop = hops.compare(chain, jackknifeChain,
+                                [&](const auto& values) -> std::optional<double>
+                                {
+                                  if (values[k] <= logZeroThreshold) return std::nullopt;
+                                  return values[k];
+                                });
         hop["N"] = minMacrostate + k / nLambda;
         hop["lambdaBin"] = k % nLambda;
-        hop["logReferenceRatio"] = comparison.shifts[k];
+        hop["logReferenceRatio"] = shifts[k];
         report["lambdaIncrements"].push_back(std::move(hop));
       }
       for (std::size_t i = 0; i + 1uz < logPi.size(); ++i)
       {
-        auto link = comparison.distribution.compare(logPi, jackknifeLogPi, [&](const auto& pi) -> std::optional<double>
-        {
-          if (!hasIncrement(pi, i)) return std::nullopt;
-          return pi[i + 1uz] - pi[i];
-        });
+        auto link = pairedPi.compare(logPi, jackknifeLogPi,
+                                     [&](const auto& pi) -> std::optional<double>
+                                     {
+                                       if (!hasIncrement(pi, i)) return std::nullopt;
+                                       return pi[i + 1uz] - pi[i];
+                                     });
         link["N"] = minMacrostate + i;
-        const auto shifts = std::span(comparison.shifts).subspan(i * nLambda, nLambda);
-        link["logFugacityRatio"] = std::accumulate(shifts.begin(), shifts.end(), 0.0);
+        const auto path = std::span(shifts).subspan(i * nLambda, nLambda);
+        link["logFugacityRatio"] = std::accumulate(path.begin(), path.end(), 0.0);
         report["increments"].push_back(std::move(link));
       }
     }
@@ -5545,6 +5839,8 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
         branchFiles[branch].open(branchFileNames[branch], std::ios::trunc);
         std::print(branchFiles[branch], "# Parallel TMMC: {} at {} [K] ({})\n", branchDescriptions[branch], temperature,
                    frontComponent.name);
+        if (localFugacity)
+          std::print(branchFiles[branch], "# local transition weights corrected to the reference fugacity\n");
         std::print(branchFiles[branch], "# jackknife errors over the blocks of production\n");
         std::print(branchFiles[branch], "# nan indicates disconnected support or an unavailable error estimate\n");
         std::print(branchFiles[branch],
@@ -5569,26 +5865,23 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
       for (std::size_t pressureIndex = 0; pressureIndex < reweightingNumberOfPressures; ++pressureIndex)
       {
         const double targetPressure =
-            reweightingNumberOfPressures == 1uz
-                ? reweightingPressureRange.first
-                : std::exp(logPressureMinimum + static_cast<double>(pressureIndex) *
-                                                    (logPressureMaximum - logPressureMinimum) /
-                                                    static_cast<double>(reweightingNumberOfPressures - 1uz));
+            gridPressure(reweightingPressureRange, reweightingNumberOfPressures, pressureIndex);
         const double fugacityInternal = fugacityOfPressure(targetPressure);
         const double delta = logBetaFugacityToDelta(fugacityInternal);
 
         const auto [loadings, bimodal] = branchLoadings(logPi, delta);
         if (localFugacity)
         {
-          auto point = comparison.distribution.compare(logPi, jackknifeLogPi, [&](const auto& pi) -> std::optional<double>
-          {
-            if (!connected(pi)) return std::nullopt;
-            return meanAndCeiling(pi, delta, minMacrostate).first;
-          });
+          auto point = pairedPi.compare(logPi, jackknifeLogPi,
+                                        [&](const auto& pi) -> std::optional<double>
+                                        {
+                                          if (!connected(pi)) return std::nullopt;
+                                          return meanAndCeiling(pi, delta, minMacrostate).first;
+                                        });
           point["pressurePa"] = targetPressure;
-          if (fullSupport) point["globalCeilingProbability"] = meanAndCeiling(logPi, delta, minMacrostate).second;
-          if (connected(comparison.distribution.local))
-            point["localCeilingProbability"] = meanAndCeiling(comparison.distribution.local, delta, minMacrostate).second;
+          if (connected(pairedPi.global))
+            point["globalCeilingProbability"] = meanAndCeiling(pairedPi.global, delta, minMacrostate).second;
+          if (fullSupport) point["localCeilingProbability"] = meanAndCeiling(logPi, delta, minMacrostate).second;
           outputJson["output"]["tmmc"]["localFugacity"][temperatureIndex]["equilibrium"].push_back(std::move(point));
         }
         if (fullSupport && meanAndCeiling(logPi, delta, minMacrostate).second > maxBoundaryProbability)
@@ -5742,21 +6035,24 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
           if (localFugacity && branchIndex == 0uz && !bet.plateauReading && bet.monolayerCapacity > 0.0 &&
               bet.windowHigh > bet.windowLow)
           {
-            // Hold the conventional fit window fixed for both estimates.
-            auto area = comparison.distribution.compare(logPi, jackknifeLogPi, [&](const auto& pi) -> std::optional<double>
-            {
-              if (!connected(pi)) return std::nullopt;
-              std::vector<SimulatedIsothermPoint> points;
-              for (const auto& point : *branchPoints)
-              {
-                const double delta = logBetaFugacityToDelta(point.fugacity / Units::PressureConversionFactor);
-                points.push_back({point.pressure, toMoleculesPerUnitCell * meanAndCeiling(pi, delta, minMacrostate).first});
-              }
-              const auto fit = fitNitrogenBETFixedWindow(points, unitCellMass, unitCellVolume, bet.windowLow,
-                                                        bet.windowHigh, probe);
-              if (!(fit.gravimetricArea > 0.0)) return std::nullopt;
-              return fit.gravimetricArea;
-            });
+            // Use the primary fit window for both estimates.
+            auto area = pairedPi.compare(
+                logPi, jackknifeLogPi,
+                [&](const auto& pi) -> std::optional<double>
+                {
+                  if (!connected(pi)) return std::nullopt;
+                  std::vector<SimulatedIsothermPoint> points;
+                  for (const auto& point : *branchPoints)
+                  {
+                    const double delta = logBetaFugacityToDelta(point.fugacity / Units::PressureConversionFactor);
+                    points.push_back(
+                        {point.pressure, toMoleculesPerUnitCell * meanAndCeiling(pi, delta, minMacrostate).first});
+                  }
+                  const auto fit = fitNitrogenBETFixedWindow(points, unitCellMass, unitCellVolume, bet.windowLow,
+                                                             bet.windowHigh, probe);
+                  if (!(fit.gravimetricArea > 0.0)) return std::nullopt;
+                  return fit.gravimetricArea;
+                });
             area["window"] = {bet.windowLow, bet.windowHigh};
             outputJson["output"]["tmmc"]["localFugacity"][temperatureIndex]["betArea"] = std::move(area);
           }
@@ -6434,6 +6730,7 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const Parall
   archive << ptmmc.minimumWalkersPerWindow;
   archive << ptmmc.swapEvery;
   archive << ptmmc.targetRelativeLoadingError;
+  archive << ptmmc.targetRelativeBETAreaError;
   archive << ptmmc.optimizeLambda;
   archive << ptmmc.activeWalkers;
   archive << ptmmc.productionConverged;
@@ -6468,8 +6765,6 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const Parall
   }
 
   archive << ptmmc.fractionalIdentityExchangeFraction;
-  archive << ptmmc.identityTrials;
-  archive << ptmmc.identityAccepted;
   archive << ptmmc.adaptiveCeiling;
   archive << ptmmc.denseScoutDone;
   archive << ptmmc.ceilingFloor;
@@ -6510,12 +6805,9 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
 {
   std::uint64_t versionNumber;
   archive >> versionNumber;
-  if (versionNumber > ptmmc.versionNumber)
-  {
-    const std::source_location& location = std::source_location::current();
-    throw std::runtime_error(std::format("Invalid version reading 'ParallelTMMC' at line {} in file {}\n",
-                                         location.line(), location.file_name()));
-  }
+  if (versionNumber != 1 && versionNumber != ptmmc.versionNumber)
+    throw std::runtime_error(std::format("ParallelTMMC restart format {} is incompatible with format {}.",
+                                         versionNumber, ptmmc.versionNumber));
 
   archive >> ptmmc.random;
 
@@ -6524,7 +6816,7 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
   archive >> ptmmc.numberOfInitializationCycles;
   archive >> ptmmc.numberOfEquilibrationCycles;
   ptmmc.automaticEquilibration = false;
-  if (versionNumber >= 2) archive >> ptmmc.automaticEquilibration;
+  if (versionNumber != 1) archive >> ptmmc.automaticEquilibration;
 
   archive >> ptmmc.printEvery;
   archive >> ptmmc.optimizeMCMovesEvery;
@@ -6557,7 +6849,7 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
   archive >> ptmmc.productionStartCollectionMatrices;
   archive >> ptmmc.productionStartHistograms;
 
-  if (versionNumber < 2)
+  if (versionNumber == 1)
   {
     // the test-insertion statistics of the removed Widom anchor: read past and dropped
     std::vector<std::vector<double>> weightSums;
@@ -6583,7 +6875,7 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
   archive >> ptmmc.autoMacroStateMaximum;
   archive >> ptmmc.nitrogenBETPressurePlan;
   archive >> ptmmc.nitrogenBETFillingCeiling;
-  if (versionNumber < 2)
+  if (versionNumber == 1)
   {
     std::vector<std::vector<std::vector<double>>> blockWeightSums;
     std::vector<std::vector<std::vector<std::size_t>>> blockInsertions;
@@ -6598,9 +6890,43 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
   ptmmc.walkerJsons.clear();
   for (const std::string& walkerJson : jsons) ptmmc.walkerJsons.push_back(nlohmann::json::parse(walkerJson));
 
-  // (an older file: the target stays that of the input)
   ptmmc.windowTravelTests.clear();
-  if (versionNumber >= 2)
+  ptmmc.productionTravel.clear();
+  ptmmc.helpers.clear();
+  ptmmc.equilibrationHelpers.clear();
+  if (versionNumber == 1)
+  {
+    // RASPA 3.1.0 used fixed windows and run lengths. Keep the input's
+    // Wang-Landau warning threshold, but discard any adaptive state.
+    ptmmc.equilibrationWangLandauSteps.clear();
+    ptmmc.automaticWindows = ptmmc.automaticProduction = false;
+    ptmmc.minimumWalkersPerWindow = 1uz;
+    ptmmc.swapEvery = 0uz;
+    ptmmc.targetRelativeLoadingError = 0.01;
+    ptmmc.targetRelativeBETAreaError.reset();
+    ptmmc.optimizeLambda = ptmmc.adaptiveWalkers = false;
+    ptmmc.activeWalkers.clear();
+    ptmmc.productionConverged = ptmmc.productionRangeInsufficient = false;
+    ptmmc.exchangeAttempts = ptmmc.exchangeAccepted = 0uz;
+    ptmmc.equilibrationExchangeAttempts = ptmmc.equilibrationExchangeAccepted = 0uz;
+    ptmmc.helperSteps = ptmmc.helperWarmupSteps = 0uz;
+    ptmmc.helperTargets.clear();
+    ptmmc.helperBlocks.clear();
+    ptmmc.helperHistograms.clear();
+    ptmmc.fractionalIdentityExchangeFraction = 0.0;
+    ptmmc.adaptiveCeiling = ptmmc.denseScoutDone = ptmmc.ceilingFinalized = false;
+    ptmmc.ceilingFloor = ptmmc.ceilingLimit = ptmmc.previousCeilingProposal = 0uz;
+    ptmmc.stableCeilingSince = ptmmc.stableCeilingChecks = ptmmc.unsafeCeilingChecks = 0uz;
+    ptmmc.lastCeilingProbability = -1.0;
+    ptmmc.lastCeilingMass = 0.0;
+    ptmmc.sharedBias = ptmmc.hybridTM = ptmmc.vaporRoot = false;
+    ptmmc.previousSharedIncrements.clear();
+    ptmmc.previousSharedMass.clear();
+    ptmmc.localFugacity = ptmmc.localFugacityRefinement = false;
+    ptmmc.refinementTolerances = {};
+    ptmmc.seedProbes.clear();
+  }
+  else
   {
     archive >> ptmmc.wangLandauTarget;
     archive >> ptmmc.equilibrationWangLandauSteps;
@@ -6608,6 +6934,8 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
     archive >> ptmmc.windowTestCycles;
     std::size_t numberOfTests{};
     archive >> numberOfTests;
+    if (numberOfTests > ptmmc.numberOfWalkers)
+      throw std::runtime_error("ParallelTMMC: invalid window test count in restart");
     ptmmc.windowTravelTests.resize(numberOfTests);
     for (WindowTravelTest& test : ptmmc.windowTravelTests)
     {
@@ -6618,106 +6946,66 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
       archive >> test.cycles;
       archive >> test.testCycles;
       archive >> test.failedTests;
-      if (versionNumber >= 8) archive >> test.pooledBias;
-      if (versionNumber >= 9)
-      {
-        archive >> test.refining;
-        archive >> test.explorationAttempts;
-        archive >> test.heldSamples;
-        archive >> test.maxUp;
-        archive >> test.maxDown;
-      }
-      if (versionNumber >= 10)
-      {
-        archive >> test.refinementStart;
-        archive >> test.batchCycle;
-        archive >> test.batchMembers;
-        archive >> test.batchTotals;
-        archive >> test.recoveryLink;
-      }
-      if (versionNumber >= 12)
-      {
-        archive >> test.localMaxUp;
-        archive >> test.localMaxDown;
-        archive >> test.batchCounts;
-        archive >> test.batchDuration;
-        // Older checkpoints could schedule a wait of hundreds of thousands of cycles.
-        test.batchDuration = std::min(test.batchDuration, maximumRefinementBatchCycles);
-        archive >> test.batchDisagreed;
-      }
-      if (versionNumber >= 13)
-      {
-        archive >> test.localReferencesAdjusted;
-        archive >> test.lastCoverageCorrection;
-      }
-      if (versionNumber >= 14)
-      {
-        archive >> test.bestCoverage;
-        archive >> test.lastCoverageProgress;
-      }
-      if (versionNumber >= 15) archive >> test.localAttemptStart;
-      if (versionNumber >= 17) archive >> test.recenteredWeakLinks;
-      if (versionNumber >= 18)
-      {
-        archive >> test.squares >> test.localSquares >> test.savedBias >> test.stabilityTotals;
-        archive >> test.stabilityCycle >> test.stableIntervals;
-      }
-      else
-      {
-        // Old snapshots lack second moments. Retain the bias and cumulative
-        // samples and take a new baseline before comparing disjoint batches.
-        test.batchTotals.clear();
-        test.batchCounts.clear();
-        test.batchMembers.clear();
-        test.batchDuration = 0;
-        test.batchDisagreed = false;
-        test.batchCycle = test.stabilityCycle = ptmmc.cyclesCompletedThisStage;
-      }
+      archive >> test.pooledBias;
+      archive >> test.refining;
+      archive >> test.explorationAttempts;
+      archive >> test.heldSamples;
+      archive >> test.maxUp;
+      archive >> test.maxDown;
+      archive >> test.refinementStart;
+      archive >> test.batchCycle;
+      archive >> test.batchMembers;
+      archive >> test.batchTotals;
+      archive >> test.recoveryLink;
+      archive >> test.localMaxUp;
+      archive >> test.localMaxDown;
+      archive >> test.batchCounts;
+      archive >> test.batchDuration;
+      archive >> test.batchDisagreed;
+      archive >> test.localReferencesAdjusted;
+      archive >> test.lastCoverageCorrection;
+      archive >> test.bestCoverage;
+      archive >> test.lastCoverageProgress;
+      archive >> test.localAttemptStart;
+      archive >> test.recenteredWeakLinks;
+      archive >> test.squares >> test.localSquares >> test.savedBias >> test.stabilityTotals;
+      archive >> test.stabilityCycle >> test.stableIntervals;
     }
-  }
 
-  ptmmc.productionTravel.clear();
-  ptmmc.activeWalkers.clear();
-  ptmmc.minimumWalkersPerWindow = 1uz;
-  ptmmc.automaticWindows = ptmmc.automaticProduction = false;
-  ptmmc.swapEvery = 0uz;
-  if (versionNumber >= 3)
-  {
     archive >> ptmmc.automaticWindows;
     archive >> ptmmc.automaticProduction;
     archive >> ptmmc.minimumWalkersPerWindow;
     archive >> ptmmc.swapEvery;
     archive >> ptmmc.targetRelativeLoadingError;
+    archive >> ptmmc.targetRelativeBETAreaError;
+    if (!validProductionTargets(ptmmc.targetRelativeLoadingError, ptmmc.targetRelativeBETAreaError) ||
+        (ptmmc.targetRelativeBETAreaError &&
+         (!ptmmc.automaticProduction || !ptmmc.computeBET || ptmmc.systems.empty() ||
+          !ptmmc.systems.front().framework || !ptmmc.numberOfBlocks ||
+          ptmmc.numberOfProductionCycles / ptmmc.numberOfBlocks < 2uz ||
+          (!ptmmc.targetRelativeLoadingError && ptmmc.numberOfTemperatures > 1uz))))
+      throw std::runtime_error("ParallelTMMC: invalid production targets in restart");
     archive >> ptmmc.optimizeLambda;
     archive >> ptmmc.activeWalkers;
     archive >> ptmmc.productionConverged;
     archive >> ptmmc.exchangeAttempts;
     archive >> ptmmc.exchangeAccepted;
-    std::size_t count{};
-    archive >> count;
-    if ((count != 0uz && count != ptmmc.numberOfWalkers) || ptmmc.minimumWalkersPerWindow == 0uz ||
+    std::size_t productionCount{};
+    archive >> productionCount;
+    if ((productionCount != 0uz && productionCount != ptmmc.numberOfWalkers) || ptmmc.minimumWalkersPerWindow == 0uz ||
         ptmmc.numberOfTemperatures * ptmmc.walkersPerTemperature() != ptmmc.systems.size() ||
         ptmmc.numberOfWalkers != ptmmc.systems.size() ||
         (ptmmc.automaticProduction && ptmmc.simulationStage == ParallelTMMC::SimulationStage::Production &&
-         (ptmmc.activeWalkers.size() != count || count != ptmmc.numberOfWalkers)))
+         (ptmmc.activeWalkers.size() != productionCount || productionCount != ptmmc.numberOfWalkers)))
       throw std::runtime_error("ParallelTMMC: inconsistent walker layout in restart");
-    ptmmc.productionTravel.resize(count);
+    ptmmc.productionTravel.resize(productionCount);
     for (auto& test : ptmmc.productionTravel)
     {
       test.biasHeld = true;
       archive >> test.lastEnd;
       archive >> test.crossings;
     }
-  }
 
-  ptmmc.adaptiveWalkers = false;
-  ptmmc.helperSteps = ptmmc.helperWarmupSteps = 0uz;
-  ptmmc.helperTargets.clear();
-  ptmmc.helperBlocks.clear();
-  ptmmc.helperHistograms.clear();
-  ptmmc.helpers.clear();
-  if (versionNumber >= 4)
-  {
     archive >> ptmmc.adaptiveWalkers;
     std::size_t savedThreads{};
     archive >> savedThreads;
@@ -6728,9 +7016,9 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
     archive >> ptmmc.helperTargets;
     archive >> ptmmc.helperBlocks;
     archive >> ptmmc.helperHistograms;
-    std::size_t count{};
-    archive >> count;
-    if (count > ptmmc.numberOfWalkers || ptmmc.helperBlocks.size() != ptmmc.helperTargets.size() ||
+    std::size_t helperCount{};
+    archive >> helperCount;
+    if (helperCount > ptmmc.numberOfWalkers || ptmmc.helperBlocks.size() != ptmmc.helperTargets.size() ||
         (!ptmmc.helperHistograms.empty() && ptmmc.helperHistograms.size() != ptmmc.numberOfWalkers))
       throw std::runtime_error("ParallelTMMC: inconsistent helper layout in restart");
     for (std::size_t i = 0; i < ptmmc.helperBlocks.size(); ++i)
@@ -6750,7 +7038,7 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
       if (!hist.empty() && hist.size() != ptmmc.systems[id].tmmc.histogram.size())
         throw std::runtime_error("ParallelTMMC: invalid supplemental histogram in restart");
     }
-    ptmmc.helpers.resize(count);
+    ptmmc.helpers.resize(helperCount);
     auto occupied = ptmmc.activeWalkers;
     for (auto& helper : ptmmc.helpers)
     {
@@ -6781,22 +7069,8 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
           m.lambdaAttempts.size() != parent.lambdaAttempts.size() || m.directCBMC.size() != parent.directCBMC.size())
         throw std::runtime_error("ParallelTMMC: incompatible helper window in restart");
     }
-  }
 
-  ptmmc.identityTrials.clear();
-  ptmmc.identityAccepted.clear();
-  if (versionNumber >= 5)
-  {
     archive >> ptmmc.fractionalIdentityExchangeFraction;
-    archive >> ptmmc.identityTrials;
-    archive >> ptmmc.identityAccepted;
-    if (ptmmc.identityTrials.size() != ptmmc.identityAccepted.size() ||
-        (!ptmmc.identityTrials.empty() && ptmmc.identityTrials.size() != ptmmc.numberOfWalkers))
-      throw std::runtime_error("ParallelTMMC: invalid identity exchange statistics in restart");
-  }
-  ptmmc.adaptiveCeiling = false;
-  if (versionNumber >= 6)
-  {
     archive >> ptmmc.adaptiveCeiling;
     archive >> ptmmc.denseScoutDone;
     archive >> ptmmc.ceilingFloor;
@@ -6806,11 +7080,7 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
         ptmmc.numberOfTemperatures != 1uz || ptmmc.ceilingLimit < ptmmc.maxMacrostate ||
         ptmmc.ceilingFloor > ptmmc.maxMacrostate))
       throw std::runtime_error("ParallelTMMC: invalid adaptive ceiling in restart");
-  }
-  ptmmc.sharedBias = false;
-  ptmmc.previousSharedIncrements.clear();
-  if (versionNumber >= 7)
-  {
+
     archive >> ptmmc.sharedBias;
     archive >> ptmmc.previousSharedIncrements;
     if (ptmmc.sharedBias && (!ptmmc.automaticWindows || !ptmmc.automaticEquilibration ||
@@ -6818,12 +7088,7 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
                              (!ptmmc.previousSharedIncrements.empty() &&
                               ptmmc.previousSharedIncrements.size() != ptmmc.numberOfTemperatures)))
       throw std::runtime_error("ParallelTMMC: invalid shared bias restart");
-  }
-  ptmmc.previousSharedMass.clear();
-  ptmmc.stableCeilingSince = ptmmc.stableCeilingChecks = 0uz;
-  ptmmc.ceilingFinalized = false;
-  if (versionNumber >= 8)
-  {
+
     archive >> ptmmc.previousSharedMass;
     archive >> ptmmc.stableCeilingSince;
     archive >> ptmmc.stableCeilingChecks;
@@ -6831,13 +7096,7 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
     if ((!ptmmc.previousSharedMass.empty() && ptmmc.previousSharedMass.size() != ptmmc.numberOfTemperatures) ||
         (ptmmc.ceilingFinalized && !(ptmmc.sharedBias && ptmmc.adaptiveCeiling)))
       throw std::runtime_error("ParallelTMMC: invalid pooled sampling history in restart");
-  }
-  ptmmc.hybridTM = ptmmc.vaporRoot = ptmmc.productionRangeInsufficient = false;
-  ptmmc.equilibrationExchangeAttempts = ptmmc.equilibrationExchangeAccepted = ptmmc.unsafeCeilingChecks = 0uz;
-  ptmmc.lastCeilingProbability = -1.0;
-  ptmmc.lastCeilingMass = 0.0;
-  if (versionNumber >= 9)
-  {
+
     archive >> ptmmc.hybridTM;
     archive >> ptmmc.vaporRoot;
     archive >> ptmmc.lastCeilingProbability;
@@ -6878,49 +7137,40 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
                                    test.maxUp.size() != ptmmc.systems[id].tmmc.cmatrix.size())))
         throw std::runtime_error("ParallelTMMC: invalid link support in restart");
     }
-  }
-  ptmmc.localFugacity = false;
-  if (versionNumber >= 11) archive >> ptmmc.localFugacity;
-  ptmmc.localFugacityRefinement = false;
-  if (versionNumber >= 12) archive >> ptmmc.localFugacityRefinement;
-  ptmmc.refinementTolerances = {};
-  if (versionNumber >= 16)
-  {
+
+    archive >> ptmmc.localFugacity;
+    archive >> ptmmc.localFugacityRefinement;
     archive >> ptmmc.refinementTolerances.linkDrift;
     archive >> ptmmc.refinementTolerances.windowDrift;
     archive >> ptmmc.refinementTolerances.biasChange;
     ptmmc.refinementTolerances.validate();
-  }
-  if (ptmmc.localFugacityRefinement && !ptmmc.hybridTM)
-    throw std::runtime_error("ParallelTMMC: local refinement requires HybridTM in restart");
-  const bool localProduction =
-      ptmmc.localFugacity && ptmmc.simulationStage == ParallelTMMC::SimulationStage::Production;
-  for (std::size_t id = 0; id < ptmmc.systems.size(); ++id)
-  {
-    const auto& matrix = ptmmc.systems[id].tmmc;
-    const bool localRefining = ptmmc.localFugacityRefinement &&
-        ptmmc.simulationStage == ParallelTMMC::SimulationStage::Equilibration &&
-        id < ptmmc.windowTravelTests.size() && ptmmc.windowTravelTests[id].refining;
-    if ((localProduction || localRefining) == matrix.localCMatrix.empty() ||
-        ((ptmmc.localFugacity || ptmmc.localFugacityRefinement) && matrix.lambdaChain() &&
-         (versionNumber < 15 || !matrix.directCBMC.empty())) ||
-        (localRefining && ptmmc.windowTravelTests[id].localMaxUp.size() != matrix.cmatrix.size()))
-      throw std::runtime_error("ParallelTMMC: inconsistent local fugacity restart");
-    if (id < ptmmc.windowTravelTests.size())
+    if (ptmmc.localFugacityRefinement && !ptmmc.hybridTM)
+      throw std::runtime_error("ParallelTMMC: local refinement requires HybridTM in restart");
+    const bool localProduction =
+        ptmmc.localFugacity && ptmmc.simulationStage == ParallelTMMC::SimulationStage::Production;
+    for (std::size_t id = 0; id < ptmmc.systems.size(); ++id)
     {
-      const auto& start = ptmmc.windowTravelTests[id].localAttemptStart;
-      if (!start.empty() && (!localRefining || start.size() != matrix.lambdaAttempts.size()))
-        throw std::runtime_error("ParallelTMMC: invalid local trial baseline");
-      for (std::size_t j = 0; j < start.size(); ++j)
-        if (!(start[j].x >= 0.0 && start[j].x <= matrix.lambdaAttempts[j].x &&
-              start[j].z >= 0.0 && start[j].z <= matrix.lambdaAttempts[j].z))
-          throw std::runtime_error("ParallelTMMC: inconsistent local trial counts");
+      const auto& matrix = ptmmc.systems[id].tmmc;
+      const bool localRefining = ptmmc.localFugacityRefinement &&
+                                 ptmmc.simulationStage == ParallelTMMC::SimulationStage::Equilibration &&
+                                 id < ptmmc.windowTravelTests.size() && ptmmc.windowTravelTests[id].refining;
+      if ((localProduction || localRefining) == matrix.localCMatrix.empty() ||
+          ((ptmmc.localFugacity || ptmmc.localFugacityRefinement) && matrix.lambdaChain() &&
+           !matrix.directCBMC.empty()) ||
+          (localRefining && ptmmc.windowTravelTests[id].localMaxUp.size() != matrix.cmatrix.size()))
+        throw std::runtime_error("ParallelTMMC: inconsistent local fugacity restart");
+      if (id < ptmmc.windowTravelTests.size())
+      {
+        const auto& start = ptmmc.windowTravelTests[id].localAttemptStart;
+        if (!start.empty() && (!localRefining || start.size() != matrix.lambdaAttempts.size()))
+          throw std::runtime_error("ParallelTMMC: invalid local trial baseline");
+        for (std::size_t j = 0; j < start.size(); ++j)
+          if (!(start[j].x >= 0.0 && start[j].x <= matrix.lambdaAttempts[j].x && start[j].z >= 0.0 &&
+                start[j].z <= matrix.lambdaAttempts[j].z))
+            throw std::runtime_error("ParallelTMMC: inconsistent local trial counts");
+      }
     }
-  }
-  ptmmc.seedProbes.clear();
-  ptmmc.equilibrationHelpers.clear();
-  if (versionNumber >= 18)
-  {
+
     std::size_t count{};
     archive >> count;
     if (count > 3uz) throw std::runtime_error("ParallelTMMC: invalid seed probe count");
@@ -6938,16 +7188,16 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ParallelTMMC
                    ptmmc.simulationStage != ParallelTMMC::SimulationStage::Equilibration ||
                    ptmmc.windowTravelTests.size() != ptmmc.systems.size())))
       throw std::runtime_error("ParallelTMMC: invalid equilibration helper count");
-    std::vector<bool> occupied(ptmmc.systems.size());
+    std::vector<bool> equilibrationSlots(ptmmc.systems.size());
     ptmmc.equilibrationHelpers.resize(count);
     for (auto& helper : ptmmc.equilibrationHelpers)
     {
       archive >> helper.slot >> helper.target >> helper.rng >> helper.system;
-      if (helper.slot >= occupied.size() || helper.target >= occupied.size() || occupied[helper.slot] ||
+      if (helper.slot >= equilibrationSlots.size() || helper.target >= equilibrationSlots.size() || equilibrationSlots[helper.slot] ||
           !parkedWalker(ptmmc, helper.slot) || ptmmc.windowTravelTests[helper.target].biasHeld ||
           helper.slot / ptmmc.walkersPerTemperature() != helper.target / ptmmc.walkersPerTemperature())
         throw std::runtime_error("ParallelTMMC: invalid equilibration helper assignment");
-      occupied[helper.slot] = true;
+      equilibrationSlots[helper.slot] = true;
       const auto& m = helper.system.tmmc;
       const auto& owner = ptmmc.systems[helper.target].tmmc;
       const auto id = helper.system.tmmcComponent();

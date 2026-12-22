@@ -87,7 +87,9 @@ export struct ParallelTMMCParameters
   bool automaticProduction{false};
   std::size_t minimumWalkersPerWindow{1};
   std::size_t swapEvery{0};
-  double targetRelativeLoadingError{0.01};
+  /// Automatic production uses 1% loading precision if neither target is supplied.
+  std::optional<double> targetRelativeLoadingError;
+  std::optional<double> targetRelativeBETAreaError;
   bool optimizeLambda{true};
   bool adaptiveWalkers{true};
   bool sharedBias{false};
@@ -110,6 +112,12 @@ export struct TMMCCeilingEstimate
   double tailEstimate;
   double mean;
 };
+
+/// Derivatives of log(BET area) with respect to the log Pi increments, for a fixed fit window.
+export std::vector<double> tmmcBETLogAreaGradient(const std::vector<double>& logPi, std::size_t lowest,
+                                                  std::span<const SimulatedIsothermPoint> points,
+                                                  std::span<const double> logFugacityShifts, double saturationPressure,
+                                                  const BETSurfaceArea& fit);
 
 export std::optional<TMMCCeilingEstimate> tmmcEstimateCeiling(std::size_t lower, std::size_t floor,
     std::size_t limit, std::span<const double> first, std::span<const double> second);
@@ -262,8 +270,7 @@ export struct ParallelTMMC
   ParallelTMMC(System templateSystem, std::vector<double> temperatures,
                ParallelTMMCParameters parameters = {});
 
-  /// Version 18 preserves directional moments, bias snapshots, scout inputs and pinned helpers.
-  std::uint64_t versionNumber{18};
+  std::uint64_t versionNumber{2};  ///< Version 1 is the RASPA 3.1.0 layout.
   std::vector<std::vector<double>> previousSharedIncrements;
   std::vector<std::vector<double>> previousSharedMass;
   std::size_t stableCeilingSince{0};
@@ -302,7 +309,8 @@ export struct ParallelTMMC
   bool automaticProduction{false};
   std::size_t minimumWalkersPerWindow{1};
   std::size_t swapEvery{0};
-  double targetRelativeLoadingError{0.01};
+  std::optional<double> targetRelativeLoadingError;
+  std::optional<double> targetRelativeBETAreaError;
   bool optimizeLambda{true};
   bool adaptiveWalkers{true};
   bool sharedBias{false};
@@ -421,7 +429,6 @@ export struct ParallelTMMC
   // Per-walker output: each worker thread writes exclusively to its own stream, so no locking is
   // needed for the periodic status reports.
   std::vector<std::ofstream> fractionalTraces;
-  std::vector<std::size_t> identityTrials, identityAccepted;
   void validateFractionalOptions() const;
   void startFractionalTraces();
   void recordFractionalState(std::size_t walkerId, std::uint32_t event);
