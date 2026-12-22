@@ -21,7 +21,7 @@ For a new system, keep the MBX potential, site order, sampling moves, and propos
 | Option | Values | Default with automatic selection |
 |---|---|---|
 | `MBXAcceleration` | `Auto`, `AutoTune` (short measured pilot), `Strict` (require dedicated electrostatics if using CUDA), `Custom` (individual flags only) | `Auto` |
-| `MBXDevice` | `Auto`, `CPU`, `CUDA` (requires the GPU PME build) | `Auto` |
+| `MBXDevice` | `Auto`, `CPU`, `CUDA` (requires the GPU PME build; with the portable device backend `CUDA` excludes Metal and OpenCL) | `Auto` |
 | `MBXElectrostatics` | `PME`, `ESP` (explicit request, checked against the model and solver) | `PME` |
 | `MBXPolarizationSolver` | `Auto`, `Native`, `MolecularPCG` | `Auto` |
 | `MBXLocalUpdates` | Enable eligible short-range updates | Follows `MBXCache` |
@@ -270,7 +270,7 @@ Set `"UseMBX": true` and `"MBXSettingsFile": "mbx.json"` in the same `Systems[]`
 
 **Rigid water.** For an existing automatic CUDA run use `"MBXElectrostatics": "ESP"` to switch the electrostatic operator. The rigid ESP pressure estimator uses a central difference in log volume at fixed molecular geometry. Only isotropic pressure is available. Eligible rigid PME runs in Auto can also use the GPU isotropic estimator. The analytical estimator remains available for PME. Do not infer NPT performance from a fixed-volume timing.
 
-**Flexible water.** The [matched W512 inputs](../examples/raspa3_mbx/10_flexible_water512/README.md#matched-water-electrostatics) select PME or ESP. Water ESP uses a fixed 20 × 20 × 20 mesh, splitting parameter 16.5, window width 6 and window parameter 14.5. It changes the numerical electrostatic energy, including the operator in the polarization solve. Dispersion retains its own PME grid. The settings were tested near a 25 Å box length with a 9 Å real-space cutoff. Each orthorhombic cell length must satisfy `16.5 L < 20 π r_c`. Check energy differences before applying this grid to a different system.
+**Flexible water.** The [matched W512 inputs](../examples/raspa3_mbx/10_flexible_water512/README.md#matched-water-electrostatics) select PME or ESP. Water ESP uses a fixed 20 × 20 × 20 mesh, splitting parameter 16.5, window width 6 and window parameter 14.5. It changes the numerical electrostatic energy, including the operator in the polarization solve. Dispersion retains its own PME grid. The settings were tested near a 25 Å box length with a 9 Å real-space cutoff. Each orthorhombic cell length must satisfy `16.5 L < 20 π r_c`; NPT volume trials beyond that length are refused. The resolution of the fixed mesh falls as `L` approaches the bound, so set `MBXESPValidationEvery` when the box is much larger than 25 Å. Check energy differences before applying this grid to a different system.
 
 Flexible water ESP also requires `MBXGPUFlexibleWaterPressureVirial`. The isotropic pressure calculation uses the same ESP settings in both strained cells. The run stops if the GPU operator or pressure calculation is unavailable. Analytic ESP forces are unsupported. Rebuild the CUDA companion together with RASPA3. Use coordinates to switch operators. The options persist across restarts. Diagnostic counts refer to the current process.
 

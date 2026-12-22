@@ -861,6 +861,10 @@ void MonteCarloTransitionMatrix::production()
 {
   std::chrono::steady_clock::time_point t1, t2;
 
+  // The energy-bias maps adapt to a moving host until here. The collection matrix needs fixed proposal rules
+  // (or a map that is a function of the current host, 'EnergyBiasRebuildEvery' 1), as in MonteCarlo::production.
+  for (System& system : systems) system.fixEnergyBiasGridsForProduction();
+
   if (simulationStage == SimulationStage::Production)
   {
     // Older production checkpoints may include samples collected under changing weights.

@@ -158,6 +158,11 @@ bool MC_Moves::volumeTrialBoxFitsCutOffs(const System& system, const SimulationB
   // (MBX asks for a cell that is wider than twice its cut-offs, not as wide: a cell at the limit is refused here,
   // where the energy would end the run on it)
   if (system.usesMBX() && system.mbx.engine.largestCutOff(system.mbx.settings) >= halfSmallestWidth) return false;
+  // The fixed water ESP mesh resolves cells up to a length set by the real-space cut-off; a larger trial cell is
+  // outside the sampled domain (refused like a cell below a cut-off, where the ESP evaluation would end the run).
+  if (system.usesMBX() && system.mbx.acceleration.gpuWaterESP &&
+      std::max({widths.x, widths.y, widths.z}) >= system.mbx.engine.waterESPMaximumCellLength(system.mbx.settings))
+    return false;
   // The pair and group moves need their partner sphere inside the minimum image (see System::pairSphereFitsBox) and
   // are not performed in a smaller box: a trial box below that width is refused like one below a cut-off (it was
   // accepted, after which every pair or group swap of the run returned without a trial).

@@ -1013,6 +1013,14 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
     throw std::invalid_argument(
         "MBXGPUInductionWarmStart requires mutual induction and full CUDA molecular PCG for bulk water, "
         "water in a rigid framework or dedicated CUDA CO2");
+  // Auto and AutoTune select the warm start only for a tight solve. An explicit request is honored, but at a looser
+  // residual the trial energy depends on the accepted state at the level of the solver tolerance.
+  if (execution.gpuInductionWarmStart && value.contains("MBXGPUInductionWarmStart") && !execution.gpuHylleraasEnergy &&
+      !MBXPlan::allowWarmStart(current))
+    execution.planNotes.emplace_back(
+        "MBXGPUInductionWarmStart with MBX.dipole_tolerance above 1e-22: trial energies depend on the accepted "
+        "state at the solver tolerance. Tighten dipole_tolerance or enable MBXGPUHylleraasEnergy for detailed "
+        "balance at that level.");
   if (execution.gpuWaterIncrementalField && !execution.gpuWaterPermanentPairReuse)
     throw std::invalid_argument("MBXGPUWaterIncrementalField requires MBXGPUWaterPermanentPairReuse");
   if (execution.gpuWaterPMEFirst && !execution.gpuInductionStreamOverlap &&

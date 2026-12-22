@@ -102,6 +102,8 @@ struct MBXPlan
     gpu = device != "CPU" && flag(input, "MBXUseGPUPME", true);
     if (gpu)
     {
+      // (a build with the portable device backend picks among Metal, CUDA and OpenCL; an explicit CUDA is held to)
+      if (device == "CUDA") MBXEngine::requestCUDADevice();
       try { MBXEngine::requireGPUPME(); }
       catch (const std::exception& e)
       {
@@ -117,6 +119,9 @@ struct MBXPlan
     if (flexible && !full)
     {
       if (explicitGPU || (strict && gpu)) throw std::invalid_argument("Flexible GPU water requires MBX_GPU_ELECTROSTATICS=1");
+      if (gpu)
+        notes.emplace_back("MBXDevice Auto kept flexible water on CPU Native MBX: the full CUDA water electrostatics "
+                           "needs MBX_GPU_ELECTROSTATICS=1");
       gpu = false;
     }
     if (esp && !full)

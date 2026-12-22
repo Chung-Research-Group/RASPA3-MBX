@@ -1567,6 +1567,16 @@ void MBXEngine::requireGPUPME()
 #endif
 }
 
+#ifdef RASPA_MBX_DEVICE_ELECTROSTATICS
+extern "C" void raspa_mbx_device_request_cuda() noexcept;
+#endif
+void MBXEngine::requestCUDADevice() noexcept
+{
+#ifdef RASPA_MBX_DEVICE_ELECTROSTATICS
+  raspa_mbx_device_request_cuda();
+#endif
+}
+
 namespace
 {
 // MB-pol's fourth site lies on the HOH bisector. MBX verifies this construction for the configured rigid template.
@@ -2793,7 +2803,7 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
 }
 
 MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string& settings, const Host& center,
-                                                      const std::array<Host, 2>& endpoints)
+                                                      const std::array<Host, 2>& endpoints, bool electrostaticMesh)
 {
   bblock::System model;
   model.SetUpFromJson(settings);
@@ -2814,6 +2824,12 @@ MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string& setting
   for (std::size_t term = 0; term < 2; ++term)
   {
     const double density = cfg.at(term ? "grid_density_disp" : "grid_density_elec").get<double>();
+    // (water ESP has a mesh of its own for the electrostatics: only the dispersion mesh has to stay fixed)
+    if (term == 0 && !electrostaticMesh)
+    {
+      result.densities[0][0] = result.densities[1][0] = density;
+      continue;
+    }
     std::array<int, 3> request;
     for (std::size_t axis = 0; axis < 3; ++axis)
     {
@@ -3139,6 +3155,20 @@ double MBXEngine::largestCutOff(const std::string& settings)
                                   probe.Get4bCutoff()})};
   }
   return cutOff->second;
+}
+
+double MBXEngine::waterESPMaximumCellLength(const std::string& settings)
+{
+  // The fixed water ESP mesh (water_esp.cuh: meshSize 20, splitC 16.5) needs splitC L < pi r_c meshSize per axis.
+  constexpr double meshSize = 20.0, splitC = 16.5;
+  thread_local std::optional<std::pair<std::string, double>> last;
+  if (!last || last->first != settings)
+  {
+    bblock::System probe;
+    probe.SetUpFromJson(settings);
+    last = {settings, std::numbers::pi * probe.GetRealspaceCutoff() * meshSize / splitC};
+  }
+  return last->second;
 }
 
 double MBXEngine::bareHostEnergy(const std::string& settings, const Host& host)

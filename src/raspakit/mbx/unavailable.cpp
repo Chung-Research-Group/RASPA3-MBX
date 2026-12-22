@@ -63,6 +63,8 @@ void MBXEngine::requireGPUPME()
   throw std::runtime_error("MBXUseGPUPME requires RASPA built with -DBUILD_MBX_GPU_PME=ON");
 }
 
+void MBXEngine::requestCUDADevice() noexcept {}
+
 MBXEngine::Terms MBXEngine::energy(const std::string&, const Host&, double, const Configuration&, const Options&,
                                    double*)
 {
@@ -87,7 +89,12 @@ double MBXEngine::bareHostEnergy(const std::string&, const Host&)
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
 }
 
-MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string&, const Host&, const std::array<Host, 2>&)
+MBXEngine::PressureStencil MBXEngine::pressureStencil(const std::string&, const Host&, const std::array<Host, 2>&, bool)
+{
+  throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
+}
+
+double MBXEngine::waterESPMaximumCellLength(const std::string&)
 {
   throw std::runtime_error("UseMBX requires RASPA built with -DBUILD_MBX=ON");
 }

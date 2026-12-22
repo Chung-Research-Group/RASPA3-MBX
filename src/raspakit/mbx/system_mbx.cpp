@@ -1295,23 +1295,23 @@ double System::mbxEnergyPrepared(std::size_t component, std::optional<std::size_
       options.warmAdded = added;
     }
 
+    // An evaluation of the accepted state itself (no trial molecule) starts cold for every topology: seeding it
+    // from its own cached solution would return a value that differs from the accepted energy at the level of
+    // the solver tolerance (for example with MBXReuseStateEnergy off). The cold solve still populates the cache.
+    if (options.warmAdded < 0 && options.warmRemoved < 0)
+    {
+      options.warmParent = 0;
+    }
     // An in-place water trial preserves the site's identity. Reuse its full
     // accepted correction as an initial guess, including the reciprocal field.
     // Keep both content keys and the exact PCG stopping criterion unchanged.
-    if (!framework && !hasExternalField && components.size() == 1 && components.front().name == "h2o" &&
-        (components.front().rigid || mbx.flexibleWater) && options.warmParentMolecules >= 0 &&
-        next.xyz.size() == 9 * static_cast<std::size_t>(options.warmParentMolecules))
+    else if (!framework && !hasExternalField && components.size() == 1 && components.front().name == "h2o" &&
+             (components.front().rigid || mbx.flexibleWater) && options.warmParentMolecules >= 0 &&
+             next.xyz.size() == 9 * static_cast<std::size_t>(options.warmParentMolecules) && options.warmAdded >= 0 &&
+             options.warmAdded == options.warmRemoved)
     {
-      if (options.warmAdded >= 0 && options.warmAdded == options.warmRemoved)
-      {
-        options.warmRemoved = -1;
-        options.warmAdded = -1;
-      }
-      else if (options.warmAdded < 0 && options.warmRemoved < 0)
-      {
-        // Full-state refreshes populate the cache from a cold solve.
-        options.warmParent = 0;
-      }
+      options.warmRemoved = -1;
+      options.warmAdded = -1;
     }
   }
   if (mbx.blockGuestEwaldActive && !directPolarizationOnly)
@@ -1433,7 +1433,7 @@ std::optional<double> System::waterIsotropicMBXVirial(double logVolumeStep, std:
   std::array endpoints{original, original};
   for (std::size_t side = 0; side < 2; ++side)
     for (double& x : endpoints[side].cell) x *= scales[side];
-  const auto stencil = MBXEngine::pressureStencil(mbx.settings, original, endpoints);
+  const auto stencil = MBXEngine::pressureStencil(mbx.settings, original, endpoints, !mbx.acceleration.gpuWaterESP);
   if (!stencil.fallback.empty())
   {
     backend = stencil.fallback;

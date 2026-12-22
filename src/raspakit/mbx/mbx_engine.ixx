@@ -381,6 +381,8 @@ export struct MBXEngine
 
   /// Throws unless this build has the CUDA extension of MBX and a device to run it on.
   static void requireGPUPME();
+  /// An explicit MBXDevice CUDA: the portable device backend then uses CUDA only (no effect on other builds).
+  static void requestCUDADevice() noexcept;
 
   /// Check the full CUDA electrostatics route, built-in force field, and periodic cell for the MC cache defaults.
   static bool supportsClusterDefault(const std::string& settings, const Host& host, bool framework,
@@ -545,11 +547,16 @@ export struct MBXEngine
     std::array<std::array<double, 2>, 2> densities{};  ///< [positive/negative strain][electrostatics/dispersion]
     std::string_view fallback{};
   };
+  /// Fixed PME meshes for the two strained cells. Without 'electrostaticMesh' (water ESP) only the dispersion mesh
+  /// is held fixed.
   [[nodiscard]] static PressureStencil pressureStencil(const std::string& settings, const Host& center,
-                                                       const std::array<Host, 2>& endpoints);
+                                                       const std::array<Host, 2>& endpoints,
+                                                       bool electrostaticMesh = true);
   /// The largest of the real-space, two-, three- and four-body cut-offs of 'settings', in Angstrom: the periodic
   /// cell has to hold a sphere of twice this radius.
   [[nodiscard]] double largestCutOff(const std::string& settings);
+  /// The largest orthorhombic cell length the fixed water ESP mesh resolves for the real-space cut-off of 'settings'.
+  [[nodiscard]] static double waterESPMaximumCellLength(const std::string& settings);
 
   /// Whether the linked native library provides the symmetric real-space dipole virial.
   [[nodiscard]] static bool symmetricDipoleVirial();
