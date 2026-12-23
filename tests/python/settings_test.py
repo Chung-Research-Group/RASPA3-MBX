@@ -535,7 +535,7 @@ class FluidStates(unittest.TestCase):
     def test_the_gas_state_is_bound(self):
         self.assertEqual(int(raspalib.EquationOfState.FluidState.GAS), 5)
 
-    def test_argon_vapor_root_is_opt_in(self):
+    def test_argon_uses_the_stable_root_unless_vapor_is_requested(self):
         eos = raspalib.EquationOfState
         argon = [eos.FluidInput(150.86, 4898000.0, -0.002)]
         stable = eos.compute_fluid_properties(87.0, 101325.0, argon)[0]

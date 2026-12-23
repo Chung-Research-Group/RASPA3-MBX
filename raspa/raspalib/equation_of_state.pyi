@@ -148,7 +148,7 @@ class EquationOfState:
             properties: Sequence of component input data.
             type: EOS model to use.
             mixing_rules: Mixing rule used for the mixture calculation.
-            vapor_root: Prefer the vapor root when multiple physical roots exist. Defaults to the stable root.
+            vapor_root: Select the vapor root when available. Defaults to the stable root.
 
         Returns:
             Sequence of :class:`FluidResult` entries, one per input component.
