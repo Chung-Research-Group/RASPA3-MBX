@@ -89,6 +89,7 @@ RASPA3_EXECUTABLE="$PWD/build-mbx-app/app/raspa3" examples/raspa3_mbx/6_gcmc_co2
 - [MBX options and GPU acceleration (`Auto` / `AutoTune`)](docs/mbx-options.md)
 - [Energy-biased insertions and flexible-framework MBX](docs/energy-bias-insertion.md)
 - [Joint HMC and framework sampling](docs/mbx-joint-hmc.md)
+- [Binary ParallelTMMC on Linux and the two-tracer regression](docs/joint-parallel-tmmc.md)
 - [Nested MC blocks and local caching](docs/mbx-cbmc-block.md)
 - [Supported MBX models](docs/mbx-models.md)
 - [RASPA3 manual](https://iraspa.github.io/RASPA3/)

@@ -1,8 +1,14 @@
 module;
+#ifdef __linux__
+#include <sys/socket.h>
+
+#include <cerrno>
+#endif
 
 module monte_carlo_transition_matrix;
 
 import std;
+import transition_matrix_nd;
 
 import stringutils;
 import hardware_info;
@@ -86,6 +92,7 @@ MonteCarloTransitionMatrix::MonteCarloTransitionMatrix(InputReader& reader) noex
       writeBinaryRestartEvery(reader.writeBinaryRestartEvery),
       rescaleWangLandauEvery(std::max(1uz, reader.rescaleWangLandauEvery)),
       optimizeMCMovesEvery(std::max(1uz, reader.optimizeMCMovesEvery)),
+      jointTMMCStepsPerCycle(reader.jointTMMCStepsPerCycle),
       systems(std::move(reader.systems)),
       random(reader.randomSeed),
       outputJsons(systems.size()),
@@ -400,6 +407,44 @@ void MonteCarloTransitionMatrix::createOutputFiles(bool append)
   }
 }
 
+#ifdef __linux__
+#include "joint_tmmc_io.inc"
+namespace
+{
+int jointChannel()
+{
+  static const int channel = []()
+  {
+    const auto* value = std::getenv("RASPA_JOINT_TMMC_SOCKET");
+    return value ? std::stoi(value) : -1;
+  }();
+  return channel;
+}
+
+void exchangeJointVisits(TransitionMatrixMultidimensional& matrix, std::size_t cycle)
+{
+  const int fd = jointChannel();
+  if (fd < 0 || cycle % matrix.sampleTMMCEvery != 0) return;
+  jointIO(fd, &cycle, sizeof(cycle), true);
+  jointVector(fd, matrix.histogram, true);
+  jointVector(fd, matrix.histogram, false);
+}
+
+void sendJointProduction(TransitionMatrixMultidimensional& matrix)
+{
+  const int fd = jointChannel();
+  if (fd < 0) return;
+  std::size_t end = 0;
+  jointIO(fd, &end, sizeof(end), true);
+  jointIO(fd, &matrix.numberOfUpdates, sizeof(matrix.numberOfUpdates), true);
+  jointVector(fd, matrix.bias, true);
+  jointVector(fd, matrix.overallHistogram, true);
+  jointVector(fd, matrix.cmatrix, true);
+  jointVector(fd, matrix.sumPotentialEnergy, true);
+}
+}  // namespace
+#endif
+
 void MonteCarloTransitionMatrix::checkpointIfDue(std::size_t currentCycle)
 {
   if (simulationStage == SimulationStage::Equilibration || simulationStage == SimulationStage::Production)
@@ -408,7 +453,13 @@ void MonteCarloTransitionMatrix::checkpointIfDue(std::size_t currentCycle)
     {
       if (!system.tmmc.joint) continue;
       const auto completedCycles = currentCycle + 1;
-      if (simulationStage == SimulationStage::Equilibration) system.tmmc.joint->adjustBias(completedCycles);
+      if (simulationStage == SimulationStage::Equilibration)
+      {
+#ifdef __linux__
+        exchangeJointVisits(*system.tmmc.joint, completedCycles);
+#endif
+        system.tmmc.joint->adjustBias(completedCycles);
+      }
       if (completedCycles % system.tmmc.joint->writeTMMCEvery == 0) system.tmmc.writeStatistics();
     }
   }
@@ -484,6 +535,7 @@ void MonteCarloTransitionMatrix::performCycle()
     numberOfStepsPerCycle = productionCycleLength.stepsPerCycle;
   }
 
+  if (jointTMMCStepsPerCycle) numberOfStepsPerCycle = jointTMMCStepsPerCycle;
   for (std::size_t j = 0uz; j != numberOfStepsPerCycle; j++)
   {
     // move to 'slide' when implemented in llvm
@@ -745,6 +797,7 @@ void MonteCarloTransitionMatrix::equilibrate()
     system.runningEnergies = system.computeTotalEnergies();
 
     system.tmmc.clearCMatrix();
+    if (system.tmmc.joint) system.tmmc.joint->beginAxisLearning();
 
     for (Component& component : system.components)
     {
@@ -897,6 +950,14 @@ void MonteCarloTransitionMatrix::production()
     if (system.tmmc.joint)
     {
       system.tmmc.joint->startProduction();
+      const auto& m = *system.tmmc.joint;
+      if (m.learningRounds)
+      {
+        auto& info = outputJsons[system_id]["output"]["tmmc"]["axisBias"];
+        info["updates"] = m.numberOfComputes;
+        info["holdCycles"] = m.frozenRounds * m.sampleTMMCEvery;
+        info["slopeLimit"] = m.slopeLimit;
+      }
     }
     else
     {
@@ -939,6 +1000,11 @@ void MonteCarloTransitionMatrix::production()
       std::transform_reduce(systems.begin(), systems.end(), 0uz, std::plus<>{},
                             [](const System& system) { return system.numberOfMolecules(); }),
       systems.front().numerOfAdsorbateComponents());
+  if (jointTMMCStepsPerCycle) productionCycleLength.stepsPerCycle = jointTMMCStepsPerCycle;
+  for (auto& sys : systems)
+    if (sys.tmmc.joint && sys.tmmc.joint->trackCrossings)
+      sys.tmmc.joint->beginCrossings(sys.numberOfIntegerMoleculesPerComponent, numberOfProductionCycles,
+                                     productionCycleLength.stepsPerCycle);
   for (std::size_t system_id{0}; system_id != streams.size(); ++system_id)
   {
     std::ostream stream(streams[system_id].rdbuf());
@@ -1030,6 +1096,10 @@ void MonteCarloTransitionMatrix::production()
     if (system.tmmc.doTMMC && !system.tmmc.joint)
       system.tmmc.recomputeLnPiAndBias(TransitionMatrix::BiasUpdate::Keep);
     system.tmmc.writeStatistics();
+    if (system.tmmc.joint) system.tmmc.joint->writeCrossings();
+#ifdef __linux__
+    if (system.tmmc.joint) sendJointProduction(*system.tmmc.joint);
+#endif
     // TMMC writes the initialization coordinates before sampling. Preserve the
     // actual endpoint for MBX energy and accepted-state replay checks.
     if (system.usesMBX() && numberOfProductionCycles > 0) system.writeRestartFile(system_id);

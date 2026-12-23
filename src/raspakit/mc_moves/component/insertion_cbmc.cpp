@@ -155,10 +155,9 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::insertionMoveCBMC(Ran
   // Compute the acceptance probability pre-factor
   double fugacity = component.molFraction * component.fugacityCoefficient.value_or(1.0) * system.pressure;
   const double logIdealGasRosenbluthWeight = component.logIdealGasRosenbluthWeight();
-  // (a reservoir of no fugacity gives no insertion: see 'logSwapPrefactor')
-  const double logPreFactor =
-      MC_Moves::logSwapPrefactor(system.beta * fugacity * system.simulationBox.volume,
-                                 double(1 + system.numberOfIntegerMoleculesPerComponent[selectedComponent]));
+  const std::size_t oldN = system.numberOfIntegerMoleculesPerComponent[selectedComponent];
+  const std::size_t newN = oldN == std::numeric_limits<std::size_t>::max() ? oldN : oldN + 1;
+  const double logPreFactor = MC_Moves::logInsertionPrefactor(system.beta, fugacity, system.simulationBox.volume, newN);
 
   // Calculate the acceptance probability Pacc, with the Rosenbluth weight entering through its exact
   // logarithm: the raw weight of a long chain underflows to zero, which would silently drive the
@@ -166,15 +165,12 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::insertionMoveCBMC(Ran
   double Pacc = MC_Moves::boundedExp(logCorrectionFactorEwald + logPreFactor + growData->logRosenbluthWeight -
                                      logIdealGasRosenbluthWeight);
 
-  std::size_t oldN = system.numberOfIntegerMoleculesPerComponent[selectedComponent];
-
   // Check if TMMC is enabled and macrostate limit is not exceeded
   if (!system.tmmc.joint && system.tmmcTracks(selectedComponent) && system.tmmc.rejectOutOfBound && oldN >= system.tmmc.maxMacrostate)
   {
     return {std::nullopt, double3(0.0, 1.0 - Pacc, Pacc)};
   }
 
-  const std::size_t newN = oldN == std::numeric_limits<std::size_t>::max() ? oldN : oldN + 1;
   double biasTransitionMatrix = system.tmmc.joint
           ? system.tmmc.exchangeBias(system.numberOfIntegerMoleculesPerComponent, selectedComponent, newN > oldN)
           : (!system.tmmc.directCBMC.empty() && system.tmmcTracks(selectedComponent) &&

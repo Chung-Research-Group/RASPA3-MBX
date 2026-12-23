@@ -1183,6 +1183,8 @@ static void normalizeIntegerValues(nlohmann::basic_json<nlohmann::raspa_map>& no
   }
 }
 
+#include "joint_tmmc_input.inc"
+
 InputReader::InputReader(const std::string inputFile)
 {
   std::error_code pathError;
@@ -1265,6 +1267,7 @@ InputReader::InputReader(const std::string inputFile)
   if (parsed_data.contains("SimulationType") && parsed_data["SimulationType"].is_string())
   {
     std::string simulationTypeString = parsed_data["SimulationType"].get<std::string>();
+    jointTMMCStepsPerCycle = validateJointOptions(parsed_data, simulationTypeString);
     if (caseInSensStringCompare(simulationTypeString, "MonteCarlo"))
     {
       simulationType = SimulationType::MonteCarlo;
@@ -1344,8 +1347,31 @@ InputReader::InputReader(const std::string inputFile)
     }
     else if (caseInSensStringCompare(simulationTypeString, "ParallelTMMC"))
     {
-      simulationType = SimulationType::ParallelTMMC;
-      parseMolecularSimulations(parsed_data);
+      if (parsed_data.contains("JointTMMCWalkers"))
+      {
+        jointTMMCWalkers = parseJointGridOptions(parsed_data);
+        // The parent owns no restart and launches fresh workers only.
+        parsed_data["WriteBinaryRestartEvery"] = 0uz;
+        // Run the joint parser, including the move and MBX checks, before dispatching the walkers.
+        simulationType = SimulationType::MonteCarloTransitionMatrix;
+        parseMolecularSimulations(parsed_data);
+        if (systems.size() != 1 || restartFromBinary || !systems.front().tmmc.joint ||
+            systems.front().components.size() != 2 || !numberOfProductionCycles || automaticEquilibration)
+          throw std::invalid_argument("Joint ParallelTMMC needs one fresh, fixed-schedule binary system");
+        const auto& matrix = *systems.front().tmmc.joint;
+        if (matrix.numberOfComponents != 2 || !matrix.useBias ||
+            !std::ranges::all_of(systems.front().components, [](const Component& c) { return c.swappable; }))
+          throw std::invalid_argument("Joint ParallelTMMC requires two exchangeable axes and a shared bias");
+        for (const auto& item : parsed_data.at("Components"))
+          if (!item.contains("MinMacrostate") || !item.contains("MaxMacrostate"))
+            throw std::invalid_argument("Set MinMacrostate and MaxMacrostate on both adsorbates");
+        simulationType = SimulationType::ParallelTMMC;
+      }
+      else
+      {
+        simulationType = SimulationType::ParallelTMMC;
+        parseMolecularSimulations(parsed_data);
+      }
     }
     else if (caseInSensStringCompare(simulationTypeString, "EnergyEvaluation"))
     {
@@ -1381,8 +1407,6 @@ void InputReader::parseBreakthrough([[maybe_unused]] const nlohmann::basic_json<
 
 namespace
 {
-using SimulationInput = nlohmann::basic_json<nlohmann::raspa_map>;
-
 std::size_t unsignedSetting(const SimulationInput& input, const char* key, std::size_t fallback)
 {
   if (!input.contains(key)) return fallback;
@@ -6743,6 +6767,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
     {
       systems[i].tmmc.doTMMC = true;
       configureComponentMacrostates(systems[i], parsed_data, i, restartFromBinary);
+      configureJointDiagnostics(*this, systems[i], parsed_data);
       if (parsed_data.contains("TMMCUpdateEvery")) systems[i].tmmc.updateTMEvery = tmmcUpdateEvery;
       systems[i].tmmc.useTMBias = true;
       // 'TMMCUpdateEvery' reached only ParallelTMMC: here it was read and dropped, and the bias was rebuilt every
@@ -8280,6 +8305,14 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
 }
 
 const std::set<std::string, InputReader::InsensitiveCompare> InputReader::generalOptions = {
+    "JointTMMCWalkers",
+    "JointTMMCOverlap",
+    "JointTMMCMaxWorkers",
+    "JointTMMCFugacityScales",
+    "JointTMMCAxisBias",
+    "JointTMMCCenterBias",
+    "JointTMMCTrackCrossings",
+    "JointTMMCStepsPerCycle",
     "SampleTMMCEvery",
     "WriteTMMCEvery",
     "UseTMMCBias",

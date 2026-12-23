@@ -38,6 +38,16 @@ inline double logSwapPrefactor(double numerator, double denominator)
   return std::log(numerator / denominator);
 }
 
+/// Log of beta * fugacity * volume / N, with N the count on the occupied side of the swap.
+/// Keep the exponent of the fugacity out of the product. Fast-math can flush beta * fugacity
+/// to zero even when the full prefactor is normal. A zero fugacity still uses the vacuum limit above.
+inline double logInsertionPrefactor(double beta, double fugacity, double volume, std::size_t count)
+{
+  int exponent = 0;
+  const double fraction = std::frexp(fugacity, &exponent);
+  return logSwapPrefactor(beta * fraction * volume, static_cast<double>(count)) + exponent * std::numbers::ln2;
+}
+
 /// The acceptance probability of a move with and without the bias of its sampling.
 struct BiasedAcceptance
 {

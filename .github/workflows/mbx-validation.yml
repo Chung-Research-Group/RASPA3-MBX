@@ -61,10 +61,16 @@ jobs:
           fi
           cmake --build --preset mbx-local --parallel 2 --target "${targets[@]}"
       - name: Package the CTest suite and its runtime fixtures
+        env:
+          MBX_BUILD: ${{ matrix.mbx }}
         run: |
           conda list --explicit --md5 > "$RUNNER_TEMP/dependencies.conda.lock"
           ctest --test-dir build-mbx --show-only=json-v1 > ctest_inventory.json
           find build-mbx -name CTestTestfile.cmake ! -path 'build-mbx/tests/*' -print0 > "$RUNNER_TEMP/testfiles"
+          if [[ "$MBX_BUILD" == ON ]]; then
+            # MBX.InstalledHeadersAreComplete reads Makefile.am and follows includes in the prepared tree.
+            find build-mbx/_deps/mbx-prepared-src/src -type f ! -name '*.cpp' -print0 >> "$RUNNER_TEMP/testfiles"
+          fi
           tar -czf "$RUNNER_TEMP/native-suite.tar.gz" --exclude='*/CMakeFiles' \
             --exclude='*/Testing' build-mbx/app/raspa3 build-mbx/tests --null -T "$RUNNER_TEMP/testfiles"
       - uses: actions/upload-artifact@v4
