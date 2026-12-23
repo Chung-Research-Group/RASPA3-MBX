@@ -31,10 +31,38 @@ std::size_t parseJointGridOptions(SimulationInput& parsed_data)
   if (!count.is_number_unsigned() || count.get<std::size_t>() < 1 || count.get<std::size_t>() > 64)
     throw std::invalid_argument("JointTMMCWalkers must be an integer from 1 to 64");
   const auto walkers = count.get<std::size_t>();
-  for (const auto key : {"ExternalTemperatures", "TMMCSharedBias", "TMMCSwapEvery", "TMMCUpdateEvery",
-                         "TMMCWangLandauTarget", "BinaryRestartFileName"})
+  for (const auto key : {"ExternalTemperatures",
+                         "TMMCSharedBias",
+                         "TMMCSwapEvery",
+                         "TMMCUpdateEvery",
+                         "TMMCWangLandauTarget",
+                         "BinaryRestartFileName",
+                         "ComputeBET",
+                         "ComputeBTE",
+                         "TMMCBiasMethod",
+                         "TMMCAutomaticProduction",
+                         "TMMCMaximumProductionCycles",
+                         "TMMCTargetRelativeLoadingError",
+                         "TMMCTargetRelativeBETAreaError",
+                         "TMMCLocalFugacity",
+                         "TMMCLocalFugacityRefinement",
+                         "TMMCCombinePathways",
+                         "TMMCNumberOfWalkers",
+                         "TMMCMinimumWalkersPerWindow",
+                         "TMMCAdaptiveCeiling",
+                         "TMMCAdaptiveWalkers",
+                         "TMMCOptimizeLambda",
+                         "TMMCEOSRoot",
+                         "TMMCTraceFractionalMolecule",
+                         "TMMCFractionalIdentityExchangeFraction",
+                         "ReweightingPressureRange",
+                         "ReweightingTemperatures"})
     if (parsed_data.contains(key))
       throw std::invalid_argument(std::format("Joint ParallelTMMC does not implement {}", key));
+  if (parsed_data.contains("Components") && parsed_data.at("Components").is_array())
+    for (const auto& component : parsed_data.at("Components"))
+      if (component.is_object() && component.contains("ChemicalPotential"))
+        throw std::invalid_argument("Joint ParallelTMMC does not implement ChemicalPotential");
   if (parsed_data.contains("WriteBinaryRestartEvery") && parsed_data.at("WriteBinaryRestartEvery") != 0)
     throw std::invalid_argument("Joint ParallelTMMC cannot write binary restarts. Set WriteBinaryRestartEvery to 0");
   if (parsed_data.contains("Systems"))
@@ -51,13 +79,16 @@ std::size_t parseJointGridOptions(SimulationInput& parsed_data)
       throw std::invalid_argument("Joint NumberOfWindows requires two positive integer counts");
     parsed_data.erase("NumberOfWindows");
   }
+  if (!parsed_data.contains("JointTMMCCenterBias")) parsed_data["JointTMMCCenterBias"] = true;
   return walkers;
 }
 
 void configureJointDiagnostics(const InputReader& reader, System& system, const SimulationInput& parsed_data)
 {
-  if (reader.jointTMMCStepsPerCycle && (reader.restartFromBinary || reader.systems.size() != 1 || !system.tmmc.joint))
-    throw std::invalid_argument("JointTMMCStepsPerCycle requires a fresh joint matrix with one system");
+  if (reader.jointTMMCStepsPerCycle && (reader.restartFromBinary || reader.systems.size() != 1 || !system.tmmc.joint ||
+                                        reader.writeBinaryRestartEvery != 0))
+    throw std::invalid_argument(
+        "JointTMMCStepsPerCycle requires a fresh joint matrix with one system and WriteBinaryRestartEvery 0");
   if (parsed_data.contains("JointTMMCCenterBias") || parsed_data.contains("JointTMMCTrackCrossings") ||
       parsed_data.contains("JointTMMCAxisBias"))
   {
@@ -90,7 +121,7 @@ void configureJointDiagnostics(const InputReader& reader, System& system, const 
           const auto& x = options.at(key).at(j);
           if (!x.is_number()) throw std::invalid_argument("Expected numeric axis parameter");
           pair[j] = x.get<double>();
-          if (!(pair[j] >= 1.e-8 && pair[j] <= 30.))
+          if (!(isFiniteValue(pair[j]) && pair[j] >= 1.e-8 && pair[j] <= 30.))
             throw std::invalid_argument("Axis parameters must be finite and in [1e-8, 30]");
         }
       };

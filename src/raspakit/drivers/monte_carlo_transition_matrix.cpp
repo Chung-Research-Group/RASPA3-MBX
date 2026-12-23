@@ -475,6 +475,14 @@ void MonteCarloTransitionMatrix::checkpointIfDue(std::size_t currentCycle)
   // graceful shutdown: checkpoint at this cycle boundary and exit cleanly
   if (GracefulShutdown::requested())
   {
+#ifdef __linux__
+    if (jointChannel() >= 0 || std::getenv("RASPA_JOINT_TMMC_WORKER") != nullptr)
+    {
+      for (std::ofstream& outputStream : streams) std::flush(outputStream);
+      for (const System& system : systems) system.flushEnergyTermsLog();
+      throw std::runtime_error("Joint ParallelTMMC worker interrupted by termination signal");
+    }
+#endif
     writeBinaryRestartFile(*this);
     // std::exit skips stack unwinding: flush the text output streams explicitly
     for (std::ofstream& outputStream : streams) std::flush(outputStream);

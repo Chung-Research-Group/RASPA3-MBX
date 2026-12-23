@@ -4,6 +4,8 @@ export module mc_moves_acceptance;
 
 import std;
 
+import finite_value;
+
 export namespace MC_Moves
 {
 /**
@@ -38,14 +40,30 @@ inline double logSwapPrefactor(double numerator, double denominator)
   return std::log(numerator / denominator);
 }
 
+/// Log of beta * molFraction * fugacityCoefficient * pressure * volume / N, with N the count on the occupied side.
+/// Split every positive factor into its binary fraction and exponent so intermediate products cannot underflow to
+/// subnormal/zero (flushed under -ffast-math) or overflow numerator / denominator.
+inline double logInsertionPrefactor(double beta, double molFraction, double fugacityCoefficient, double pressure,
+                                    double volume, std::size_t count)
+{
+  constexpr double beyondRange = 1.0e300;
+  if (!isFiniteValue(beta) || !isFiniteValue(molFraction) || !isFiniteValue(fugacityCoefficient) ||
+      !isFiniteValue(pressure) || !isFiniteValue(volume) || !(beta > 0.0) || !(molFraction > 0.0) ||
+      !(fugacityCoefficient > 0.0) || !(pressure > 0.0) || !(volume > 0.0))
+    return -beyondRange;
+  if (count == 0uz) return beyondRange;
+  int expBeta = 0, expMol = 0, expPhi = 0, expP = 0, expV = 0;
+  const double mantissa = std::frexp(beta, &expBeta) * std::frexp(molFraction, &expMol) *
+                          std::frexp(fugacityCoefficient, &expPhi) * std::frexp(pressure, &expP) *
+                          std::frexp(volume, &expV);
+  const long long totalExponent = static_cast<long long>(expBeta) + expMol + expPhi + expP + expV;
+  return std::log(mantissa / static_cast<double>(count)) + static_cast<double>(totalExponent) * std::numbers::ln2;
+}
+
 /// Log of beta * fugacity * volume / N, with N the count on the occupied side of the swap.
-/// Keep the exponent of the fugacity out of the product. Fast-math can flush beta * fugacity
-/// to zero even when the full prefactor is normal. A zero fugacity still uses the vacuum limit above.
 inline double logInsertionPrefactor(double beta, double fugacity, double volume, std::size_t count)
 {
-  int exponent = 0;
-  const double fraction = std::frexp(fugacity, &exponent);
-  return logSwapPrefactor(beta * fraction * volume, static_cast<double>(count)) + exponent * std::numbers::ln2;
+  return logInsertionPrefactor(beta, 1.0, 1.0, fugacity, volume, count);
 }
 
 /// The acceptance probability of a move with and without the bias of its sampling.

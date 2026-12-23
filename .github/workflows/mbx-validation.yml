@@ -97,6 +97,10 @@ jobs:
           fi
           python tests/native_tmmc.py --binary "$GITHUB_WORKSPACE/build-mbx/app/raspa3" \
             --source "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/tmmc-checks" "${cases[@]}"
+      - name: Run binary ParallelTMMC grid regression
+        if: matrix.mbx == 'ON' && steps.native_build.outcome == 'success'
+        run: |
+          python tests/joint_parallel_tmmc.py --binary "$GITHUB_WORKSPACE/build-mbx/app/raspa3"
       - name: Preserve native evidence
         if: always()
         uses: actions/upload-artifact@v4

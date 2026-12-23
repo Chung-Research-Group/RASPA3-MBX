@@ -8,13 +8,13 @@ counts and freeze the same bias for production. Different windows have independe
 ## Run the tracer example
 
 Start with a Linux build of `raspa3` and Python 3.10 or newer. The
-[noninteracting example](../examples/parallel/11_joint_parallel_tmmc/simulation.json)
+[noninteracting example](../examples/parallel/joint_parallel_tmmc/simulation.json)
 uses no external framework, MBX or CUDA. From the repository root with `raspa3` on PATH, run
 
 ```bash
 binary=$(command -v raspa3)
 case_dir=$(mktemp -d)
-cp examples/parallel/11_joint_parallel_tmmc/*.json "$case_dir/"
+cp examples/parallel/joint_parallel_tmmc/*.json "$case_dir/"
 (cd "$case_dir" && RASPA_DIR="$case_dir" "$binary")
 python3 tests/joint_parallel_tmmc.py --binary "$binary"
 ```
@@ -61,17 +61,21 @@ Denser initial windows start first. Window and walker indices determine the stre
 `RandomSeed`, independently of completion order.
 
 Run from the directory with `simulation.json`. Keep inputs self-contained. The driver copies
-top-level `.json`, `.cif`, `.dat` and `.def` inputs into private worker directories. Each worker
+top-level `.json`, `.cif`, `.dat`, `.def`, `.nrg`, `.pes`, `.grid` and `.cube` inputs (plus any
+local relative `ForceField` or `MBXSettingsFile` paths) into private worker directories. Each worker
 uses one thread. The dispatcher uses Linux process spawning, `/proc/self/exe` and local sockets.
-For GPU applications, bind the job to the intended GPU via `CUDA_VISIBLE_DEVICES`. A grid
-with one walker per window inherits that mask. A pooled window cycles its walkers over the
-visible list. For distinct grids on different GPUs, launch them in separate directories.
-Budget memory for all concurrent processes.
+For GPU applications, bind the job to the intended GPUs via `CUDA_VISIBLE_DEVICES`. Concurrent
+windows and pooled walkers cycle across the visible device list. For distinct grids on different GPUs,
+launch them in separate directories. Budget memory for all concurrent worker processes (coordinators
+release their template `System` before spawning workers).
 
 ## Bias and sampling reservoirs
 
-The default joint histogram bias follows the native multidimensional driver. The optional
-`JointTMMCCenterBias` shifts the minimum to zero before capping that update.
+In binary `ParallelTMMC` (`JointTMMCWalkers`), `JointTMMCCenterBias` defaults to `true`, shifting
+the minimum bias to zero before capping each histogram update so repeated normalizations cannot
+saturate `maxBias`. Set `"JointTMMCCenterBias": false` explicitly only to reproduce uncentered
+standalone `MonteCarloTransitionMatrix` updates. CFCMC fractional swaps and volume moves are
+rejected because the 2D macrostate matrix tracks integer molecule counts at fixed box volume.
 To replace the default feedback, add the example's `JointTMMCAxisBias` object.
 
 ```json

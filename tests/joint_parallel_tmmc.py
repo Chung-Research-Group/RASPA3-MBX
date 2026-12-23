@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tempfile
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples/parallel/11_joint_parallel_tmmc"
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples/parallel/joint_parallel_tmmc"
 
 
 def read(path):
@@ -35,6 +35,7 @@ def run(binary, root, label, config, error=None):
                             stderr=subprocess.STDOUT, timeout=180, check=False)
     if error:
         check(result.returncode != 0 and error in result.stdout, (label, result.stdout[-1200:]))
+        check(not (d / "joint-tmmc").exists(), (label, "left dirty joint-tmmc directory"))
         check(not list(d.rglob("distribution.csv")), label)
     else:
         check(result.returncode == 0, (label, result.stdout[-1200:]))
@@ -174,6 +175,16 @@ def main():
             ("nonzero", {"WriteBinaryRestartEvery": 4}, "cannot write binary restarts"),
             ("factor", {"JointTMMCFugacityScales": [[1], [1]]}, "ladder lengths"),
             ("hold", {"JointTMMCAxisBias": dict(cfg["JointTMMCAxisBias"], HoldCycles=80)}, "HoldCycles"),
+            ("cfcmc", {"Components": [{**cfg["Components"][0], "CFCMC_SwapProbability": 0.5}, cfg["Components"][1]]},
+             "incompatible joint macrostate move"),
+            ("volume", {"Systems": [{**cfg["Systems"][0], "VolumeMoveProbability": 0.1}]},
+             "incompatible joint macrostate move"),
+            ("chempot", {"Components": [{**cfg["Components"][0], "ChemicalPotential": -1000.0}, cfg["Components"][1]]},
+             "ChemicalPotential"),
+            ("missing_phi",
+             {"Components": [{k: v for k, v in cfg["Components"][0].items() if k != "FugacityCoefficient"},
+                             cfg["Components"][1]]},
+             "unit fugacity coefficients"),
         ):
             run(binary, root, label, {**cfg, **override}, error)
         print("Invalid inputs rejected")
@@ -193,6 +204,17 @@ def main():
         report = read(unit / "summary.json")
         check(report["visits"] == 2 * 151 * 51 and report["bias_updates"] == 60, "single window")
         print("Single window pooling")
+        centered_cfg = deepcopy(cfg)
+        del centered_cfg["JointTMMCAxisBias"]
+        del centered_cfg["JointTMMCCenterBias"]
+        centered = run(binary, root, "default_center", centered_cfg)
+        biases = [
+            float(line.split()[8])
+            for line in (centered / "tmmc_statistics.txt").read_text(encoding="utf-8").splitlines()
+            if line and not line.startswith("#")
+        ]
+        check(abs(min(biases)) < 1e-12 and max(biases) < 30.0, ("uncentered bias drift", min(biases), max(biases)))
+        print("Default centered histogram bias verified")
         cfg.update(NumberOfWindows=[2, 2], JointTMMCOverlap=[1, 1], JointTMMCWalkers=1,
                    NumberOfInitializationCycles=0, NumberOfEquilibrationCycles=2, NumberOfProductionCycles=1,
                    JointTMMCStepsPerCycle=1)

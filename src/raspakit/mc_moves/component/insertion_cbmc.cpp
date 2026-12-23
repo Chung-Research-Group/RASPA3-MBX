@@ -153,17 +153,20 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::insertionMoveCBMC(Ran
   }
 
   // Compute the acceptance probability pre-factor
-  double fugacity = component.molFraction * component.fugacityCoefficient.value_or(1.0) * system.pressure;
   const double logIdealGasRosenbluthWeight = component.logIdealGasRosenbluthWeight();
   const std::size_t oldN = system.numberOfIntegerMoleculesPerComponent[selectedComponent];
   const std::size_t newN = oldN == std::numeric_limits<std::size_t>::max() ? oldN : oldN + 1;
-  const double logPreFactor = MC_Moves::logInsertionPrefactor(system.beta, fugacity, system.simulationBox.volume, newN);
+  const double logPreFactor =
+      MC_Moves::logInsertionPrefactor(system.beta, component.molFraction, component.fugacityCoefficient.value_or(1.0),
+                                      system.pressure, system.simulationBox.volume, newN);
 
   // Calculate the acceptance probability Pacc, with the Rosenbluth weight entering through its exact
   // logarithm: the raw weight of a long chain underflows to zero, which would silently drive the
   // acceptance to zero regardless of the actual weight ratio.
-  double Pacc = MC_Moves::boundedExp(logCorrectionFactorEwald + logPreFactor + growData->logRosenbluthWeight -
-                                     logIdealGasRosenbluthWeight);
+  double Pacc = logPreFactor <= -1.0e300
+                    ? 0.0
+                    : MC_Moves::boundedExp(logCorrectionFactorEwald + logPreFactor + growData->logRosenbluthWeight -
+                                           logIdealGasRosenbluthWeight);
 
   // Check if TMMC is enabled and macrostate limit is not exceeded
   if (!system.tmmc.joint && system.tmmcTracks(selectedComponent) && system.tmmc.rejectOutOfBound && oldN >= system.tmmc.maxMacrostate)

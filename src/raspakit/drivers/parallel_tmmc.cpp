@@ -1,6 +1,7 @@
 module;
 #ifdef __linux__
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -503,6 +504,7 @@ ParallelTMMC::ParallelTMMC(InputReader& reader)
       temperatures(reader.parallelTemperingTemperatures),
       numberOfWindows(reader.tmmcNumberOfWindows)
 {
+  if (reader.jointTMMCWalkers) throw std::invalid_argument("Joint ParallelTMMC requires ParallelTMMC::runJoint");
   // a single 'ExternalTemperature' gives a one-temperature run
   if (temperatures.empty())
   {

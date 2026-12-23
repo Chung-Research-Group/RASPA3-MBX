@@ -1362,6 +1362,9 @@ InputReader::InputReader(const std::string inputFile)
         if (matrix.numberOfComponents != 2 || !matrix.useBias ||
             !std::ranges::all_of(systems.front().components, [](const Component& c) { return c.swappable; }))
           throw std::invalid_argument("Joint ParallelTMMC requires two exchangeable axes and a shared bias");
+        if (std::ranges::any_of(systems.front().components,
+                                [](const Component& c) { return c.chemicalPotential.has_value(); }))
+          throw std::invalid_argument("Joint ParallelTMMC does not implement ChemicalPotential");
         for (const auto& item : parsed_data.at("Components"))
           if (!item.contains("MinMacrostate") || !item.contains("MaxMacrostate"))
             throw std::invalid_argument("Set MinMacrostate and MaxMacrostate on both adsorbates");
@@ -1488,6 +1491,10 @@ void configureComponentMacrostates(System& system, const SimulationInput& input,
   for (const auto move : {Move::Types::IdentityChangeCBMC,
                           Move::Types::GibbsIdentityChangeCBMC,
                           Move::Types::SwapMultiTrialCBMC,
+                          Move::Types::SwapCFCMC,
+                          Move::Types::SwapCBCFCMC,
+                          Move::Types::VolumeChange,
+                          Move::Types::AnisotropicVolumeChange,
                           Move::Types::GibbsSwapMultiTrialCBMC,
                           Move::Types::GibbsVolume,
                           Move::Types::GibbsSwapCBMC,
@@ -6780,7 +6787,7 @@ void InputReader::parseMolecularSimulations(const nlohmann::basic_json<nlohmann:
       }
       // the (N, lambda) chain is that of the tracked component, the adsorbate (a cation beside it is a
       // component too, but not what the matrix is of)
-      if (!systems[i].components.empty())
+      if (!systems[i].tmmc.joint && !systems[i].components.empty())
       {
         const Component& component = systems[i].components[systems[i].tmmcComponent()];
         const bool usesCFCMCSwap =

@@ -3,6 +3,7 @@
 import std;
 
 import double3;
+import finite_double;
 import randomnumbers;
 import atom;
 import forcefield;
@@ -12,7 +13,9 @@ import simulationbox;
 import running_energy;
 import mc_moves_move_types;
 import mc_moves_probabilities;
+import mc_moves_deletion;
 import mc_moves_deletion_cbmc;
+import mc_moves_insertion;
 import mc_moves_insertion_cbmc;
 import cbmc;
 
@@ -63,7 +66,7 @@ TEST(MC_ACCEPTANCE_LOG_SPACE, deletion_with_an_enormous_tail_correction_keeps_th
   const auto [energy, acceptance] = MC_Moves::deletionMoveCBMC(random, system, 0, 0);
   const double Pacc = acceptance.x;
   ASSERT_GT(Pacc, 0.0);
-  EXPECT_TRUE(std::isfinite(Pacc));
+  EXPECT_TRUE(isFiniteDouble(Pacc));
   EXPECT_NEAR(std::log(Pacc), expectedLogPacc, 1e-6);
   EXPECT_FALSE(energy.has_value());  // exp(-200) is never accepted
 
@@ -74,7 +77,59 @@ TEST(MC_ACCEPTANCE_LOG_SPACE, deletion_with_an_enormous_tail_correction_keeps_th
   const auto [inserted, reverse] = MC_Moves::insertionMoveCBMC(random, empty, 0);
   ASSERT_TRUE(inserted.has_value());
   ASSERT_GT(reverse.z, 0.0);
+  EXPECT_TRUE(isFiniteDouble(reverse.z));
   EXPECT_NEAR(std::log(reverse.z), -expectedLogPacc, 1e-6);
+}
+
+// Even when molFraction * pressure underflows IEEE-754 double to 0.0 on its own, both CBMC and conventional
+// single-molecule swaps keep the exact log prefactor instead of jumping to the vacuum limit.
+TEST(MC_ACCEPTANCE_LOG_SPACE, trace_mole_fraction_and_conventional_swaps_avoid_intermediate_underflow)
+{
+  const ForceField forceField({{"X", false, 16.0, 0.0, 0.0, 6, false}}, {{6.0e8, 3.0}},
+                              ForceField::MixingRule::Lorentz_Berthelot, 12.0, 12.0, 12.0, false, true, false);
+  MCMoveProbabilities probabilities;
+  probabilities.setProbability(Move::Types::Swap, 1.0);
+  probabilities.setProbability(Move::Types::SwapCBMC, 1.0);
+  Component x(forceField, "X", 190.0, 4.5e6, 0.01, {Atom({0.0, 0.0, 0.0}, 0.0, 1.0, 0, 0, 0, false, false)}, {}, {}, 5,
+              21, probabilities, std::nullopt, false);
+  x.molFraction = 1.0e-20;
+  x.fugacityCoefficient = 1.0;
+
+  System occupied(forceField, SimulationBox(20.0, 20.0, 20.0), false, 300.0, 1e4, 1.0, {}, {x}, {}, {1}, 5);
+  occupied.components[0].molFraction = 1.0e-20;
+  occupied.components[0].fugacityCoefficient = 1.0;
+  occupied.pressure = std::exp(-700.0) / (occupied.beta * occupied.simulationBox.volume);
+  occupied.runningEnergies = occupied.computeTotalEnergies();
+
+  const double expectedLogDeletion =
+      occupied.beta * occupied.runningEnergies.tail + 700.0 - std::log(occupied.components[0].molFraction);
+  ASSERT_LT(expectedLogDeletion, -100.0);
+  ASSERT_GT(expectedLogDeletion, -300.0);
+
+  RandomNumber random(11);
+  const auto [delCbmcEnergy, delCbmcAcc] = MC_Moves::deletionMoveCBMC(random, occupied, 0, 0);
+  EXPECT_FALSE(delCbmcEnergy.has_value());
+  ASSERT_GT(delCbmcAcc.x, 0.0);
+  EXPECT_TRUE(isFiniteDouble(delCbmcAcc.x));
+  EXPECT_NEAR(std::log(delCbmcAcc.x), expectedLogDeletion, 1e-6);
+
+  const auto [delConvEnergy, delConvAcc] = MC_Moves::deletionMove(random, occupied, 0, 0);
+  EXPECT_FALSE(delConvEnergy.has_value());
+  ASSERT_GT(delConvAcc.x, 0.0);
+  EXPECT_TRUE(isFiniteDouble(delConvAcc.x));
+  EXPECT_NEAR(std::log(delConvAcc.x), expectedLogDeletion, 1e-6);
+
+  System empty(forceField, SimulationBox(20.0, 20.0, 20.0), false, 300.0, 1e4, 1.0, {}, {x}, {}, {0}, 5);
+  empty.components[0].molFraction = 1.0e-20;
+  empty.components[0].fugacityCoefficient = 1.0;
+  empty.pressure = occupied.pressure;
+  empty.runningEnergies = empty.computeTotalEnergies();
+
+  const auto [insConvEnergy, insConvAcc] = MC_Moves::insertionMove(random, empty, 0);
+  ASSERT_TRUE(insConvEnergy.has_value());
+  ASSERT_GT(insConvAcc.z, 0.0);
+  EXPECT_TRUE(isFiniteDouble(insConvAcc.z));
+  EXPECT_NEAR(std::log(insConvAcc.z), -expectedLogDeletion, 1e-6);
 }
 
 // A reservoir of no fugacity (an external pressure of zero, a desorption into vacuum, or a mole fraction of zero): an

@@ -170,11 +170,11 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::deletionMove(RandomNu
     component.mc_moves_statistics.addConstructed(move, 1);
 
     // Calculate the acceptance probability
-    double fugacity = component.molFraction * component.fugacityCoefficient.value_or(1.0) * system.pressure;
-    // (a reservoir of no fugacity takes every deletion: see 'logSwapPrefactor')
-    const double logPreFactor =
-        MC_Moves::logSwapPrefactor(double(system.numberOfIntegerMoleculesPerComponent[selectedComponent]),
-                                   system.beta * fugacity * system.simulationBox.volume);
+    const std::size_t oldN = system.numberOfIntegerMoleculesPerComponent[selectedComponent];
+    // (a reservoir of no fugacity takes every deletion: see 'logInsertionPrefactor')
+    const double logPreFactor = -MC_Moves::logInsertionPrefactor(system.beta, component.molFraction,
+                                                                 component.fugacityCoefficient.value_or(1.0),
+                                                                 system.pressure, system.simulationBox.volume, oldN);
     // the reverse insertion draws the conformation from the molecule's own ideal-gas distribution: the Ewald
     // compensation of its intramolecular pairs is not part of that generation probability (see
     // 'System::intraCoulombScalingEnergy')
@@ -188,9 +188,9 @@ std::pair<std::optional<RunningEnergy>, double3> MC_Moves::deletionMove(RandomNu
         (biasGrid && !molecule.empty())
             ? biasGrid->logImportanceWeight(molecule[anchorIdx].position, system.simulationBox)
             : 0.0;
-    const double logPhysical = logPreFactor - system.beta * acceptanceEnergy - logPositionalBiasOld;
+    const double logPhysical =
+        logPreFactor >= 1.0e300 ? logPreFactor : (logPreFactor - system.beta * acceptanceEnergy - logPositionalBiasOld);
     const double Pacc = MC_Moves::biasedAcceptance(logPhysical, 0.0).physical;
-    std::size_t oldN = system.numberOfIntegerMoleculesPerComponent[selectedComponent];
 
     // Check if TMMC is enabled and if new state is below minimum macrostate
     if (!system.tmmc.joint && system.tmmcTracks(selectedComponent) && system.tmmc.rejectOutOfBound && oldN <= system.tmmc.minMacrostate)

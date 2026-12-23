@@ -23,15 +23,26 @@ struct JointTile
     return !counts.empty() && lo[0] <= a && a <= hi[0] && lo[1] <= b && b <= hi[1] && counts[offset(a, b)];
   }
 
-  void read(bool replicated)
+  void read(bool replicated, std::size_t expectedVisits)
   {
     std::ifstream in(dir / (replicated ? "joint-tmmc" : "tmmc") / "tmmc_statistics.txt");
     std::string line;
     bool production = false;
+    std::optional<std::size_t> performed;
     while (in.peek() == '#')
     {
       std::getline(in, line);
       if (line == "# equilibration: false") production = true;
+      constexpr std::string_view prefix = "# performed: ";
+      constexpr std::string_view suffix = " steps";
+      if (line.starts_with(prefix) && line.ends_with(suffix) && line.size() > prefix.size() + suffix.size())
+      {
+        std::size_t parsedSteps{};
+        const char* first = line.data() + prefix.size();
+        const char* last = line.data() + line.size() - suffix.size();
+        const auto [ptr, ec] = std::from_chars(first, last, parsedSteps);
+        if (ec == std::errc{} && ptr == last) performed = parsedSteps;
+      }
     }
     if (!production) throw std::runtime_error("Missing final joint production matrix in " + dir.string());
     const auto size = (hi[0] - lo[0] + 1) * width();
@@ -50,10 +61,12 @@ struct JointTile
       const double shift = (double(a) - 0.5 * (double(lo[0]) + double(hi[0]))) * logRatio[0] +
                            (double(b) - 0.5 * (double(lo[1]) + double(hi[1]))) * logRatio[1];
       weight[k] = std::exp(bias + shift);
-      if (!std::isfinite(weight[k]) || weight[k] <= 0) throw std::runtime_error("Invalid joint bias");
+      if (!isFiniteValue(weight[k]) || !(weight[k] > 0.0)) throw std::runtime_error("Invalid joint bias");
       visits += counts[k];
     }
     if (!visits || (in >> line)) throw std::runtime_error("Unexpected joint production matrix length");
+    if (!performed || *performed != visits || (expectedVisits && visits != expectedVisits))
+      throw std::runtime_error("Incomplete joint production matrix in " + dir.string());
   }
 };
 
@@ -117,14 +130,14 @@ void stitchGrid(const std::filesystem::path& root, const std::vector<JointTile>&
       probability[s] = static_cast<double>(counts[s]) / probability[s];
       total += probability[s];
     }
-    if (!std::isfinite(total) || total <= 0) throw std::runtime_error("Invalid WHAM normalization");
+    if (!isFiniteValue(total) || !(total > 0.0)) throw std::runtime_error("Invalid WHAM normalization");
     for (auto s : active) probability[s] /= total;
     std::fill(next.begin(), next.end(), 0.0);
     for (const auto& l : links) next[l.tile] += probability[l.state] * l.weight;
     double change = 0.0;
     for (std::size_t i = 0; i < tiles.size(); ++i)
     {
-      if (!(next[i] > 0) || !std::isfinite(next[i])) throw std::runtime_error("Invalid window normalization");
+      if (!(next[i] > 0.0) || !isFiniteValue(next[i])) throw std::runtime_error("Invalid window normalization");
       change = std::max(change, std::abs(std::log(next[i] / z[i])));
     }
     z.swap(next);
@@ -211,10 +224,11 @@ void summarizeGrid(const std::filesystem::path& root, const std::vector<JointTil
     stitchGrid(root, tiles, matrix, report);
 }
 
-bool dispatchJointGrid(InputReader& reader, JointInput& input, const std::filesystem::path& root, std::uint64_t seed)
+bool dispatchJointGrid(const InputReader& reader, const TransitionMatrixMultidimensional& matrix,
+                       JointPair initialCounts, JointInput& input, const std::filesystem::path& root,
+                       std::uint64_t seed)
 {
   namespace fs = std::filesystem;
-  const auto& matrix = *reader.systems.front().tmmc.joint;
   const auto walkers = reader.jointTMMCWalkers;
   JointPair shape{1, 1}, overlap{0, 0};
   if (input.contains("NumberOfWindows")) shape = input.at("NumberOfWindows").get<JointPair>();
@@ -254,21 +268,36 @@ bool dispatchJointGrid(InputReader& reader, JointInput& input, const std::filesy
     const auto& factors = input.at("JointTMMCFugacityScales");
     if (shape[0] * shape[1] == 1 || !factors.is_array() || factors.size() != 2)
       throw std::invalid_argument("JointTMMCFugacityScales needs two arrays and a subdivided grid");
-    const double p = input.at("Systems").at(0).at("ExternalPressure").get<double>();
-    if (!(p > 0.0 && std::isfinite(p))) throw std::invalid_argument("Invalid target pressure");
+    if (!input.contains("Systems") || !input.at("Systems").is_array() || input.at("Systems").empty() ||
+        !input.at("Systems").at(0).is_object())
+      throw std::invalid_argument("Joint pressure ladders require one system object");
+    const auto& sys0 = input.at("Systems").at(0);
+    if (sys0.contains("ExternalPressureX") || sys0.contains("ExternalPressureY") || sys0.contains("ExternalPressureZ"))
+      throw std::invalid_argument(
+          "Joint pressure ladders require scalar ExternalPressure without ExternalPressureX/Y/Z");
+    if (!sys0.contains("ExternalPressure") || !sys0.at("ExternalPressure").is_number())
+      throw std::invalid_argument("Invalid target pressure");
+    const double p = sys0.at("ExternalPressure").get<double>();
+    if (!(p > 0.0 && isFiniteValue(p))) throw std::invalid_argument("Invalid target pressure");
     for (std::size_t k = 0; k < 2; ++k)
     {
       const auto& component = input.at("Components").at(k);
-      if (component.at("FugacityCoefficient").get<double>() != 1.0)
+      if (!component.contains("FugacityCoefficient") || !component.at("FugacityCoefficient").is_number() ||
+          component.at("FugacityCoefficient").get<double>() != 1.0)
         throw std::invalid_argument("Joint pressure ladders require explicit unit fugacity coefficients");
-      partial[k] = p * component.at("MolFraction").get<double>();
-      if (!(partial[k] > 0.0) || !factors[k].is_array() || factors[k].size() != shape[k])
+      if (!component.contains("MolFraction") || !component.at("MolFraction").is_number())
+        throw std::invalid_argument("Check positive target fractions and ladder lengths");
+      const double molFraction = component.at("MolFraction").get<double>();
+      if (!isFiniteValue(molFraction) || !(molFraction > 0.0))
+        throw std::invalid_argument("Check positive target fractions and ladder lengths");
+      partial[k] = p * molFraction;
+      if (!(partial[k] > 0.0) || !isFiniteValue(partial[k]) || !factors[k].is_array() || factors[k].size() != shape[k])
         throw std::invalid_argument("Check positive target fractions and ladder lengths");
       for (const auto& v : factors[k])
       {
         if (!v.is_number()) throw std::invalid_argument("Expected a numeric fugacity ratio");
         const double ratio = v.get<double>();
-        if (!(ratio > 0.0 && std::isfinite(ratio) && partial[k] * ratio > 0 && std::isfinite(partial[k] * ratio)))
+        if (!(ratio > 0.0 && isFiniteValue(ratio) && partial[k] * ratio > 0 && isFiniteValue(partial[k] * ratio)))
           throw std::invalid_argument("Invalid joint fugacity ratio");
         scales[k].push_back(ratio);
       }
@@ -306,7 +335,7 @@ bool dispatchJointGrid(InputReader& reader, JointInput& input, const std::filesy
           jointLimits(matrix.minMacrostate[k], matrix.numberOfStates[k], shape[k], overlap[k], t.index[k]);
       t.lo[k] = bounds[0];
       t.hi[k] = bounds[1];
-      t.start[k] = std::clamp(reader.systems.front().numberOfIntegerMoleculesPerComponent.at(k), t.lo[k], t.hi[k]);
+      t.start[k] = std::clamp(initialCounts[k], t.lo[k], t.hi[k]);
     }
     report["windows"].push_back({{"index", t.index}, {"lower", t.lo}, {"upper", t.hi}, {"initial", t.start}});
     if (reweight)
@@ -320,11 +349,13 @@ bool dispatchJointGrid(InputReader& reader, JointInput& input, const std::filesy
         sample[k] = partial[k] * ratio;
         bound += std::abs(t.logRatio[k]) * double(t.hi[k] - t.lo[k]);
       }
-      if (bound > 200 || !std::isfinite(sample[0] + sample[1]))
+      if (bound > 200 || !isFiniteValue(sample[0] + sample[1]))
         throw std::invalid_argument("Reduce pressure contrast or use narrower joint windows");
       report["windows"][i]["sampling_partial_Pa"] = sample;
     }
   }
+  // Create joint-tmmc/ only after all grid and fugacity-ladder validations succeed.
+  if (!fs::create_directory(root)) throw std::runtime_error("Joint ParallelTMMC requires a fresh joint-tmmc directory");
   // Start dense windows early. Logical indices and random seeds never depend on completion order.
   std::vector<std::size_t> order(tiles.size());
   std::iota(order.begin(), order.end(), 0uz);
@@ -333,30 +364,37 @@ bool dispatchJointGrid(InputReader& reader, JointInput& input, const std::filesy
   report["launch_order"] = order;
   report["fixed_steps_per_cycle"] = reader.jointTMMCStepsPerCycle;
   gridReport(root, report);
-  std::map<std::size_t, JointWorker> jobs;
-  std::size_t next = 0, failures = 0;
+  const auto devices = visibleCudaDevices();
   // A window runs all its walkers together. A partial group would deadlock at a barrier.
   const auto slots = limit / walkers;
+  std::vector<std::size_t> freeSlots(slots);
+  std::iota(freeSlots.rbegin(), freeSlots.rend(), 0uz);
+  std::map<std::size_t, std::pair<JointWorker, std::size_t>> jobs;
+  std::size_t next = 0, failures = 0;
+  const std::size_t expectedVisits =
+      reader.jointTMMCStepsPerCycle ? walkers * reader.numberOfProductionCycles * reader.jointTMMCStepsPerCycle : 0uz;
   auto lastSnapshot = started;
   bool changed = false;
   while (!jobs.empty() || next < tiles.size())
   {
+    if (GracefulShutdown::requested()) throw std::runtime_error("Joint ParallelTMMC interrupted by termination signal");
     for (auto it = jobs.begin(); it != jobs.end();)
     {
       const auto i = it->first;
       auto& t = tiles[i];
-      if (!it->second.finished(t.code))
+      if (!it->second.first.finished(t.code))
       {
         ++it;
         continue;
       }
+      freeSlots.push_back(it->second.second);
       it = jobs.erase(it);
       auto& record = report["windows"][i];
       record["exit"] = t.code;
       record["elapsed_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t.launched).count();
       if (!t.code)
       {
-        t.read(walkers > 1);
+        t.read(walkers > 1, expectedVisits);
         record["visits"] = t.visits;
         record["states"] = std::ranges::count_if(t.counts, [](auto n) { return n > 0; });
       }
@@ -368,6 +406,8 @@ bool dispatchJointGrid(InputReader& reader, JointInput& input, const std::filesy
     while (jobs.size() < slots && next < tiles.size())
     {
       const auto i = order[next++];
+      const auto slot = freeSlots.back();
+      freeSlots.pop_back();
       auto& t = tiles[i];
       if (!fs::create_directory(t.dir)) throw std::runtime_error("Existing joint tile");
       for (std::size_t k = 0; k < 2; ++k)
@@ -387,12 +427,29 @@ bool dispatchJointGrid(InputReader& reader, JointInput& input, const std::filesy
       }
       input["RandomSeed"] = i ? walkerSeed(seed, i, 0) : seed;
       writeJointInput(t.dir, input);
+      std::string deviceSpec;
+      if (!devices.empty())
+      {
+        if (walkers == 1)
+          deviceSpec = devices[slot % devices.size()];
+        else
+        {
+          for (std::size_t w = 0; w < walkers; ++w)
+          {
+            if (w) deviceSpec.push_back(',');
+            deviceSpec += devices[(slot * walkers + w) % devices.size()];
+          }
+        }
+      }
       t.launched = std::chrono::steady_clock::now();
-      jobs[i].start(t.dir, "", false);
-      report["windows"][i]["pid"] = jobs[i].pid;
+      auto& job = jobs[i];
+      job.second = slot;
+      job.first.start(t.dir, deviceSpec, false, true);
+      report["windows"][i]["pid"] = job.first.pid;
+      if (!deviceSpec.empty()) report["windows"][i]["device"] = deviceSpec;
       changed = true;
-      std::cout << std::format("Window {} start {} H0 [{},{}] H1 [{},{}]\n", i, jobs[i].pid, t.lo[0], t.hi[0], t.lo[1],
-                               t.hi[1])
+      std::cout << std::format("Window {} start {} H0 [{},{}] H1 [{},{}]\n", i, job.first.pid, t.lo[0], t.hi[0],
+                               t.lo[1], t.hi[1])
                 << std::flush;
     }
     // Batch progress snapshots. Keep per-window output private and limit live process state to the pool.
