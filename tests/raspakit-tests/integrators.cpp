@@ -10,6 +10,7 @@
 import std;
 
 import archive;
+import finite_double;
 import int3;
 import double3;
 import double4;
@@ -2380,9 +2381,12 @@ TEST(integrators, centre_of_mass_of_an_empty_system_is_zero)
 {
   const double3 com = Integrators::computeCenterOfMass({});
   const double3 velocity = Integrators::computeCenterOfMassVelocity({});
-  // (the NaN of 0/0 prints as "nan"; isnan folds away under the fast-math flags of the project)
-  EXPECT_EQ(std::to_string(com.x), "0.000000");
-  EXPECT_EQ(std::to_string(velocity.x), "0.000000");
+  // Check finiteness explicitly because fast-math can optimize away std::isnan.
+  for (const double value : {com.x, com.y, com.z, velocity.x, velocity.y, velocity.z})
+  {
+    EXPECT_TRUE(isFiniteDouble(value));
+    EXPECT_EQ(value, 0.0);
+  }
 }
 
 // Bulk fluid without a thermostat: the centre-of-mass momentum is removed, so its three degrees of freedom are gone
