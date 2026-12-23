@@ -32,6 +32,9 @@ import polymerization;
 
 void runSimulation(InputReader& inputReader)
 {
+  if (inputReader.simulationType == InputReader::SimulationType::ParallelTMMC && inputReader.jointTMMCWalkers)
+    return ParallelTMMC::runJoint(inputReader);
+
   auto& pool = ThreadPool::ThreadPool<ThreadPool::details::default_function_type>::instance();
   pool.init(inputReader.numberOfThreads, inputReader.threadingType);
 

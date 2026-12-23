@@ -1,0 +1,414 @@
+// Private implementation of rectangular ParallelTMMC. This file is included in the
+// parallel_tmmc module after JointWorker, the IPC and the stream-seed helpers.
+namespace
+{
+using JointPair = std::array<std::size_t, 2>;
+using JointInput = nlohmann::basic_json<nlohmann::raspa_map>;
+
+struct JointTile
+{
+  JointPair index{}, lo{}, hi{}, start{};
+  std::array<double, 2> logRatio{};
+  std::filesystem::path dir;
+  std::size_t visits{};
+  std::vector<std::size_t> counts;
+  std::vector<double> weight;
+  int code{-1};
+  std::chrono::steady_clock::time_point launched;
+
+  std::size_t width() const { return hi[1] - lo[1] + 1; }
+  std::size_t offset(std::size_t a, std::size_t b) const { return (a - lo[0]) * width() + b - lo[1]; }
+  bool seen(std::size_t a, std::size_t b) const
+  {
+    return !counts.empty() && lo[0] <= a && a <= hi[0] && lo[1] <= b && b <= hi[1] && counts[offset(a, b)];
+  }
+
+  void read(bool replicated)
+  {
+    std::ifstream in(dir / (replicated ? "joint-tmmc" : "tmmc") / "tmmc_statistics.txt");
+    std::string line;
+    bool production = false;
+    while (in.peek() == '#')
+    {
+      std::getline(in, line);
+      if (line == "# equilibration: false") production = true;
+    }
+    if (!production) throw std::runtime_error("Missing final joint production matrix in " + dir.string());
+    const auto size = (hi[0] - lo[0] + 1) * width();
+    counts.resize(size);
+    weight.resize(size);
+    for (std::size_t k = 0; k < size; ++k)
+    {
+      std::size_t state{}, a{}, b{};
+      double dummy{}, bias{};
+      if (!(in >> state >> a >> b >> dummy >> dummy >> dummy >> dummy >> dummy >> bias >> dummy >> counts[k] >>
+            dummy) ||
+          state != k || a != lo[0] + k / width() || b != lo[1] + k % width())
+        throw std::runtime_error("Unexpected joint tile axes or incomplete row in " + dir.string());
+      // Sampled density relative to the parent reservoir. A constant offset
+      // per window cancels against its WHAM normalizer. Center to bound exp().
+      const double shift = (double(a) - 0.5 * (double(lo[0]) + double(hi[0]))) * logRatio[0] +
+                           (double(b) - 0.5 * (double(lo[1]) + double(hi[1]))) * logRatio[1];
+      weight[k] = std::exp(bias + shift);
+      if (!std::isfinite(weight[k]) || weight[k] <= 0) throw std::runtime_error("Invalid joint bias");
+      visits += counts[k];
+    }
+    if (!visits || (in >> line)) throw std::runtime_error("Unexpected joint production matrix length");
+  }
+};
+
+// Core slots are disjoint. Assign the larger half of an odd overlap to the right tile.
+// The intersection at every interior boundary has exactly the requested number of integer states.
+JointPair jointLimits(std::size_t lower, std::size_t extent, std::size_t windows, std::size_t overlap,
+                      std::size_t index)
+{
+  const auto cut = [=](std::size_t k) { return k * (extent / windows) + std::min(k, extent % windows); };
+  return {lower + cut(index) - (index ? (overlap + 1) / 2 : 0),
+          lower + cut(index + 1) - 1 + (index + 1 < windows ? overlap / 2 : 0)};
+}
+
+void gridReport(const std::filesystem::path& root, const nlohmann::json& report)
+{
+  std::ofstream file(root / "grid.tmp");
+  file.exceptions(std::ios::badbit | std::ios::failbit);
+  file << report.dump(2) << '\n';
+  file.close();
+  std::filesystem::rename(root / "grid.tmp", root / "grid.json");
+}
+
+// Discrete WHAM for fixed, per-window bias b_i(s). The sampled density is
+// p(s)*exp(b_i(s))/Z_i inside window i and zero outside. Never equate local lnPi offsets.
+// Store only states with actual visits. Disconnected grids have no common normalization.
+void stitchGrid(const std::filesystem::path& root, const std::vector<JointTile>& tiles,
+                const TransitionMatrixMultidimensional& matrix, nlohmann::json& report)
+{
+  struct Link
+  {
+    std::size_t tile, state;
+    double weight;
+  };
+  std::vector<Link> links;
+  std::vector<std::size_t> counts(matrix.totalNumberOfStates);
+  const auto global = [&](const JointTile& t, std::size_t k)
+  {
+    return (t.lo[0] + k / t.width() - matrix.minMacrostate[0]) * matrix.numberOfStates[1] + t.lo[1] + k % t.width() -
+           matrix.minMacrostate[1];
+  };
+  for (const auto& t : tiles)
+    for (std::size_t k = 0; k < t.counts.size(); ++k) counts[global(t, k)] += t.counts[k];
+  for (std::size_t i = 0; i < tiles.size(); ++i)
+    for (std::size_t k = 0; k < tiles[i].counts.size(); ++k)
+    {
+      const auto s = global(tiles[i], k);
+      if (counts[s]) links.push_back({i, s, tiles[i].weight[k]});
+    }
+  std::vector<std::size_t> active;
+  for (std::size_t i = 0; i < counts.size(); ++i)
+    if (counts[i]) active.push_back(i);
+  std::vector<double> probability(counts.size()), z(tiles.size(), 1.0), next(tiles.size());
+  for (std::size_t step = 1; step <= 20000; ++step)
+  {
+    for (auto s : active) probability[s] = 0.0;
+    for (const auto& l : links)
+      probability[l.state] += static_cast<double>(tiles[l.tile].visits) * l.weight / z[l.tile];
+    double total = 0;
+    for (auto s : active)
+    {
+      probability[s] = static_cast<double>(counts[s]) / probability[s];
+      total += probability[s];
+    }
+    if (!std::isfinite(total) || total <= 0) throw std::runtime_error("Invalid WHAM normalization");
+    for (auto s : active) probability[s] /= total;
+    std::fill(next.begin(), next.end(), 0.0);
+    for (const auto& l : links) next[l.tile] += probability[l.state] * l.weight;
+    double change = 0.0;
+    for (std::size_t i = 0; i < tiles.size(); ++i)
+    {
+      if (!(next[i] > 0) || !std::isfinite(next[i])) throw std::runtime_error("Invalid window normalization");
+      change = std::max(change, std::abs(std::log(next[i] / z[i])));
+    }
+    z.swap(next);
+    if (change > 1.e-10) continue;
+    report["wham_iterations"] = step;
+    report["wham_max_log_change"] = change;
+    report["normalizers"] = z;
+    report["status"] = "stitched_on_observed_support";
+    std::ofstream file(root / "distribution.tmp");
+    file.exceptions(std::ios::badbit | std::ios::failbit);
+    file << "N0,N1,raw_visits,probability_on_observed_support\n";
+    for (const auto s : active)
+      std::print(file, "{},{},{},{:.17g}\n", matrix.minMacrostate[0] + s / matrix.numberOfStates[1],
+                 matrix.minMacrostate[1] + s % matrix.numberOfStates[1], counts[s], probability[s]);
+    file.close();
+    std::filesystem::rename(root / "distribution.tmp", root / "distribution.csv");
+    return;
+  }
+  report["status"] = "wham_iteration_limit";
+}
+
+void summarizeGrid(const std::filesystem::path& root, const std::vector<JointTile>& tiles, JointPair shape,
+                   const TransitionMatrixMultidimensional& matrix, std::size_t failures, nlohmann::json& report)
+{
+  auto intersection = [&](std::initializer_list<std::size_t> ids)
+  {
+    const auto& a = tiles[*ids.begin()];
+    std::size_t common = 0;
+    for (std::size_t k = 0; k < a.counts.size(); ++k)
+      if (a.counts[k] &&
+          std::ranges::all_of(ids,
+                              [&](auto j) { return tiles[j].seen(a.lo[0] + k / a.width(), a.lo[1] + k % a.width()); }))
+        ++common;
+    return common;
+  };
+  std::vector<std::vector<std::size_t>> adj(tiles.size());
+  auto edge = [&](std::size_t i, std::size_t j, std::size_t axis)
+  {
+    const auto common = intersection({i, j});
+    report["neighbors"].push_back({{"from", i}, {"to", j}, {"axis", axis}, {"shared_visited", common}});
+    if (common)
+    {
+      adj[i].push_back(j);
+      adj[j].push_back(i);
+    }
+  };
+  for (std::size_t i = 0; i < tiles.size(); ++i)
+  {
+    const bool down = tiles[i].index[0] + 1 < shape[0], right = tiles[i].index[1] + 1 < shape[1];
+    if (down) edge(i, i + shape[1], 0);
+    if (right) edge(i, i + 1, 1);
+    if (down && right)
+      report["corners"].push_back(
+          {{"origin", i}, {"common_visited", intersection({i, i + 1, i + shape[1], i + shape[1] + 1})}});
+  }
+  // Failed windows have no support. Exclude them from component sizes while
+  // still requiring every window to finish before fitting a global distribution.
+  std::vector<bool> seen(tiles.size(), false);
+  std::size_t components = 0, largest = 0;
+  for (std::size_t start = 0; start < tiles.size(); ++start)
+  {
+    if (seen[start] || tiles[start].code != 0) continue;
+    ++components;
+    std::vector<std::size_t> reached{start};
+    seen[start] = true;
+    for (std::size_t i = 0; i < reached.size(); ++i)
+      for (auto j : adj[reached[i]])
+        if (!seen[j])
+        {
+          seen[j] = true;
+          reached.push_back(j);
+        }
+    largest = std::max(largest, reached.size());
+  }
+  report["connected_components"] = components;
+  report["largest_component"] = largest;
+  report["connected"] = largest == tiles.size();
+  report["failed_windows"] = failures;
+  if (failures)
+    report["status"] = "incomplete";
+  else if (largest != tiles.size())
+    report["status"] = "disconnected";
+  else
+    stitchGrid(root, tiles, matrix, report);
+}
+
+bool dispatchJointGrid(InputReader& reader, JointInput& input, const std::filesystem::path& root, std::uint64_t seed)
+{
+  namespace fs = std::filesystem;
+  const auto& matrix = *reader.systems.front().tmmc.joint;
+  const auto walkers = reader.jointTMMCWalkers;
+  JointPair shape{1, 1}, overlap{0, 0};
+  if (input.contains("NumberOfWindows")) shape = input.at("NumberOfWindows").get<JointPair>();
+  if (input.contains("JointTMMCOverlap"))
+  {
+    const auto& item = input.at("JointTMMCOverlap");
+    if (!item.is_array() || item.size() != 2 || !item[0].is_number_unsigned() || !item[1].is_number_unsigned())
+      throw std::invalid_argument("JointTMMCOverlap must contain two nonnegative integer counts");
+    overlap = item.get<JointPair>();
+  }
+  for (std::size_t k = 0; k < 2; ++k)
+  {
+    if (!shape[k] || shape[k] > matrix.numberOfStates[k]) throw std::invalid_argument("Invalid window count");
+    const auto width = matrix.numberOfStates[k] / shape[k];
+    if (shape[k] > 1 && !input.contains("JointTMMCOverlap")) overlap[k] = std::max(1uz, width / 5);
+    if (shape[k] == 1 ? overlap[k] != 0 : (!overlap[k] || overlap[k] >= width))
+      throw std::invalid_argument("Each split axis needs 1 to (core width - 1) shared states. Use 0 on unsplit axes");
+  }
+  std::size_t limit = walkers;
+  if (input.contains("JointTMMCMaxWorkers"))
+  {
+    const auto& item = input.at("JointTMMCMaxWorkers");
+    if (!item.is_number_unsigned() || item.get<std::size_t>() < walkers)
+      throw std::invalid_argument("JointTMMCMaxWorkers must fit at least one complete window");
+    limit = item.get<std::size_t>();
+  }
+  input.erase("NumberOfWindows");
+  input.erase("JointTMMCOverlap");
+  input.erase("JointTMMCMaxWorkers");
+  // Optional separable sampling reservoirs, one factor per row or column.
+  // Require explicit unit coefficients so partial pressure equals fugacity.
+  const bool reweight = input.contains("JointTMMCFugacityScales");
+  std::array<std::vector<double>, 2> scales;
+  std::array<double, 2> partial{};
+  if (reweight)
+  {
+    const auto& factors = input.at("JointTMMCFugacityScales");
+    if (shape[0] * shape[1] == 1 || !factors.is_array() || factors.size() != 2)
+      throw std::invalid_argument("JointTMMCFugacityScales needs two arrays and a subdivided grid");
+    const double p = input.at("Systems").at(0).at("ExternalPressure").get<double>();
+    if (!(p > 0.0 && std::isfinite(p))) throw std::invalid_argument("Invalid target pressure");
+    for (std::size_t k = 0; k < 2; ++k)
+    {
+      const auto& component = input.at("Components").at(k);
+      if (component.at("FugacityCoefficient").get<double>() != 1.0)
+        throw std::invalid_argument("Joint pressure ladders require explicit unit fugacity coefficients");
+      partial[k] = p * component.at("MolFraction").get<double>();
+      if (!(partial[k] > 0.0) || !factors[k].is_array() || factors[k].size() != shape[k])
+        throw std::invalid_argument("Check positive target fractions and ladder lengths");
+      for (const auto& v : factors[k])
+      {
+        if (!v.is_number()) throw std::invalid_argument("Expected a numeric fugacity ratio");
+        const double ratio = v.get<double>();
+        if (!(ratio > 0.0 && std::isfinite(ratio) && partial[k] * ratio > 0 && std::isfinite(partial[k] * ratio)))
+          throw std::invalid_argument("Invalid joint fugacity ratio");
+        scales[k].push_back(ratio);
+      }
+    }
+    if (std::abs((partial[0] + partial[1]) / p - 1.0) > 1.e-12)
+      throw std::invalid_argument("Joint pressure ladders require mole fractions summing to one");
+    input.erase("JointTMMCFugacityScales");
+  }
+  if (shape[0] == 1 && shape[1] == 1) return false;
+  if (walkers == 1)
+  {
+    input.erase("JointTMMCWalkers");
+    input["SimulationType"] = "MonteCarloTransitionMatrix";
+  }
+  input["NumberOfThreads"] = 1;
+  input["WriteBinaryRestartEvery"] = 0;
+  nlohmann::json report = {
+      {"shape", shape}, {"overlap", overlap},   {"walkers_per_window", walkers},   {"max_workers", limit},
+      {"seed", seed},   {"status", "sampling"}, {"equilibrium_established", false}};
+  const auto started = std::chrono::steady_clock::now();
+  if (reweight)
+  {
+    report["target_partial_Pa"] = partial;
+    report["fugacity_scales"] = scales;
+  }
+  std::vector<JointTile> tiles(shape[0] * shape[1]);
+  for (std::size_t i = 0; i < tiles.size(); ++i)
+  {
+    auto& t = tiles[i];
+    t.index = {i / shape[1], i % shape[1]};
+    t.dir = root / std::format("window-{}-{}", t.index[0], t.index[1]);
+    for (std::size_t k = 0; k < 2; ++k)
+    {
+      const auto bounds =
+          jointLimits(matrix.minMacrostate[k], matrix.numberOfStates[k], shape[k], overlap[k], t.index[k]);
+      t.lo[k] = bounds[0];
+      t.hi[k] = bounds[1];
+      t.start[k] = std::clamp(reader.systems.front().numberOfIntegerMoleculesPerComponent.at(k), t.lo[k], t.hi[k]);
+    }
+    report["windows"].push_back({{"index", t.index}, {"lower", t.lo}, {"upper", t.hi}, {"initial", t.start}});
+    if (reweight)
+    {
+      double bound = 0;
+      std::array<double, 2> sample{};
+      for (std::size_t k = 0; k < 2; ++k)
+      {
+        const double ratio = scales[k][t.index[k]];
+        t.logRatio[k] = std::log(ratio);
+        sample[k] = partial[k] * ratio;
+        bound += std::abs(t.logRatio[k]) * double(t.hi[k] - t.lo[k]);
+      }
+      if (bound > 200 || !std::isfinite(sample[0] + sample[1]))
+        throw std::invalid_argument("Reduce pressure contrast or use narrower joint windows");
+      report["windows"][i]["sampling_partial_Pa"] = sample;
+    }
+  }
+  // Start dense windows early. Logical indices and random seeds never depend on completion order.
+  std::vector<std::size_t> order(tiles.size());
+  std::iota(order.begin(), order.end(), 0uz);
+  auto cost = [&](std::size_t i) { return tiles[i].start[0] + tiles[i].start[1]; };
+  std::stable_sort(order.begin(), order.end(), [&](auto i, auto j) { return cost(i) > cost(j); });
+  report["launch_order"] = order;
+  report["fixed_steps_per_cycle"] = reader.jointTMMCStepsPerCycle;
+  gridReport(root, report);
+  std::map<std::size_t, JointWorker> jobs;
+  std::size_t next = 0, failures = 0;
+  // A window runs all its walkers together. A partial group would deadlock at a barrier.
+  const auto slots = limit / walkers;
+  auto lastSnapshot = started;
+  bool changed = false;
+  while (!jobs.empty() || next < tiles.size())
+  {
+    for (auto it = jobs.begin(); it != jobs.end();)
+    {
+      const auto i = it->first;
+      auto& t = tiles[i];
+      if (!it->second.finished(t.code))
+      {
+        ++it;
+        continue;
+      }
+      it = jobs.erase(it);
+      auto& record = report["windows"][i];
+      record["exit"] = t.code;
+      record["elapsed_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t.launched).count();
+      if (!t.code)
+      {
+        t.read(walkers > 1);
+        record["visits"] = t.visits;
+        record["states"] = std::ranges::count_if(t.counts, [](auto n) { return n > 0; });
+      }
+      else
+        ++failures;
+      changed = true;
+      std::cout << std::format("Window {} exit {} visits {}\n", i, t.code, t.visits) << std::flush;
+    }
+    while (jobs.size() < slots && next < tiles.size())
+    {
+      const auto i = order[next++];
+      auto& t = tiles[i];
+      if (!fs::create_directory(t.dir)) throw std::runtime_error("Existing joint tile");
+      for (std::size_t k = 0; k < 2; ++k)
+      {
+        auto& c = input["Components"][k];
+        c["MinMacrostate"] = t.lo[k];
+        c["MaxMacrostate"] = t.hi[k];
+        c["CreateNumberOfMolecules"] = t.start[k];
+      }
+      if (reweight)
+      {
+        const double p0 = partial[0] * scales[0][t.index[0]];
+        const double p1 = partial[1] * scales[1][t.index[1]];
+        input["Systems"][0]["ExternalPressure"] = p0 + p1;
+        input["Components"][0]["MolFraction"] = p0 / (p0 + p1);
+        input["Components"][1]["MolFraction"] = p1 / (p0 + p1);
+      }
+      input["RandomSeed"] = i ? walkerSeed(seed, i, 0) : seed;
+      writeJointInput(t.dir, input);
+      t.launched = std::chrono::steady_clock::now();
+      jobs[i].start(t.dir, "", false);
+      report["windows"][i]["pid"] = jobs[i].pid;
+      changed = true;
+      std::cout << std::format("Window {} start {} H0 [{},{}] H1 [{},{}]\n", i, jobs[i].pid, t.lo[0], t.hi[0], t.lo[1],
+                               t.hi[1])
+                << std::flush;
+    }
+    // Batch progress snapshots. Keep per-window output private and limit live process state to the pool.
+    if (changed && (jobs.empty() || lastSnapshot == started ||
+                    std::chrono::steady_clock::now() - lastSnapshot >= std::chrono::seconds(2)))
+    {
+      gridReport(root, report);
+      lastSnapshot = std::chrono::steady_clock::now();
+      changed = false;
+    }
+    if (!jobs.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  summarizeGrid(root, tiles, shape, matrix, failures, report);
+  report["wall_seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  gridReport(root, report);
+  if (failures) throw std::runtime_error("Some joint windows failed. Check grid.json and individual walker logs");
+  return true;
+}
+}  // namespace
