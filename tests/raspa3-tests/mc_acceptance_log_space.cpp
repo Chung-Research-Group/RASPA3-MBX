@@ -44,8 +44,8 @@ TEST(MC_ACCEPTANCE_LOG_SPACE, deletion_with_an_enormous_tail_correction_keeps_th
   const double volume = system.simulationBox.volume;
   system.pressure = std::exp(-700.0) / (system.beta * volume);
   const Component& component = system.components[0];
-  const double fugacity = component.molFraction * component.fugacityCoefficient.value_or(1.0) * system.pressure;
-  const double logPrefactor = -std::log(system.beta * fugacity * volume);
+  // Use the imposed pressure analytically. The intermediate beta * fugacity is subnormal in this box.
+  const double logPrefactor = 700.0 - std::log(component.molFraction * component.fugacityCoefficient.value_or(1.0));
   ASSERT_NEAR(logPrefactor, 700.0, 1e-2);  // the fugacity coefficient of the equation of state is close to one
 
   // the retrace in the otherwise empty box sees zero energy at every trial position: log W = 0
@@ -66,6 +66,15 @@ TEST(MC_ACCEPTANCE_LOG_SPACE, deletion_with_an_enormous_tail_correction_keeps_th
   EXPECT_TRUE(std::isfinite(Pacc));
   EXPECT_NEAR(std::log(Pacc), expectedLogPacc, 1e-6);
   EXPECT_FALSE(energy.has_value());  // exp(-200) is never accepted
+
+  // The reverse insertion has the reciprocal physical weight, including the same tail term.
+  System empty(forceField, SimulationBox(20.0, 20.0, 20.0), false, 300.0, 1e4, 1.0, {}, {x}, {}, {0}, 5);
+  empty.pressure = system.pressure;
+  empty.runningEnergies = empty.computeTotalEnergies();
+  const auto [inserted, reverse] = MC_Moves::insertionMoveCBMC(random, empty, 0);
+  ASSERT_TRUE(inserted.has_value());
+  ASSERT_GT(reverse.z, 0.0);
+  EXPECT_NEAR(std::log(reverse.z), -expectedLogPacc, 1e-6);
 }
 
 // A reservoir of no fugacity (an external pressure of zero, a desorption into vacuum, or a mole fraction of zero): an
