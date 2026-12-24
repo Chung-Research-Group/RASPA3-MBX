@@ -926,6 +926,7 @@ TEST(INPUT_READER, wham_tolerance_defaults_and_accepts_override)
   input["WHAMAdaptivePressureLadder"] = false;
   input["WHAMOptimizeLambda"] = false;
   input["WHAMEOSRoot"] = "Vapor";
+  input["WHAMLambdaBiasMethod"] = "WangLandau";
   TemporaryInput temporaryOverride(std::move(input), "wham_tol_override", workspace.path());
   ScopedCurrentPath currentPath(workspace.path());
   InputReader reader(temporaryOverride.path().filename().string());
@@ -936,6 +937,7 @@ TEST(INPUT_READER, wham_tolerance_defaults_and_accepts_override)
   EXPECT_EQ(reader.wham.threads, 2uz);
   EXPECT_TRUE(reader.wham.vaporRoot);
   EXPECT_FALSE(reader.wham.optimizeLambda);
+  EXPECT_FALSE(reader.wham.transitionMatrixLambda);
   EXPECT_FALSE(reader.wham.adaptiveLadder);
   EXPECT_DOUBLE_EQ(reader.whamTolerance, 1.0e-5);
   EXPECT_EQ(reader.whamMaximumIterations, 500000uz);
@@ -2420,7 +2422,6 @@ TEST(INPUT_READER_TMMC, automatic_walker_and_lambda_sizes_respect_overrides)
   input["NumberOfWindows"] = "auto";
   input["NumberOfThreads"] = 2;
   input["NumberOfEquilibrationCycles"] = "auto";
-  input["TMMCBiasMethod"] = "HybridTM";
   input["TMMCNumberOfWalkers"] = "auto";
   input["NumberOfLambdaBins"] = "auto";
   input["Components"][0]["CFCMC_CBMC_SwapProbability"] = 2.0;
@@ -2432,6 +2433,8 @@ TEST(INPUT_READER_TMMC, automatic_walker_and_lambda_sizes_respect_overrides)
     EXPECT_EQ(reader.numberOfLambdaBins, bins);
     EXPECT_EQ(reader.systems.front().components.front().lambdaGC.numberOfSamplePoints, bins);
     ParallelTMMC driver(reader);
+    EXPECT_TRUE(driver.hybridTM);
+    EXPECT_TRUE(driver.sharedBias);
     EXPECT_EQ(driver.workerCount(), 2uz);
     ASSERT_EQ(driver.systems.size(), walkers);
     EXPECT_EQ(driver.randoms.size(), walkers);
@@ -2511,8 +2514,20 @@ TEST(INPUT_READER_TMMC, parallel_adaptive_controls_and_decoupled_cbmc)
   TemporaryInput sharedInput(cooperative, "shared_bias", workspace.path());
   InputReader sharedReader(sharedInput.path().filename().string());
   EXPECT_TRUE(sharedReader.tmmcSharedBias);
-  EXPECT_FALSE(sharedReader.tmmcHybridTM);
+  EXPECT_TRUE(sharedReader.tmmcHybridTM);
   EXPECT_FALSE(sharedReader.tmmcVaporRoot);
+  EXPECT_FALSE(reader.tmmcHybridTM);  // Fixed equilibration length.
+  auto noSharing = cooperative;
+  noSharing["TMMCSharedBias"] = false;
+  TemporaryInput unsharedInput(noSharing, "unshared", workspace.path());
+  InputReader unsharedReader(unsharedInput.path().filename().string());
+  EXPECT_FALSE(unsharedReader.tmmcHybridTM);
+  EXPECT_FALSE(unsharedReader.tmmcSharedBias);
+  cooperative["TMMCBiasMethod"] = "WangLandau";
+  TemporaryInput wangLandauInput(cooperative, "shared_wl", workspace.path());
+  InputReader wangLandauReader(wangLandauInput.path().filename().string());
+  EXPECT_FALSE(wangLandauReader.tmmcHybridTM);
+  EXPECT_TRUE(wangLandauReader.tmmcSharedBias);
   auto hybrid = cooperative;
   hybrid.erase("TMMCSharedBias");
   hybrid["TMMCBiasMethod"] = "HybridTM";
@@ -2526,6 +2541,8 @@ TEST(INPUT_READER_TMMC, parallel_adaptive_controls_and_decoupled_cbmc)
   EXPECT_DOUBLE_EQ(hybridReader.tmmcRefinementTolerances.windowDrift, 1.0);
   EXPECT_DOUBLE_EQ(hybridReader.tmmcRefinementTolerances.biasChange, 0.5);
   auto tuned = hybrid;
+  tuned.erase("TMMCBiasMethod");
+  tuned["TMMCLocalFugacityRefinement"] = true;
   tuned["TMMCEquilibrationWindowDrift"] = 0.8;
   TemporaryInput windowInput(tuned, "window_drift", workspace.path());
   InputReader windowReader(windowInput.path().filename().string());
@@ -2623,6 +2640,33 @@ static nlohmann::json whamStoppingInput()
   system["ExternalTemperatures"] = {111.58};
   system["ExternalPressures"] = {40530.0, 50662.5};
   return input;
+}
+
+TEST(INPUT_READER, wham_sampling_pressure_count_requires_an_automatic_ladder)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = whamStoppingInput();
+  auto read = [&]()
+  {
+    TemporaryInput file(input, "wham_count", workspace.path());
+    return InputReader(file.path().filename().string());
+  };
+  EXPECT_FALSE(read().whamNumberOfPressures);
+  input["WHAMNumberOfPressures"] = "auto";
+  EXPECT_THROW(read(), std::runtime_error);
+  input["Systems"][0]["ExternalPressures"] = "auto";
+  input["NumberOfThreads"] = 4;
+  EXPECT_EQ(read().whamNumberOfPressures, 0uz);
+  input["WHAMNumberOfPressures"] = 51;
+  auto reader = read();
+  EXPECT_EQ(reader.whamNumberOfPressures, 51uz);
+  EXPECT_EQ(reader.wham.threads, 4uz);
+  for (const auto& value : nlohmann::json::array({-1, 0, 1, 1.5, true, "51", nullptr}))
+  {
+    input["WHAMNumberOfPressures"] = value;
+    EXPECT_THROW(read(), std::runtime_error);
+  }
 }
 
 TEST(INPUT_READER, wham_independent_production_targets)
@@ -2814,5 +2858,6 @@ TEST(INPUT_READER, wham_rejects_invalid_ladder_and_stopping_options)
   reject("WHAMAdaptivePressureLadder", "true");
   reject("WHAMOptimizeLambda", 0);
   reject("WHAMEOSRoot", "Liquid");
+  reject("WHAMLambdaBiasMethod", "invalid");
   reject("NumberOfThreads", 0);
 }

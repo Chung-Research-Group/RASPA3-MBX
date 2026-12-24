@@ -30,6 +30,7 @@ import double3x3;
 import property_lambda_probability_histogram;
 import simulation_schedule;
 import mc_moves;
+import mc_moves_acceptance;
 import mc_moves_cputime;
 import mc_moves_statistics;
 import mc_moves_parallel_tempering_swap;
@@ -393,7 +394,7 @@ ReweightedHistogram::ReweightedHistogram(InputReader& reader)
 
   if (autoExternalPressures || autoReweightingPressureRange || autoMacroStateMaximum)
   {
-    const NitrogenBETAutoSetupResult betSetup =
+    NitrogenBETAutoSetupResult betSetup =
         applyNitrogenBETAutoSetup(templateSystem, temperatures.front(), reader.numberOfThreads, betScoutMaximumCycles,
                                   autoExternalPressures || autoReweightingPressureRange, autoMacroStateMaximum, false,
                                   wham.vaporRoot, wham.optimizeLambda);
@@ -401,6 +402,8 @@ ReweightedHistogram::ReweightedHistogram(InputReader& reader)
     nitrogenBETFillingCeiling = std::move(betSetup.fillingCeiling);
     if (autoExternalPressures && nitrogenBETPressurePlan.has_value())
     {
+      if (reader.whamNumberOfPressures)
+        nitrogenBETPressurePlan->sizeWHAMLadder(*reader.whamNumberOfPressures, templateSystem.tmmc.maxMacrostate);
       pressures = nitrogenBETPressurePlan->samplingPressures;
     }
     if (autoReweightingPressureRange && nitrogenBETPressurePlan.has_value())
@@ -496,6 +499,117 @@ ReweightedHistogram::ReweightedHistogram(System templateSystem, std::vector<doub
   numberOfStepsPerCycle = std::max(1uz, systems.front().tmmc.maxMacrostate);
 }
 
+static std::size_t lambdaMatrixBins(const System& system)
+{
+  const auto id = system.tmmcComponent();
+  const auto& component = system.components[id];
+  const auto& moves = component.mc_moves_probabilities;
+  if (!system.lambdaWangLandauIsActive(id) || component.lambdaGC.numberOfSamplePoints < 2uz ||
+      (moves.getProbability(Move::Types::SwapCFCMC) == 0.0 && moves.getProbability(Move::Types::SwapCBCFCMC) == 0.0))
+    return 0uz;
+  return component.lambdaGC.numberOfSamplePoints;
+}
+
+void WHAMLambdaMatrix::record(const MC_Moves::LambdaTrial& trial, std::vector<double>& bias)
+{
+  if (!trial.direction) return;
+  auto& direction = trial.direction > 0 ? links[trial.bin].forward
+                                        : links[(trial.bin + links.size() - 1) % links.size()].reverse;
+  ++direction.trials;
+  direction.sum += trial.probability;
+  direction.maximum = std::max(direction.maximum, trial.probability);
+  if (++attempts % (16uz * links.size()) == 0uz) update(bias);
+}
+
+// Both proposals have probability 1/2, including at the insertion/deletion seam.
+// Conditional directional means therefore give B[j]-B[i] = log(Pji/Pij).
+// Project onto a periodic potential by weighted least squares. With a missing
+// edge, absorb the closure error there, preserving every measured slope.
+void WHAMLambdaMatrix::update(std::vector<double>& bias) const
+{
+  const auto n = links.size();
+  std::vector<double> delta(n);
+  double closure = 0.0, resistance = 0.0;
+  std::size_t missing = 0;
+  auto visits = [&](std::size_t i)
+  { return links[i].forward.trials + links[(i + n - 1) % n].reverse.trials; };
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    const auto& link = links[i];
+    const auto j = (i + 1) % n;
+    if (link.support() >= 2.0)
+    {
+      auto logMean = [](const Direction& d) { return std::log(d.sum) - std::log(static_cast<double>(d.trials)); };
+      delta[i] = logMean(link.reverse) - logMean(link.forward) - (bias[j] - bias[i]);
+      resistance += 1.0 / link.support();
+    }
+    else
+    {
+      // Until connected, favor the less visited side of an unmeasured edge.
+      ++missing;
+      delta[i] = std::clamp(std::log((1.0 + static_cast<double>(visits(i))) /
+                                     (1.0 + static_cast<double>(visits(j)))), -1.0, 1.0);
+    }
+    closure += delta[i];
+  }
+
+  double change = 0.0;
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    const double share = missing ? (links[i].support() < 2.0 ? 1.0 / static_cast<double>(missing) : 0.0)
+                                 : 1.0 / (links[i].support() * resistance);
+    const double step = delta[i] - closure * share;
+    delta[i] = change;
+    change += step;
+  }
+  // Limit the change of any barrier in one update, even on first contact.
+  const auto [low, high] = std::ranges::minmax(delta);
+  const double scale = 2.0 / std::max(2.0, high - low);
+  for (std::size_t i = 0; i < n; ++i) bias[i] += scale * delta[i];
+  const double minimum = std::ranges::min(bias);
+  for (double& value : bias) value -= minimum;
+}
+
+void WHAMLambdaMatrix::check(const std::vector<double>& bias)
+{
+  // A spanning chain suffices. At very low fugacity the wrap can be
+  // unobservable even when every interior increment is well determined.
+  const auto n = links.size();
+  std::vector<std::size_t> visits(n);
+  const bool baseline = !previousBias.empty();
+  bool covered = true;
+  std::size_t added = 0;
+  double low = 0.0, high = 0.0;
+  std::size_t supported = 0;
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    const auto& link = links[i];
+    if (link.support() >= 16.0 && std::min(link.forward.trials, link.reverse.trials) >= 32uz) ++supported;
+    visits[i] = link.forward.trials + links[(i + n - 1) % n].reverse.trials;
+    if (baseline)
+    {
+      const auto fresh = visits[i] - previousVisits[i];
+      added += fresh;
+      if (fresh < 4uz) covered = false;
+      const auto shift = bias[i] - previousBias[i];
+      low = i ? std::min(low, shift) : shift;
+      high = i ? std::max(high, shift) : shift;
+    }
+  }
+  drift = high - low;
+  const bool stable = baseline && supported >= n - 1 && drift <= 0.25;
+  // A short loading interval can contain fewer proposals than one matrix
+  // update. Accumulate until there is fresh evidence across the chain.
+  if (stable && (!covered || added < 16uz * n))
+  {
+    if (!added) stableChecks = 0;
+    return;
+  }
+  stableChecks = stable ? stableChecks + 1 : 0uz;
+  previousBias = bias;
+  previousVisits = std::move(visits);
+}
+
 void ReweightedHistogram::initializeReplicas(System templateSystem)
 {
   wham.validateTargets(computeBET, templateSystem.framework.has_value(), temperatures, reweightingTemperatures);
@@ -525,6 +639,9 @@ void ReweightedHistogram::initializeReplicas(System templateSystem)
     systems.push_back(templateSystem);
   }
   systems.push_back(std::move(templateSystem));
+
+  if (const auto bins = lambdaMatrixBins(systems.front()); wham.transitionMatrixLambda && bins)
+    lambdaMatrices.assign(numberOfReplicas, WHAMLambdaMatrix(bins));
 
   randoms.reserve(numberOfReplicas);
   for (std::size_t temperatureIndex = 0; temperatureIndex < numberOfTemperatures; ++temperatureIndex)
@@ -590,6 +707,18 @@ namespace
 {
 constexpr std::size_t loadingSubblocks = 8;
 std::size_t loadingInterval(std::size_t rescale) { return std::max(64uz, rescale); }
+
+// The checkpoint already stores the equilibration report and partial sums.
+// Older checkpoints always used one overlap interval per loading batch.
+std::size_t loadingBatchCycles(const nlohmann::json& report, std::size_t interval)
+{
+  if (!report.contains("loadingBatchCycles")) return interval;
+  const auto cycles = report.at("loadingBatchCycles").get<std::size_t>();
+  const auto multiple = cycles / interval;
+  if (cycles % interval || !std::has_single_bit(multiple) || multiple > 8uz)
+    throw std::runtime_error("Invalid WHAM loading batch duration in restart");
+  return cycles;
+}
 
 struct LoadingRange
 {
@@ -659,6 +788,15 @@ void recordLoading(std::vector<std::size_t>& histogram, const System& system)
   if (histogram.size() <= n) histogram.resize(n + 1uz);
   ++histogram[n];
 }
+
+// Before Wang-Landau sampling starts, intermediate CFCMC replicas can still
+// be filling even if the top replica has reached the scout loading.
+bool deferInitialLadderAdjustment(const ReweightedHistogram& simulation)
+{
+  return simulation.automaticEquilibration &&
+         std::ranges::any_of(simulation.systems, [](const System& system)
+                             { return system.lambdaWangLandauIsActive(system.tmmcComponent()); });
+}
 }  // namespace
 
 // Called with all workers parked. Cycle zero is the post-warmup estimate.
@@ -692,6 +830,11 @@ void ReweightedHistogram::refinePressureLadder(std::size_t cycle)
     }
   }
   if (!cycle && !history.empty()) return;
+  if (!cycle && deferInitialLadderAdjustment(*this))
+  {
+    std::print(stream, "Pressure ladder refinement deferred until CFCMC equilibration.\n");
+    return;
+  }
   std::optional<double> previousTop;
   if (!cycle && initialization.contains("ladderWarmup"))
   {
@@ -803,7 +946,7 @@ void ReweightedHistogram::refinePressureLadder(std::size_t cycle)
     }
     if (!adaptive || !sampled || connected) return;
     const auto interval = loadingInterval(rescaleWangLandauEvery);
-    if (history.size() >= 4 || cycle + 3 * interval > numberOfEquilibrationCycles ||
+    if (history.size() >= 8uz || cycle + 3 * interval > numberOfEquilibrationCycles ||
         (!history.empty() && cycle < history.back().at("cycle").get<std::size_t>() + 2 * interval))
       return;
   }
@@ -850,7 +993,10 @@ void ReweightedHistogram::refinePressureLadder(std::size_t cycle)
       {
         auto& lambda = system.components[system.tmmcComponent()].lambdaGC;
         lambda.clear();
-        lambda.WangLandauScalingFactor = std::max(lambda.WangLandauScalingFactor, 8.0 * lambdaWangLandauTarget);
+        if (!lambdaMatrices.empty())
+          lambdaMatrices[i] = WHAMLambdaMatrix(lambda.numberOfSamplePoints);
+        else
+          lambda.WangLandauScalingFactor = std::max(lambda.WangLandauScalingFactor, 8.0 * lambdaWangLandauTarget);
       }
     }
     std::print(stream, "    replica {}: {:.8g} -> {:.8g}\n", i, pressures[i], next[i]);
@@ -862,6 +1008,8 @@ void ReweightedHistogram::refinePressureLadder(std::size_t cycle)
   outputJson["initialization"]["pressures"] = pressures;
   previousLoadingMeans.clear();
   previousLoadingVariances.clear();
+  for (auto& sums : loadingBatchSums) std::ranges::fill(sums, 0.0);
+  equilibration["loadingBatchCycles"] = loadingInterval(rescaleWangLandauEvery);
   stationaryChecks = 0;
   equilibration["stationaryChecks"] = 0;
   lastPairAttempts.clear();
@@ -875,24 +1023,43 @@ void ReweightedHistogram::refinePressureLadder(std::size_t cycle)
 // correlations within each batch, and avoid a relative test at zero loading.
 void ReweightedHistogram::checkLoadingStationarity()
 {
-  const auto interval = loadingInterval(rescaleWangLandauEvery);
+  auto& report = outputJson["output"]["equilibration"];
+  const auto interval = loadingBatchCycles(report, loadingInterval(rescaleWangLandauEvery));
+  report["loadingBatchCycles"] = interval;
+  report["lastLoadingBatchCycles"] = interval;
   bool stable = previousLoadingMeans.size() == numberOfReplicas;
   previousLoadingMeans.resize(numberOfReplicas);
   previousLoadingVariances.resize(numberOfReplicas);
   for (std::size_t i = 0; i < numberOfReplicas; ++i)
   {
     auto& sums = loadingBatchSums[i];
-    double mean = 0.0, sumSquares = 0.0;
+    double mean = 0.0;
     for (std::size_t k = 0; k < loadingSubblocks; ++k)
     {
       const auto count = ((k + 1) * interval + loadingSubblocks - 1) / loadingSubblocks -
                          (k * interval + loadingSubblocks - 1) / loadingSubblocks;
-      const double value = sums[k] / static_cast<double>(count);
-      mean += value;
-      sumSquares += value * value;
+      sums[k] /= static_cast<double>(count);
+      mean += sums[k];
     }
     mean /= loadingSubblocks;
-    const double variance = std::max(0.0, sumSquares / loadingSubblocks - mean * mean) / (loadingSubblocks - 1);
+    // A coexistence replica can stay in one phase across several subblocks.
+    // Approximate positive serial correlation by an AR(1) process, with
+    // finite-batch pair counts. Never shrink the independent-block error.
+    double centered = 0.0, lag = 0.0;
+    for (std::size_t k = 0; k < loadingSubblocks; ++k)
+    {
+      const double deviation = sums[k] - mean;
+      centered += deviation * deviation;
+      if (k) lag += deviation * (sums[k - 1uz] - mean);
+    }
+    const double rho = centered > 0.0 ? std::clamp(lag / centered, 0.0, 1.0) : 0.0;
+    double inflation = 1.0, power = rho;
+    for (std::size_t k = 1; k < loadingSubblocks; ++k)
+    {
+      inflation += 2.0 * (1.0 - static_cast<double>(k) / loadingSubblocks) * power;
+      power *= rho;
+    }
+    const double variance = inflation * centered / (loadingSubblocks * (loadingSubblocks - 1uz));
     const double limit = std::max({0.25, 0.01 * mean, 3.0 * std::sqrt(variance + previousLoadingVariances[i])});
     if (std::abs(mean - previousLoadingMeans[i]) > limit) stable = false;
     // A chain that has never filled even once gives a spuriously exact zero.
@@ -905,13 +1072,15 @@ void ReweightedHistogram::checkLoadingStationarity()
     std::ranges::fill(sums, 0.0);
   }
   stationaryChecks = stable ? stationaryChecks + 1 : 0uz;
-  outputJson["output"]["equilibration"]["stationaryChecks"] = stationaryChecks;
-  outputJson["output"]["equilibration"]["lastMeanLoadings"] = previousLoadingMeans;
+  report["stationaryChecks"] = stationaryChecks;
+  report["lastMeanLoadings"] = previousLoadingMeans;
+  report["lastLoadingMeanVariances"] = previousLoadingVariances;
 }
 
 bool ReweightedHistogram::equilibrationHasConverged() const
 {
   if (automaticEquilibration && stationaryChecks < 2uz) return false;
+  if (!std::ranges::all_of(lambdaMatrices, &WHAMLambdaMatrix::ready)) return false;
   return std::ranges::all_of(systems, [](const System& system)
                              { return system.largestLambdaWangLandauFactor().value_or(0.0) <= lambdaWangLandauTarget; });
 }
@@ -928,7 +1097,24 @@ void ReweightedHistogram::writeAutomaticEquilibration()
   }
   outputJson["output"]["equilibration"]["converged"] = equilibrationHasConverged();
   outputJson["output"]["equilibration"]["cycles"] = numberOfEquilibrationCycles;
-  if (stationaryChecks < 2uz)
+  if (!lambdaMatrices.empty())
+  {
+    auto& report = outputJson["output"]["equilibration"]["lambdaMatrices"];
+    report = nlohmann::json::array();
+    std::size_t ready = 0;
+    for (const auto& matrix : lambdaMatrices)
+    {
+      if (matrix.ready()) ++ready;
+      std::vector<double> support;
+      for (const auto& link : matrix.links) support.push_back(link.support());
+      report.push_back({{"attempts", matrix.attempts}, {"stableChecks", matrix.stableChecks},
+                        {"biasDrift", matrix.drift}, {"linkSupport", support}, {"ready", matrix.ready()}});
+    }
+    std::print(stream, "{} after {} cycles, lambda transition matrices ready on {}/{} replicas.\n",
+               equilibrationHasConverged() ? "Automatic equilibration converged" : "WARNING: equilibration limit reached",
+               numberOfEquilibrationCycles, ready, systems.size());
+  }
+  else if (stationaryChecks < 2uz)
     std::print(stream,
                "WARNING: loading stationarity or pressure overlap not established after {} equilibration cycles.\n",
                numberOfEquilibrationCycles);
@@ -1047,8 +1233,11 @@ void ReweightedHistogram::setup()
   outputJson["initialization"]["hardwareInfo"] = HardwareInfo::jsonInfo();
   outputJson["initialization"]["units"] = Units::jsonStatus();
   outputJson["initialization"]["workerThreads"] = workerCount();
+  outputJson["initialization"]["numberOfPressures"] = numberOfPressures;
   outputJson["initialization"]["adaptivePressureLadder"] = wham.adaptiveLadder;
   outputJson["initialization"]["optimizeLambda"] = wham.optimizeLambda;
+  if (lambdaMatrixBins(systems.front()))
+    outputJson["initialization"]["lambdaBiasMethod"] = lambdaMatrices.empty() ? "WangLandau" : "TransitionMatrix";
   outputJson["initialization"]["automaticProduction"] = wham.automaticProduction;
   if (wham.automaticProduction)
   {
@@ -1254,11 +1443,15 @@ void ReweightedHistogram::performReplicaCycle(std::size_t replicaId, SimulationS
   // supported by this driver
   std::size_t fractionalMoleculeSystem = 0uz;
 
+  const auto tracked = lambdaMatrices.empty() || stage == SimulationStage::Production
+                           ? system.components.size() : system.tmmcComponent();
   // filling ceiling (MacroStateMaximumNumberOfMolecules), not the current loading: an empty replica
   // must do as many moves as a full one so cycle-based sampling and swaps compare equal work
   for (std::size_t j = 0uz; j != numberOfStepsPerCycle; ++j)
   {
     std::size_t selectedComponent = system.randomComponent(rng);
+    MC_Moves::LambdaTrial trial;
+    const bool train = selectedComponent == tracked;
 
     switch (stage)
     {
@@ -1268,19 +1461,24 @@ void ReweightedHistogram::performReplicaCycle(std::size_t replicaId, SimulationS
         MC_Moves::performRandomMovePreInitialization(rng, system, system, selectedComponent, fractionalMoleculeSystem);
         break;
       case SimulationStage::Initialization:
-        MC_Moves::performRandomMoveInitialization(rng, system, system, selectedComponent, fractionalMoleculeSystem);
+        MC_Moves::performRandomMoveInitialization(rng, system, system, selectedComponent, fractionalMoleculeSystem,
+                                                  train ? &trial : nullptr);
+        if (train) lambdaMatrices[replicaId].record(trial, system.components[selectedComponent].lambdaGC.biasFactor);
         break;
       case SimulationStage::Equilibration:
-        MC_Moves::performRandomMoveEquilibration(rng, system, system, selectedComponent, fractionalMoleculeSystem);
+        MC_Moves::performRandomMoveEquilibration(rng, system, system, selectedComponent, fractionalMoleculeSystem,
+                                                 std::nullopt, train ? &trial : nullptr);
 
         // Match the projected production ensemble, including rejected moves at lambda zero.
         if (!ladderHistograms.empty() && hasAnyFractionalMolecule(system) && fractionalMoleculesAreDecoupled(system))
           recordLoading(ladderHistograms[replicaId], system);
 
-        // Wang-Landau biasing of the CFCMC lambda moves (all state is owned by this replica)
-        system.components[selectedComponent].lambdaGC.WangLandauIteration(
-            PropertyLambdaProbabilityHistogram::WangLandauPhase::Sample,
-            system.lambdaWangLandauIsActive(selectedComponent));
+        if (train)
+          lambdaMatrices[replicaId].record(trial, system.components[selectedComponent].lambdaGC.biasFactor);
+        else
+          system.components[selectedComponent].lambdaGC.WangLandauIteration(
+              PropertyLambdaProbabilityHistogram::WangLandauPhase::Sample,
+              system.lambdaWangLandauIsActive(selectedComponent));
         system.pairSwapLambdaWangLandauIteration(PropertyLambdaProbabilityHistogram::WangLandauPhase::Sample);
         system.reactionLambdaWangLandauIteration(PropertyLambdaProbabilityHistogram::WangLandauPhase::Sample);
         break;
@@ -1411,11 +1609,16 @@ void ReweightedHistogram::runStage(SimulationStage stage, std::size_t numberOfCy
   {
     refinePressureLadder();
     ladderHistograms.clear();
+    // Carry the initial bias forward but discard the pore-filling transient.
+    for (auto& matrix : lambdaMatrices) matrix = WHAMLambdaMatrix(matrix.links.size());
     for (System& system : systems)
     {
       for (Component& component : system.components)
       {
-        component.lambdaGC.WangLandauIteration(PropertyLambdaProbabilityHistogram::WangLandauPhase::Initialize);
+        if (!lambdaMatrices.empty() && &component == &system.components[system.tmmcComponent()])
+          component.lambdaGC.WangLandauScalingFactor = 0.0;
+        else
+          component.lambdaGC.WangLandauIteration(PropertyLambdaProbabilityHistogram::WangLandauPhase::Initialize);
         component.lambdaGC.clear();
       }
       system.pairSwapLambdaWangLandauIteration(PropertyLambdaProbabilityHistogram::WangLandauPhase::Initialize);
@@ -1489,7 +1692,7 @@ void ReweightedHistogram::runStage(SimulationStage stage, std::size_t numberOfCy
   // parity and the full exchange statistics when refinement is skipped.
   const bool measureLadder = stage == SimulationStage::Initialization && wham.adaptiveLadder &&
                              autoExternalPressures && numberOfTemperatures == 1uz && numberOfPressures >= 3uz &&
-                             numberOfEquilibrationCycles != 0uz;
+                             numberOfEquilibrationCycles != 0uz && !deferInitialLadderAdjustment(*this);
   const auto warmupCycles = numberOfCycles / 2uz;
   auto saveWarmup = [&]()
   {
@@ -1507,6 +1710,7 @@ void ReweightedHistogram::runStage(SimulationStage stage, std::size_t numberOfCy
   // Even a short run needs two opportunities to meet the precision target.
   const auto epochs = autoProduction ? std::max(2uz, numberOfCycles / numberOfBlocks / 2000uz) : 1uz;
   const auto interval = loadingInterval(rescaleWangLandauEvery);
+  auto batchCycles = automatic ? loadingBatchCycles(outputJson["output"]["equilibration"], interval) : interval;
   const bool measureOverlap = automatic && numberOfTemperatures == 1uz && numberOfPressures > 1uz;
   // A v2 checkpoint has no overlap batch. Start its exchange counts at the
   // resume point and require fresh overlap checks for unfinished equilibration.
@@ -1565,8 +1769,30 @@ void ReweightedHistogram::runStage(SimulationStage stage, std::size_t numberOfCy
       if (measureLadder && completedCycles == warmupCycles) saveWarmup();
       if (automatic && completedCycles % interval == 0uz)
       {
-        checkLoadingStationarity();
+        for (std::size_t i = 0; i < lambdaMatrices.size(); ++i)
+          lambdaMatrices[i].check(systems[i].components[systems[i].tmmcComponent()].lambdaGC.biasFactor);
+        const bool loadingDue = completedCycles % batchCycles == 0uz;
+        if (loadingDue) checkLoadingStationarity();
         if (measureOverlap) refinePressureLadder(completedCycles);
+        // Long-lived phase visits can span an entire batch. Double on
+        // aligned boundaries only, leaving room for three full batches.
+        // Overlap and lambda checks keep their original, faster cadence.
+        if (previousLoadingMeans.empty())
+          batchCycles = interval;  // A ladder move discarded any partial batch.
+        else if (loadingDue && !stationaryChecks && batchCycles / interval < 8uz &&
+                 (completedCycles / batchCycles) % 8uz == 0uz && (numberOfCycles - completedCycles) / batchCycles >= 6uz)
+        {
+          batchCycles *= 2uz;
+          outputJson["output"]["equilibration"]["loadingBatchCycles"] = batchCycles;
+          std::print(stream, "Equilibration cycle {}: increased WHAM loading batch to {} cycles.\n",
+                     completedCycles, batchCycles);
+        }
+        if (!lambdaMatrices.empty())
+          std::print(stream, "Equilibration cycle {}: lambda matrices ready {}/{}, stationary loading checks {}.\n",
+                     completedCycles, std::ranges::count_if(lambdaMatrices, &WHAMLambdaMatrix::ready),
+                     lambdaMatrices.size(), stationaryChecks);
+        // The last lambda matrix can qualify between loading batches.
+        // The overlap check above invalidates the streak on a gap or ladder move.
         if (equilibrationHasConverged())
         {
           numberOfEquilibrationCycles = completedCycles;
@@ -1642,7 +1868,7 @@ void ReweightedHistogram::runStage(SimulationStage stage, std::size_t numberOfCy
                 if ((measureLadder && cycle >= warmupCycles) || (measureOverlap && !hasAnyFractionalMolecule(system)))
                   recordLoading(ladderHistograms[replicaId], system);
                 if (automatic)
-                  loadingBatchSums[replicaId][(cycle % interval) * loadingSubblocks / interval] +=
+                  loadingBatchSums[replicaId][(cycle % batchCycles) * loadingSubblocks / batchCycles] +=
                       static_cast<double>(system.numberOfIntegerMoleculesPerComponent[system.tmmcComponent()]);
 
                 // time-evolution properties (number of molecules, volume): sampled over all stages,
@@ -1728,7 +1954,8 @@ void ReweightedHistogram::runStage(SimulationStage stage, std::size_t numberOfCy
                                 : PropertyLambdaProbabilityHistogram::WangLandauPhase::AdjustBiasingFactors;
                   for (Component& component : system.components)
                   {
-                    component.lambdaGC.WangLandauIteration(adjust);
+                    if (lambdaMatrices.empty() || &component != &system.components[system.tmmcComponent()])
+                      component.lambdaGC.WangLandauIteration(adjust);
                   }
                   system.pairSwapLambdaWangLandauIteration(adjust);
                   system.reactionLambdaWangLandauIteration(adjust);
@@ -4011,6 +4238,14 @@ Archive<std::ofstream>& operator<<(Archive<std::ofstream>& archive, const Reweig
   archive << rh.ladderHistograms.size();
   for (const auto& histogram : rh.ladderHistograms) archive << histogram;
   archive << rh.lastPairAttempts << rh.lastPairAccepted;
+  archive << rh.wham.transitionMatrixLambda << rh.lambdaMatrices.size();
+  for (const auto& matrix : rh.lambdaMatrices)
+  {
+    archive << matrix.attempts << matrix.stableChecks << matrix.previousBias << matrix.previousVisits << matrix.drift;
+    archive << matrix.links.size();
+    for (const auto& link : matrix.links)
+      for (const auto* d : {&link.forward, &link.reverse}) archive << d->trials << d->sum << d->maximum;
+  }
 
   archive << static_cast<std::uint64_t>(0x6f6b6179);  // magic number 'okay' in hex
 
@@ -4146,6 +4381,45 @@ Archive<std::ifstream>& operator>>(Archive<std::ifstream>& archive, ReweightedHi
         rh.previousLoadingMeans.size() != rh.previousLoadingVariances.size() ||
         (!rh.previousLoadingMeans.empty() && rh.previousLoadingMeans.size() != rh.numberOfReplicas))
       throw std::runtime_error("Invalid WHAM loading batches in restart");
+  }
+
+  // Checkpoints through v3 used Wang-Landau, including partial equilibration.
+  rh.wham.transitionMatrixLambda = false;
+  rh.lambdaMatrices.clear();
+  if (versionNumber >= 4)
+  {
+    std::size_t count;
+    archive >> rh.wham.transitionMatrixLambda >> count;
+    const auto expected = rh.wham.transitionMatrixLambda && !rh.systems.empty() && lambdaMatrixBins(rh.systems.front())
+                              ? rh.systems.size() : 0uz;
+    if (count != expected) throw std::runtime_error("Invalid WHAM lambda matrix count in restart");
+    for (std::size_t i = 0; i < count; ++i)
+    {
+      const auto bins = lambdaMatrixBins(rh.systems[i]);
+      auto& matrix = rh.lambdaMatrices.emplace_back(bins);
+      archive >> matrix.attempts >> matrix.stableChecks >> matrix.previousBias >> matrix.previousVisits >> matrix.drift;
+      std::size_t size;
+      archive >> size;
+      if (!bins || size != bins || matrix.previousBias.size() != matrix.previousVisits.size() ||
+          (!matrix.previousBias.empty() && matrix.previousBias.size() != bins) ||
+          (matrix.stableChecks && matrix.previousBias.empty()) || !isFiniteValue(matrix.drift) ||
+          !std::ranges::all_of(matrix.previousBias, [](double v) { return isFiniteValue(v); }))
+        throw std::runtime_error("Invalid WHAM lambda matrix dimensions or bias in restart");
+      auto remaining = matrix.attempts;
+      for (auto& link : matrix.links)
+        for (auto* d : {&link.forward, &link.reverse})
+        {
+          archive >> d->trials >> d->sum >> d->maximum;
+          if (d->trials > remaining || !isFiniteValue(d->sum) || !isFiniteValue(d->maximum) ||
+              d->maximum < 0.0 || d->maximum > 1.0 || d->sum < d->maximum || d->sum > static_cast<double>(d->trials))
+            throw std::runtime_error("Invalid WHAM lambda transition in restart");
+          remaining -= d->trials;
+        }
+      if (remaining) throw std::runtime_error("Invalid WHAM lambda trial count in restart");
+      for (std::size_t k = 0; k < matrix.previousVisits.size(); ++k)
+        if (matrix.previousVisits[k] > matrix.links[k].forward.trials + matrix.links[(k + bins - 1) % bins].reverse.trials)
+          throw std::runtime_error("Invalid WHAM lambda visit count in restart");
+    }
   }
 
   std::uint64_t magicNumber;

@@ -230,7 +230,8 @@ can trigger further adjustments. Production uses a fixed ladder. Compare
 The 400 reweighting pressures are output points on the isotherm.
 
 Both WHAM examples check loading stationarity and overlap between neighboring
-pressures during equilibration.
+pressures during equilibration. The CFCMC example keeps the initial ladder
+until the first equilibration check with Wang–Landau sampling.
 Automatic production requires two consecutive BET area estimates with
 relative uncertainty at most 1% and a change of at most 1% between them.
 The limit is 100,000 production cycles. Check `output.productionConverged`
@@ -297,7 +298,7 @@ Run `raspa3` in `examples/parallel/5_parallel_wham_cbmc_n2_bet_in_mfi`.
 #### WHAM-CBCFCMC: nitrogen BET in MFI <a name="Example_parallel_6"></a>
 
 This example replaces the CBMC swaps in example 5 with CB/CFCMC swaps
-and fractional reinsertion. Equilibration also checks the Wang–Landau
+and fractional reinsertion. Each replica learns a transition-matrix
 bias for the ten λ bins. Nitrogen has charged sites, so WHAM keeps the
 full coupling range. With a neutral, nonpolarizable probe,
 `WHAMOptimizeLambda` distributes the bins over the van der Waals coupling.
@@ -325,6 +326,7 @@ Run `raspa3` in `examples/parallel/6_parallel_wham_cbcfcmc_n2_bet_in_mfi`.
 
   "WHAMAdaptivePressureLadder" : true,
   "WHAMOptimizeLambda" : true,
+  "WHAMLambdaBiasMethod" : "TransitionMatrix",
   "WHAMIterations" : 2000000,
   "WHAMMaximumProductionCycles" : 100000,
   "WHAMTargetRelativeBETAreaError" : 0.01,

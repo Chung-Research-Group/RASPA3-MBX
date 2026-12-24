@@ -71,6 +71,7 @@ export struct WHAMSettings
   std::size_t threads{0};  ///< Zero keeps one worker per replica.
   bool adaptiveLadder{true};
   bool optimizeLambda{true};
+  bool transitionMatrixLambda{true};
   bool vaporRoot{false};
   bool automaticProduction{false};
   std::optional<double> targetRelativeLoadingError;
@@ -79,6 +80,10 @@ export struct WHAMSettings
   void validateTargets(bool computeBET, bool hasFramework, std::span<const double> temperatures,
                        std::span<const double> reweightingTemperatures);
 };
+
+/// Resolve an omitted method identically for JSON and programmatic ParallelTMMC runs.
+export bool resolveHybridTM(bool automaticWindows, bool automaticEquilibration,
+                            std::optional<bool> sharedBias, std::optional<bool> hybridTM);
 
 /// HybridTM qualification limits in natural log units, independent of production errors.
 export struct TMMCRefinementTolerances
@@ -185,6 +190,7 @@ export struct InputReader
   /// True when the input file set 'ReweightingNumberOfPressures' explicitly.
   bool reweightingNumberOfPressuresSpecified{false};
   WHAMSettings wham{};
+  std::optional<std::size_t> whamNumberOfPressures;  ///< Unset uses legacy sizing, zero requests scout-based sizing.
   /// Reweighted histogram: WHAM free-energy iteration tolerance (max |Δg_i|).
   double whamTolerance{1.0e-6};
   /// Reweighted histogram: maximum WHAM free-energy iterations (pooled and per-block).

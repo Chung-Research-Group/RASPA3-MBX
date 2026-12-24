@@ -121,9 +121,28 @@ requested temperature activates the full \f$(N,U)\f$ calculation.
 ## Automatic BET ladders
 
 WHAM starts an automatic pressure ladder from the Henry and saturation
-scouts. With `"WHAMAdaptivePressureLadder"` enabled, WHAM uses swaps and
-integer loadings from the second half of initialization to place the
-interior replicas. Each adjacent pair contributes a distance
+scouts. Set `"WHAMNumberOfPressures": "auto"` to budget approximately
+one pressure interval per two units of estimated thermodynamic length.
+At constant temperature, integrating \f$\sqrt{\mathrm{Var}(N)}\f$ over
+log fugacity gives a length bounded by
+\f$\sqrt{\Delta\langle N\rangle\,\Delta\ln f}\f$. The sizing heuristic
+uses the box filling ceiling and log pressure span as proxies. It rounds
+\f$1+\sqrt{N_{\max}\ln(P_0/P_{\min})}/2\f$ up to a multiple of eight
+and clips the count to 16–64. A ceiling of 625 over 7.2 decades gives 56
+pressures per temperature. The overlap checks still determine whether
+the ladder connects. An integer selects an exact count. Omission retains
+the original thread-based sizing. The resolved count and worker limit
+are recorded in `initialization.numberOfPressures` and `initialization.workerThreads`.
+
+With `"WHAMAdaptivePressureLadder"` enabled, WHAM uses swaps and
+integer loadings to place the interior replicas. For CFCMC with automatic
+equilibration, the first opportunity to move the ladder comes after a full
+equilibration interval. Intermediate replicas can
+still be filling during initialization even when the top pressure appears
+equilibrated. CBMC and runs with a fixed equilibration length use the
+second half of initialization for their first placement.
+
+Each adjacent pair contributes a distance
 \f$\sqrt{-\ln[(a+0.5)/(m+1)]}\f$ for \f$a\f$ accepted swaps in \f$m\f$
 attempts. For measured loading overlap below 2%, WHAM uses
 the larger of this distance and the loading separation
@@ -138,12 +157,13 @@ at least 32 attempts per pair and a nonzero equilibration stage. With
 a swap sweep every ten cycles, 1280 initialization cycles give each pair
 32 attempts in the second half. WHAM defers placement while the top
 replica is still filling. During automatic equilibration it can retry
-on weak overlap, with at most four placements including initialization.
+on weak overlap, with at most eight placements including any initial adjustment.
 It waits at least two check intervals between placements and reserves
 three intervals after the last move. Each change restarts the loading
-comparisons. Moved CFCMC replicas retain their learned lambda bias,
-clear its histogram and resume adaptation with a step of at least
-eight times the convergence threshold.
+comparisons. Moved CFCMC replicas retain their learned lambda bias and
+discard transition counts and stability checks from the old pressure.
+With Wang–Landau they clear their histogram and resume adaptation with a
+step of at least eight times the convergence threshold.
 
 Explicit grids and all production pressures stay fixed.
 `initialization.ladderRefinements` records each adjustment.
@@ -152,17 +172,63 @@ Explicit grids and all production pressures stay fixed.
 and fugacity of each replica. Replica filenames retain the initial pressures
 so that a restart appends to the same files.
 
-WHAM restart format 3 saves the loading histograms and exchange counts
-for the current interval. The reader also accepts format 1 (RASPA 3.1.0)
-and format 2. When resuming unfinished automatic equilibration from
-format 2, WHAM starts fresh overlap checks at the saved configuration.
+WHAM restart format 4 saves the bias method, transition matrices and
+stability checks together with the ladder statistics. Formats 1 (RASPA
+3.1.0), 2 and 3 resume with Wang–Landau. Unfinished automatic equilibration
+from format 2 starts fresh overlap checks at the saved configuration.
+
+## Learning the fractional bias
+
+By default, each WHAM replica trains its own one-dimensional transition
+matrix during initialization and equilibration. For a grand-canonical
+CFCMC or CB/CFCMC swap it proposes a step of one bin in either direction
+with equal probability. Insertion connects the last bin to the first and
+deletion reverses this link. Each direction accumulates the physical
+Metropolis probability before biasing, including rejected proposals.
+An impossible proposal contributes zero and counts as a trial.
+
+For neighboring bins \f$i,j\f$, the desired bias difference is
+\f$B_j-B_i=\ln(\bar P_{ji}/\bar P_{ij})\f$. Every 16 attempts per bin,
+WHAM fits these differences around the ring by weighted least squares.
+For each direction, support equals the sum of probabilities divided by
+the largest probability observed, or zero when all attempts fail.
+The smaller of the two directional supports gives the weight of the link.
+Links below two units of support are left free to absorb the closure
+error. Across those gaps a bounded correction favors less visited bins.
+Each update changes the relative bias between any two bins by at most
+two log units. Equilibration starts with the learned bias and fresh counts.
+
+Automatic equilibration requires a connected chain of links with at least
+32 trials and 16 units of support in each direction. One edge may be
+missing. Two consecutive bias comparisons must each show a change of at
+most 0.25 log units, measured as the range of the change across bins.
+Short loading intervals accumulate until there are at least four new
+proposals from each bin and enough attempts for a matrix update.
+`output.equilibration.lambdaMatrices` reports the final checks.
+Production freezes the bias and uses the ordinary swap proposal range.
+`"WHAMLambdaBiasMethod" : "WangLandau"` selects histogram adaptation
+during equilibration instead.
 
 ## Automatic run lengths
 
 Automatic equilibration compares successive loading batches across all
 replicas. Eight subblock means per batch estimate the uncertainty of the
-difference. The tolerance is the largest of three standard errors, 1% of the
+difference. For slow phase changes, WHAM estimates positive lag-one
+correlation \f$\rho\f$ between subblock means and multiplies each batch
+mean variance by \f$1+2\sum_{k=1}^{7}(1-k/8)\rho^k\f$. A constant batch
+retains zero variance. The latest variances appear in
+`output.equilibration.lastLoadingMeanVariances`.
+The tolerance is the largest of three standard errors, 1% of the
 current mean and 0.25 molecule. Two comparisons must pass in succession.
+If the streak is zero at a multiple of eight batch lengths, WHAM doubles
+the batch length up to eight times the original interval, provided three
+new batches fit before the cycle limit. Each pressure adjustment discards
+partial batches and restores the original interval. Checkpoints preserve
+the current duration in `output.equilibration.loadingBatchCycles` when
+extended. Overlap and lambda checks continue at the original cadence.
+Once two loading comparisons have passed, equilibration can finish at
+any such check. A gap, continued filling or a pressure adjustment resets
+the loading streak before WHAM decides whether to stop.
 The top pressure must show occupancy in at least one of the two batches.
 Fractional moves also require convergence of their lambda bias.
 

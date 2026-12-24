@@ -1423,20 +1423,21 @@ reported separately at the end of the simulation.
 
 -   `"NumberOfEquilibrationCycles" : integer` or `"auto"`\
     For Molecular Dynamics, the number of steps used to equilibrate the system
-    velocities before production starts. For Monte Carlo, and in particular
-    `CFCMC`, the equilibration phase is used to measure the biasing factors using
-    Wang-Landau estimation.
+    velocities before production starts. For Monte Carlo, equilibration
+    can estimate biasing factors for fractional molecules.
 
     With `"auto"` the equilibration ends when the bias has converged, checked
     every `"RescaleWangLandauEvery"` cycles, and at the latest after 1,000,000
     cycles. At the limit the driver warns and continues to production by
     default. With `"TMMCSharedBias"` enabled, it stops if any test is outstanding.
-    For `"MonteCarlo"` and `"ReweightedHistogram"` with CFCMC or CB/CFCMC moves
-    the Wang-Landau factor of a λ bias is then halved only when its λ histogram
+    For `"MonteCarlo"` and for `"ReweightedHistogram"` with
+    `"WHAMLambdaBiasMethod" : "WangLandau"`, the Wang-Landau factor
+    of a λ bias is then halved only when its λ histogram
     is flat, and has to reach `1e-5` for every λ bias. (With a number of cycles
     it is halved every `"RescaleWangLandauEvery"` cycles, flat or not.) For
-    `"ParallelTMMC"`, each window qualifies by reaching `"TMMCWangLandauTarget"`
-    or, with `"TMMCSharedBias"` enabled, through stable pooled estimates.
+    `"ParallelTMMC"`, HybridTM qualifies windows through stable pooled
+    estimates. Wang–Landau checks `"TMMCWangLandauTarget"` and can also
+    qualify through pooled estimates when sharing is enabled.
     Its walker then has to go from end to end of the window four times
     with the bias held fixed. Automatic WHAM equilibration also requires
     stable loading in every replica, including for integer CBMC alone.
@@ -1577,14 +1578,33 @@ reported separately at the end of the simulation.
     key is omitted, WHAM uses 400 points and TMMC uses 12 points per decade
     (at least 100).
 
+-   `"WHAMNumberOfPressures" : "auto"` or an integer of at least two\
+    Sets the number of simulated pressures per temperature for automatic
+    WHAM BET ladders. `"auto"` uses the filling ceiling and log pressure
+    span to choose 16–64 pressures. An explicit count overrides this range.
+    Omitting the key preserves the original 8–32 pressure selection.
+    `"NumberOfThreads"` limits concurrent workers. The output grid is
+    controlled separately by `"ReweightingNumberOfPressures"`.
+
 -   `"WHAMAdaptivePressureLadder" : boolean`\
-    Defaults to `true`. WHAM uses loading overlap and swap rates from the
-    second half of initialization to adjust automatic single-temperature BET
-    ladders. It can retry during automatic equilibration if a pair has weak
-    overlap. Each adjustment requires at least 32 swap attempts per pair.
-    WHAM makes at most four adjustments, recorded in
+    Defaults to `true`. WHAM uses loading overlap and swap rates to adjust
+    automatic single-temperature BET ladders. With automatic equilibration,
+    CFCMC waits for the first full equilibration interval.
+    Other runs use the second half of initialization for the first adjustment.
+    Weak overlap can trigger further adjustments during automatic equilibration.
+    Each adjustment requires at least 32 swap attempts per pair.
+    WHAM makes at most eight adjustments, recorded in
     `initialization.ladderRefinements`. Endpoints, explicit grids and production
     pressures stay fixed. Disabling adjustment keeps the overlap checks active.
+
+-   `"WHAMLambdaBiasMethod" : "TransitionMatrix"` or `"WangLandau"`\
+    The default `"TransitionMatrix"` learns a separate λ bias at each WHAM
+    state point from nearest-neighbor CFCMC or CB/CFCMC swaps. Training starts
+    in initialization. Automatic equilibration requires a connected set of
+    measured transitions and two consecutive stable bias comparisons.
+    `"WangLandau"` uses the visit histogram during equilibration.
+    Both methods freeze the bias before production. This setting applies to
+    the WHAM replicas only. It leaves the BET occupancy scouts unchanged.
 
 -   `"WHAMOptimizeLambda" : boolean`\
     Defaults to `true`. BET uses equally spaced van der Waals coupling for a
@@ -1676,8 +1696,8 @@ reported separately at the end of the simulation.
     flag, `"ExternalPressures"` (WHAM) and `"ReweightingPressureRange"` may be
     `"auto"` or omitted: a Widom Henry coefficient of the empty framework
     places the bottom of the span at min(1 Pa, 10⁻³ n_Gurvich / K_H) and the
-    top at P0. `"NumberOfThreads"` then sizes the WHAM pressure ladder
-    (8–32 rungs) and caps the replica workers. WHAM then scouts occupancy
+    top at P0. `"WHAMNumberOfPressures"` can size this ladder independently
+    of the worker limit. WHAM then scouts occupancy
     at Langmuir θ = 0.1, 0.5, 0.9, fits Langmuir vs Langmuir–Freundlich vs Toth,
     and places rungs at equal Fisher overlap on a log-spaced skeleton (a point
     at least every two equal-log steps, at most two extras per interval). For WHAM,
@@ -1724,11 +1744,15 @@ reported separately at the end of the simulation.
     and uses spare threads for extra sampling during automatic production.
     The default is `true`. See [Parallel TMMC](\ref driver_parallel_tmmc).
 
--   `"TMMCBiasMethod"` accepts `"WangLandau"` (default) or `"HybridTM"`.
-    HybridTM enables shared bias and requires automatic windows and
-    equilibration. It uses pooled transition probabilities for well
-    sampled links and a decreasing exploration step across gaps.
-    Explicitly disabling shared bias with HybridTM is an input error.
+-   `"TMMCBiasMethod"` accepts `"HybridTM"` or `"WangLandau"`.
+    ParallelTMMC defaults to HybridTM when both `"NumberOfWindows"` and
+    `"NumberOfEquilibrationCycles"` are `"auto"` and sharing is enabled
+    or omitted. Fixed windows, fixed equilibration lengths and an explicit
+    `"TMMCSharedBias" : false` default to Wang–Landau.
+    HybridTM pools transition probabilities for well sampled links and
+    uses a decreasing exploration step across gaps. Explicit HybridTM
+    requires automatic windows and equilibration and enables shared bias.
+    Combining it with explicitly disabled sharing is an input error.
 
 -   The following optional top-level settings control HybridTM equilibration.
     Each accepts a positive finite number in natural log units.
@@ -1775,10 +1799,11 @@ reported separately at the end of the simulation.
 -   `"TMMCSharedBias" : boolean`\
     Pool transition counts at each temperature to guide equilibration.
     Requires `"ParallelTMMC"` with `"NumberOfWindows"` and
-    `"NumberOfEquilibrationCycles"` set to `"auto"`. The default is `false`.
-    Each final window must pass its fixed-bias test and runs one walker
-    in production. `"TMMCMinimumWalkersPerWindow"` only affects the initial
-    budget. Group transfers and production helpers are disabled.
+    `"NumberOfEquilibrationCycles"` set to `"auto"`. HybridTM enables sharing
+    automatically. Wang–Landau defaults to `false` for this option.
+    Each final window must pass its fixed-bias test and has one primary
+    walker in production. `"TMMCMinimumWalkersPerWindow"` only affects the
+    initial budget. HybridTM can also use production helpers.
     See [Parallel TMMC](\ref driver_parallel_tmmc).
 
 -   `"TMMCAdaptiveCeiling" : boolean`\
@@ -1816,8 +1841,9 @@ reported separately at the end of the simulation.
 
 -   `"TMMCWangLandauTarget" : floating-point-number`\
     The target Wang-Landau step (ln f) for `"ParallelTMMC"`, from `1e-6` to
-    `1`, with default `1e-4`. Automatic equilibration checks this target in
-    every window. All windows freeze their bias at the start of production.
+    `1`, with default `1e-4`. Wang–Landau checks this target in every
+    window during automatic equilibration. HybridTM ignores it.
+    All windows freeze their bias at the start of production.
     The driver reports the actual step separately from a successful
     pooled qualification. Check coverage and overlap and extend
     equilibration if necessary.
@@ -1956,7 +1982,7 @@ reported separately at the end of the simulation.
     for those simulation types. Written as the string `"auto"` — only with
     `"SimulationType" : "ReweightedHistogram"` and `"ComputeBET" : true` — a
     log-spaced ladder is placed from the nitrogen Henry limit to P0 after the
-    system is built; `"NumberOfThreads"` sets the rung count (8–32). Occupancy
+    system is built. See `"WHAMNumberOfPressures"` for sizing. Occupancy
     is then scouted at Langmuir θ = 0.1, 0.5, 0.9; Langmuir vs Langmuir–Freundlich
     vs Toth is selected, and the same count is re-placed at equal Fisher overlap
     on a log-spaced skeleton (gap at most twice equal-log spacing, at most two
@@ -1995,7 +2021,7 @@ reported separately at the end of the simulation.
     on the macrostate drives the walk through the macrostate range during
     initialization and equilibration. The production walk retains the
     final Wang-Landau weights. The default is `false` for the serial
-    driver. `"ParallelTMMC"` always trains a Wang-Landau bias.
+    driver. `"ParallelTMMC"` selects the bias through `"TMMCBiasMethod"`.
 
 -   `"MacroStateRezeroAfterInitialization" : boolean`\
     For `"SimulationType" : "MonteCarloTransitionMatrix"`: the collection

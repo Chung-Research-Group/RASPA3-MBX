@@ -8,6 +8,14 @@ import finite_value;
 
 export namespace MC_Moves
 {
+/// Optional observation of a nearest-neighbor GC lambda proposal. Direction zero means no proposal.
+struct LambdaTrial
+{
+  std::size_t bin{};
+  int direction{};
+  double probability{};  ///< Physical Metropolis probability before the sampling bias.
+};
+
 /**
  * \brief exp(x) with the exponent held to the range of a double.
  *

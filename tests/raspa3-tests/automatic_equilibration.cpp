@@ -21,6 +21,7 @@ import input_reader;
 import json;
 import isotherm_bet;
 import mc_moves_move_types;
+import mc_moves_acceptance;
 import mc_moves_probabilities;
 
 // 'NumberOfEquilibrationCycles' : 'auto' ends the equilibration when the bias has converged: that of the lambda
@@ -154,6 +155,132 @@ TEST(AUTOMATIC_EQUILIBRATION, monte_carlo_stops_when_the_lambda_bias_has_converg
   }
 }
 
+TEST(AUTOMATIC_EQUILIBRATION, wham_lambda_matrix_recovers_bias_from_physical_probabilities)
+{
+  WHAMLambdaMatrix matrix(3);
+  std::vector<double> bias(3);
+  auto sample = [&](bool wrap)
+  {
+    for (int i = 0; i < 64; ++i)
+    {
+      // The forward mean on the first link is 1/2 including overlap rejections.
+      matrix.record({0, 1, i % 2 ? 1.0 : 0.0}, bias);
+      matrix.record({1, -1, 1.0}, bias);
+      matrix.record({1, 1, 0.5}, bias);
+      matrix.record({2, -1, 1.0}, bias);
+      matrix.record({2, 1, 1.0}, bias);
+      matrix.record({0, -1, wrap ? 0.25 : 0.0}, bias);
+    }
+    matrix.update(bias);
+    EXPECT_NEAR(bias[1] - bias[0], std::log(2.0), 1e-12);
+    EXPECT_NEAR(bias[2] - bias[0], std::log(4.0), 1e-12);
+    matrix.check(bias);
+  };
+  sample(true);
+  sample(true);
+  EXPECT_FALSE(matrix.ready());
+  sample(true);
+  EXPECT_TRUE(matrix.ready());
+  matrix.check(bias);
+  EXPECT_FALSE(matrix.ready());  // No new visits.
+  // Very short loading batches can be smaller than one update interval.
+  for (int repeat = 0; repeat < 16; ++repeat)
+  {
+    matrix.record({0, 1, 0.5}, bias);
+    matrix.record({1, -1, 1.0}, bias);
+    matrix.record({1, 1, 0.5}, bias);
+    matrix.record({2, -1, 1.0}, bias);
+    matrix.record({2, 1, 1.0}, bias);
+    matrix.record({0, -1, 0.25}, bias);
+    matrix.check(bias);
+  }
+  EXPECT_TRUE(matrix.ready());
+  matrix = WHAMLambdaMatrix(3);
+  sample(false);  // Interior alone still spans the chain.
+  EXPECT_EQ(matrix.links.back().reverse.trials, 64uz);
+  EXPECT_EQ(matrix.links.back().reverse.sum, 0.0);
+}
+
+TEST(AUTOMATIC_EQUILIBRATION, wham_lambda_matrix_counts_rejections_before_and_after_the_bias)
+{
+  ScopedScratch scratch("wham_rejections");
+  for (auto move : {Move::Types::SwapCFCMC, Move::Types::SwapCBCFCMC})
+  {
+    ReweightedHistogramParameters p;
+    p.numberOfBlocks = 2;
+    p.randomSeed = 42;
+    ReweightedHistogram run(makeSystem(move), {300.0}, {5.e5}, p);
+    run.setup();
+    auto& lambda = run.systems[0].components[0].lambdaGC;
+    ASSERT_EQ(lambda.currentBin, 0uz);
+    lambda.biasFactor[0] = 1000.0;  // Reject all hops, even physically favorable ones.
+    // Fewer than 16 attempts per bin, so the imposed bias stays fixed.
+    for (int i = 0; i < 8; ++i)
+      run.performReplicaCycle(0, ReweightedHistogram::SimulationStage::Initialization, 0);
+    EXPECT_EQ(lambda.currentBin, 0uz);
+    const auto& links = run.lambdaMatrices.at(0).links;
+    EXPECT_GT(links.front().forward.sum, 0.0);
+    EXPECT_GT(links.back().reverse.trials, 0uz);
+    EXPECT_EQ(links.back().reverse.sum, 0.0);  // Empty box, no deletion possible.
+  }
+}
+
+TEST(AUTOMATIC_EQUILIBRATION, wham_lambda_training_survives_restart_and_freezes_before_production)
+{
+  ScopedScratch scratch("wham_tm");
+  using Stage = ReweightedHistogram::SimulationStage;
+  for (auto move : {Move::Types::SwapCFCMC, Move::Types::SwapCBCFCMC})
+  {
+    ReweightedHistogramParameters p;
+    p.numberOfBlocks = 2;
+    p.randomSeed = 42;
+    p.numberOfInitializationCycles = 300;
+    p.numberOfEquilibrationCycles = 600;
+    p.numberOfProductionCycles = 100;
+    ReweightedHistogram run(makeSystem(move), {300.0}, {5.e5, 1.e6}, p);
+    run.setup();
+    run.runStage(Stage::Initialization, 300);
+    ASSERT_EQ(run.lambdaMatrices.size(), 2uz);
+    auto& matrix = run.lambdaMatrices[0];
+    auto& lambda = run.systems[0].components[0].lambdaGC;
+    EXPECT_GT(matrix.attempts, 1000uz);
+    EXPECT_GT(matrix.links.back().forward.sum, 0.0);
+    EXPECT_GT(matrix.links.back().reverse.sum, 0.0);
+    EXPECT_GT(std::ranges::max(lambda.biasFactor), 0.0);
+    run.runStage(Stage::Equilibration, 600);
+    EXPECT_EQ(lambda.WangLandauScalingFactor, 0.0);
+    matrix.check(lambda.biasFactor);
+    {
+      std::ofstream file("lambda.bin", std::ios::binary);
+      Archive<std::ofstream> archive(file);
+      archive << run;
+    }
+    p.wham.transitionMatrixLambda = false;
+    ReweightedHistogram restored(makeSystem(move), {300.0}, {5.e5, 1.e6}, p);
+    {
+      std::ifstream file("lambda.bin", std::ios::binary);
+      Archive<std::ifstream> archive(file);
+      archive >> restored;
+    }
+    ASSERT_EQ(restored.lambdaMatrices.size(), 2uz);
+    EXPECT_EQ(restored.lambdaMatrices[0].previousBias, matrix.previousBias);
+    EXPECT_EQ(restored.lambdaMatrices[0].previousVisits, matrix.previousVisits);
+    EXPECT_EQ(restored.lambdaMatrices[0].links.back().reverse.sum, matrix.links.back().reverse.sum);
+    for (int i = 0; i < 50; ++i)
+    {
+      restored.performReplicaCycle(0, Stage::Equilibration, 0);
+      run.performReplicaCycle(0, Stage::Equilibration, 0);
+    }
+    EXPECT_EQ(restored.systems[0].components[0].lambdaGC.biasFactor, lambda.biasFactor);
+    const auto frozen = lambda.biasFactor;
+    const auto attempts = matrix.attempts;
+    run.runStage(Stage::Production, 100);
+    EXPECT_EQ(matrix.attempts, attempts);
+    EXPECT_EQ(lambda.biasFactor, frozen);
+    EXPECT_FALSE(run.reweightingSamples[0].empty());
+  }
+}
+
 TEST(AUTOMATIC_EQUILIBRATION, reweighted_histogram_stops_when_every_replica_has_converged)
 {
   ScopedScratch scratch("auto_wham");
@@ -170,6 +297,55 @@ TEST(AUTOMATIC_EQUILIBRATION, reweighted_histogram_stops_when_every_replica_has_
   EXPECT_LT(simulation.numberOfEquilibrationCycles, 100000uz);
   EXPECT_TRUE(simulation.equilibrationHasConverged());
   EXPECT_EQ(simulation.absoluteCycleOffset, 20uz + simulation.numberOfEquilibrationCycles + 200uz);
+}
+
+TEST(AUTOMATIC_EQUILIBRATION, wham_checks_lambda_readiness_between_loading_batches)
+{
+  ScopedScratch scratch("wham_intermediate_exit");
+  using Stage = ReweightedHistogram::SimulationStage;
+  for (bool connected : {true, false})
+  {
+    ReweightedHistogramParameters p;
+    p.numberOfBlocks = 2;
+    p.automaticEquilibration = true;
+    p.rescaleWangLandauEvery = 64;
+    p.numberOfEquilibrationCycles = 833;
+    p.writeBinaryRestartEvery = 0;
+    p.randomSeed = 42;
+    ReweightedHistogram run(makeSystem(Move::Types::SwapCBCFCMC), {300.0}, {5.e5, 1.e6}, p);
+    run.setup();
+    // Resume one cycle before an overlap check. The next loading check is at 1024.
+    run.simulationStage = Stage::Equilibration;
+    run.cyclesCompletedThisStage = 831;
+    run.outputJson["output"]["equilibration"]["loadingBatchCycles"] = 256uz;
+    run.stationaryChecks = 2;
+    run.previousLoadingMeans = {1.0, 1.0};
+    run.previousLoadingVariances = {0.0, 0.0};
+    run.ladderHistograms.assign(2, std::vector<std::size_t>{10000, 0});
+    if (!connected) run.ladderHistograms[1] = {0, 10000};
+    ASSERT_EQ(run.lambdaMatrices.size(), 2uz);
+    for (std::size_t i = 0; i < 2; ++i)
+    {
+      auto& matrix = run.lambdaMatrices[i];
+      auto& lambda = run.systems[i].components[0].lambdaGC;
+      lambda.WangLandauScalingFactor = 0.0;
+      for (int batch = 0; batch < 3; ++batch)
+      {
+        for (int repeat = 0; repeat < 32; ++repeat)
+          for (std::size_t bin = 0; bin < matrix.links.size(); ++bin)
+          {
+            matrix.record({bin, 1, 1.0}, lambda.biasFactor);
+            matrix.record({bin, -1, 1.0}, lambda.biasFactor);
+          }
+        if (batch < 2) matrix.check(lambda.biasFactor);
+      }
+      ASSERT_FALSE(matrix.ready());
+    }
+    run.runStage(Stage::Equilibration, p.numberOfEquilibrationCycles);
+    EXPECT_TRUE(std::ranges::all_of(run.lambdaMatrices, &WHAMLambdaMatrix::ready));
+    EXPECT_EQ(run.numberOfEquilibrationCycles, connected ? 832uz : 833uz);
+    EXPECT_EQ(run.stationaryChecks, connected ? 2uz : 0uz);
+  }
 }
 
 TEST(AUTOMATIC_EQUILIBRATION, parallel_tmmc_stops_when_every_window_has_converged)
@@ -345,18 +521,19 @@ TEST(AUTOMATIC_EQUILIBRATION, wham_v2_warmup_resumes_without_ladder_statistics)
   original.swapAcceptedPerPressurePair = {10, 100};
   original.outputJson["initialization"]["ladderWarmup"] =
       {{"sweeps", 200}, {"attempts", {100, 100}}, {"accepted", {10, 10}}};
-  ASSERT_EQ(original.versionNumber, 3uz);
+  ASSERT_EQ(original.versionNumber, 4uz);
+  constexpr auto suffix = 4 * sizeof(std::size_t) + sizeof(std::uint8_t);
   {
-    // v2 ends immediately before the three empty v3 vectors. Keep the original footer.
+    // Strip three empty v3 vectors and the v4 method flag and empty matrix vector.
     std::ofstream file("v2.bin", std::ios::binary);
     Archive<std::ofstream> archive(file);
     archive << original;
     file.seekp(0);
     archive << std::uint64_t{2};
-    file.seekp(-static_cast<std::streamoff>(3 * sizeof(std::size_t) + sizeof(std::uint64_t)), std::ios::end);
+    file.seekp(-static_cast<std::streamoff>(suffix + sizeof(std::uint64_t)), std::ios::end);
     archive << std::uint64_t{0x6f6b6179};
   }
-  std::filesystem::resize_file("v2.bin", std::filesystem::file_size("v2.bin") - 3 * sizeof(std::size_t));
+  std::filesystem::resize_file("v2.bin", std::filesystem::file_size("v2.bin") - suffix);
   ReweightedHistogram restored(makeSystem(Move::Types::SwapCBMC), {300.0}, pressures, parameters);
   restored.ladderHistograms = {{1}, {2}, {3}};
   restored.lastPairAttempts = {5, 6};
@@ -367,7 +544,8 @@ TEST(AUTOMATIC_EQUILIBRATION, wham_v2_warmup_resumes_without_ladder_statistics)
     archive >> restored;
     EXPECT_EQ(file.peek(), std::char_traits<char>::eof());
   }
-  EXPECT_EQ(restored.versionNumber, 3uz);
+  EXPECT_EQ(restored.versionNumber, 4uz);
+  EXPECT_FALSE(restored.wham.transitionMatrixLambda);
   EXPECT_TRUE(restored.ladderHistograms.empty());
   EXPECT_TRUE(restored.lastPairAttempts.empty());
   EXPECT_TRUE(restored.lastPairAccepted.empty());
@@ -378,11 +556,82 @@ TEST(AUTOMATIC_EQUILIBRATION, wham_v2_warmup_resumes_without_ladder_statistics)
   EXPECT_EQ(report.at("accepted"), nlohmann::json::array({0, 90}));
 }
 
+TEST(AUTOMATIC_EQUILIBRATION, wham_defers_the_initial_ladder_adjustment_only_for_automatic_cfcmc)
+{
+  ScopedScratch scratch("wham_ladder_warmup");
+  const std::vector<double> initial{1.e4, 2.e4, 4.e4};
+  for (const auto move : {Move::Types::SwapCBMC, Move::Types::SwapCFCMC, Move::Types::SwapCBCFCMC})
+    for (const bool automatic : {false, true})
+    {
+      ReweightedHistogramParameters parameters;
+      parameters.automaticEquilibration = automatic;
+      parameters.numberOfEquilibrationCycles = 100000;
+      parameters.numberOfBlocks = 2;
+      ReweightedHistogram simulation(makeSystem(move), {300.0}, initial, parameters);
+      simulation.setup();
+      simulation.autoExternalPressures = true;
+      simulation.nitrogenBETFillingCeiling = NitrogenBETFillingCeiling{.meanOccupancy = 580, .converged = true};
+      // The top pressure looks filled, while an interior replica is still hundreds of molecules behind.
+      simulation.ladderHistograms.assign(3, std::vector<std::size_t>(545));
+      simulation.ladderHistograms[0][244] = 1000;
+      simulation.ladderHistograms[1][244] = 1000;
+      simulation.ladderHistograms[2][544] = 1000;
+      simulation.swapAttemptsPerPressurePair = {250, 250};
+      simulation.swapAcceptedPerPressurePair = {175, 0};
+      simulation.refinePressureLadder();
+      const bool deferred = automatic && move != Move::Types::SwapCBMC;
+      EXPECT_EQ(simulation.pressures == initial, deferred);
+      EXPECT_EQ(simulation.outputJson.at("initialization").at("ladderRefinements").empty(), deferred);
+    }
+}
+
+TEST(AUTOMATIC_EQUILIBRATION, wham_pressure_changes_reset_only_moved_lambda_matrices)
+{
+  ScopedScratch scratch("wham_moved_tm");
+  ReweightedHistogramParameters p;
+  p.numberOfEquilibrationCycles = 50000;
+  p.automaticEquilibration = true;
+  p.numberOfBlocks = 2;
+  const std::vector<double> initial{1.e4, 2.e4, 4.e4, 1.e5};
+  ReweightedHistogram run(makeSystem(Move::Types::SwapCFCMC), {300.0}, initial, p);
+  run.setup();
+  run.autoExternalPressures = true;
+  run.swapAttemptsPerPressurePair = {250, 250, 250};
+  run.swapAcceptedPerPressurePair = {125, 125, 0};
+  run.ladderHistograms.assign(4, std::vector<std::size_t>(36));
+  ASSERT_EQ(run.lambdaMatrices.size(), 4uz);
+  for (std::size_t i = 0; i < 4; ++i)
+  {
+    run.ladderHistograms[i][i == 3 ? 35 : 10] = 1000;
+    auto& lambda = run.systems[i].components[0].lambdaGC;
+    lambda.biasFactor[1] = 2.5;
+    lambda.WangLandauScalingFactor = 0.0;
+    run.lambdaMatrices[i].record({1, 1, 0.5}, lambda.biasFactor);
+    run.lambdaMatrices[i].check(lambda.biasFactor);
+  }
+  run.loadingBatchSums.assign(4, std::vector<double>(8, 100.0));
+  run.outputJson["output"]["equilibration"]["loadingBatchCycles"] = 20000uz;
+  run.refinePressureLadder(15000);
+  ASSERT_NE(run.pressures, initial);
+  EXPECT_EQ(run.outputJson["output"]["equilibration"]["loadingBatchCycles"], run.rescaleWangLandauEvery);
+  for (const auto& sums : run.loadingBatchSums) EXPECT_EQ(std::accumulate(sums.begin(), sums.end(), 0.0), 0.0);
+  for (std::size_t i = 0; i < 4; ++i)
+  {
+    const auto& lambda = run.systems[i].components[0].lambdaGC;
+    const bool moved = run.pressures[i] != initial[i];
+    EXPECT_EQ(run.lambdaMatrices[i].attempts, moved ? 0uz : 1uz);
+    EXPECT_EQ(run.lambdaMatrices[i].previousBias.empty(), moved);
+    EXPECT_EQ(lambda.biasFactor[1], 2.5);
+    EXPECT_EQ(lambda.WangLandauScalingFactor, 0.0);
+  }
+}
+
 TEST(AUTOMATIC_EQUILIBRATION, wham_rechecks_late_filling_and_reheats_only_moved_replicas)
 {
   ScopedScratch scratch("wham_late_filling");
   ReweightedHistogramParameters parameters;
-  parameters.numberOfEquilibrationCycles = 100000;
+  parameters.numberOfEquilibrationCycles = 130000;
+  parameters.wham.transitionMatrixLambda = false;
   parameters.automaticEquilibration = true;
   parameters.rescaleWangLandauEvery = 5000;
   parameters.numberOfBlocks = 2;
@@ -436,10 +685,11 @@ TEST(AUTOMATIC_EQUILIBRATION, wham_rechecks_late_filling_and_reheats_only_moved_
     EXPECT_EQ(lambda.histogram[1], moved ? 0 : 7);
     EXPECT_EQ(lambda.WangLandauScalingFactor, (moved ? 8.0 : 0.5) * lambdaWangLandauTarget);
   }
-  for (std::size_t cycle = 20000; cycle <= 60000; cycle += 5000) observe(cycle, 35);
+  for (std::size_t cycle = 20000; cycle <= 105000; cycle += 5000) observe(cycle, 35);
   const auto& init = simulation.outputJson.at("initialization");
-  ASSERT_EQ(init.at("ladderRefinements").size(), 4uz);
-  EXPECT_EQ(init.at("ladderRefinements")[1].at("cycle"), 25000uz);
+  ASSERT_EQ(init.at("ladderRefinements").size(), 8uz);
+  for (std::size_t i = 0; i < 8; ++i)
+    EXPECT_EQ(init.at("ladderRefinements")[i].at("cycle"), 15000uz + i * 10000uz);
   EXPECT_EQ(init.at("ladderRefinement").at("initialPressures"), initial);
   EXPECT_EQ(simulation.stationaryChecks, 0uz);  // Exhausting the cap cannot relax the gate.
 }

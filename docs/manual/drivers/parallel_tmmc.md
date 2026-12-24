@@ -152,9 +152,11 @@ Placement and relaxation do not contribute to equilibration statistics.
 
 ### Hybrid transition-matrix bias
 
-To compare with the default Wang–Landau method, add the following settings
-to a ParallelTMMC input. Keep the pressure grid and reservoir model the
-same in both runs.
+ParallelTMMC defaults to HybridTM when windows and equilibration are
+both automatic. A fixed window count, a fixed equilibration length or
+`"TMMCSharedBias": false` selects Wang–Landau when the method is omitted.
+To compare the two methods, set `"TMMCBiasMethod": "WangLandau"` and
+keep the pressure grid and reservoir model unchanged.
 
 ```json
 {
@@ -169,6 +171,14 @@ same in both runs.
   "ParallelTemperingSwapEvery": 500
 }
 ```
+
+The C++ constructor uses the same defaults. Set both
+`ParallelTMMCParameters::automaticWindows` and `automaticEquilibration`
+to `true` and leave `hybridTM` and `sharedBias` unset to select HybridTM.
+These two overrides are `std::optional<bool>`. Set `hybridTM = false`
+to select Wang–Landau and optionally `sharedBias = true` to pool its
+transition counts. The constructed driver's `hybridTM` and `sharedBias`
+fields hold the resolved booleans.
 
 HybridTM implies shared bias. Its stages apply to integer CBMC and to the
 entire fractional chain. Initialization counts are discarded in both methods.
@@ -433,7 +443,8 @@ Its local ratios are estimated again at the end of equilibration.
 ### Sharing the bias during equilibration
 
 Set `TMMCSharedBias` to `true` to learn from every walker covering the
-same transition at the same temperature. The default is `false`.
+same transition at the same temperature. HybridTM enables sharing
+automatically. Wang–Landau defaults to independent biases.
 For example, use these settings in a single-temperature `ParallelTMMC` input.
 
 ```json
@@ -495,19 +506,21 @@ and rebuilding energy and neighbor data. If a placement fails, it keeps
 the original configurations and uses a feasible split or retries later.
 `windowSplits[].preparedWalkers` counts the prepared configurations.
 
-During HybridTM equilibration a stationary window with at least two
-failed crossing tests can move its boundary with an adjacent window
-that passed on its first attempt. The driver compares samples per crossing.
+During adaptive HybridTM equilibration a window with at least two failed
+crossing tests can move its boundary with an adjacent window that passed
+with fewer failures. The driver checks at the first bias update after a
+timeout and again at crossing-test intervals, including during recovery.
+The driver compares samples per crossing.
 For a passing test it divides the sample count by the required number
 of crossings. For a timeout it divides by the completed crossings plus
 one, crediting the unfinished crossing even when none completed. This
 conservative estimate limits how much work moves to the neighbour.
 The square root of the ratio calibrates the relative traversal cost.
-It requires a predicted reduction of at least 20% in the larger cost
+It requires a predicted reduction of at least 20% in the longer crossing time
 and allows at most two such shifts per boundary. Both windows retain
 bias differences, discard their old counts and repeat qualification.
 `output.tmmc.windowRebalances` records the affected pair, cut and cost
-ratio. This history persists across restarts.
+ratio, along with the predicted time ratio. This history persists across restarts.
 
 When adapting the filling ceiling the driver retains two groups in the
 high-density tail until the ceiling stabilizes or the pair deadline.
@@ -524,6 +537,11 @@ the series. `output.tmmc.stableCeiling` records an early decision.
 Checks need fresh evidence at the wall. A rise exceeding 20% to more
 than `1e-10` restarts the series. After the pairs split the driver can
 still grow the range if three fresh pooled estimates exceed `1e-4`.
+HybridTM requires effective support of at least 16 in both directions
+on every link in the final three integer increments, in each pool used
+for growth. After release the wall walkers must also have left exploration.
+A change by more than a factor of two in pooled edge probability restarts
+the growth streak. The JSON reports `tailSupport`, `wallReady` and `edgeJump`.
 It can also trim a negligible, declining tail under the stricter
 conditions described below. `ceilingSafetyChecks` records these estimates.
 Resizing reopens the affected windows for equilibration and crossing
@@ -806,8 +824,10 @@ placement vetoes the resize. If only the last window contracts, adaptive
 HybridTM can move its lower boundary down in the same operation when
 the unqualified neighbour is outside a crossing test and the estimated
 maximum cost falls by at least 20%. Only changed windows restart their
-statistics and crossing tests. An extension
-sets a lower limit on subsequent contractions. Production uses a
+statistics and crossing tests. HybridTM can reverse the most recent
+extension down to the previous wall under the same contraction safeguards.
+Repeating the same extension locks in the higher floor to avoid oscillation.
+Other methods keep the higher floor on the first extension. Production uses a
 frozen range and fresh statistics. Check its boundary probability
 and loading uncertainties independently.
 
@@ -1064,9 +1084,9 @@ also reports `frozenDirectWeight`, the applied `directWeight` and
 Wang-Landau halves its step when a window's histogram is flat.
 `"NumberOfEquilibrationCycles" : "auto"` ends equilibration once every
 window qualifies and passes an end-to-end test, or after 1,000,000 cycles.
-By default, qualification requires `"TMMCWangLandauTarget"` (default `1e-4`).
-With `TMMCSharedBias` enabled, a complete, stable pooled estimate can also
-qualify the window as described above. In the test the bias of the window
+HybridTM uses the pooled stability checks described above. Wang–Landau
+checks `"TMMCWangLandauTarget"` (default `1e-4`). With sharing enabled,
+a complete, stable pooled estimate can also qualify a Wang–Landau window. In the test the bias of the window
 is held fixed, as in production, and the walker has to go from one end of the
 window to the other four times. For a fractional chain, only visits at
 the decoupled bin count at either endpoint. HybridTM uses the bounded
