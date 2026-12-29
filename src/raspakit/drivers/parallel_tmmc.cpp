@@ -1318,9 +1318,13 @@ void ParallelTMMC::setup()
   // potential (Feynman-Hibbs) makes the framework grids a function of the temperature: each temperature of the
   // ladder then builds its own, shared by the macrostate windows at that temperature (a grid of T_0 copied to a
   // walker at T_t sampled the host-guest energies of T_0 and failed the drift check at the end).
-  const bool temperatureDependentPotential =
-      std::ranges::any_of(systems.front().forceField.data, [](const VDWParameters& parameter)
-                          { return parameter.type == VDWParameters::Type::FeynmannHibbs; });
+  // The grids of the energy-biased insertion go with them. The two kinds of interpolation grid were copied here
+  // by hand, and the maps of the energy bias, which the first walker builds with its framework grids, were not:
+  // every other walker proposed its insertions uniformly, without a word, where 'UseEnergyBias' was asked for.
+  // A map holds Boltzmann weights, so the first walker of a temperature takes that of the first temperature only
+  // at the same temperature and builds its own otherwise, and the windows of a temperature share the map of their
+  // first walker (System::shareOrCreateInterpolationGrids, which also decides whether the framework grids can be
+  // shared).
   // (with gradients when a gradient-based move is on: the default polynomial scheme has none, and the hybrid
   // and smart Monte Carlo moves ran without the forces of the framework)
   for (System& system : systems) system.upgradeInterpolationSchemeForGradientMoves();
@@ -1329,28 +1333,28 @@ void ParallelTMMC::setup()
   for (std::size_t temperatureIndex = 0; temperatureIndex < numberOfTemperatures; ++temperatureIndex)
   {
     const std::size_t firstWalker = walkerIndex(temperatureIndex, 0uz);
-    if (temperatureIndex > 0uz && temperatureDependentPotential)
-    {
-      systems[firstWalker].createFrameworkInterpolationGrids(stream);
-    }
-    const System& source = temperatureDependentPotential ? systems[firstWalker] : systems.front();
-    for (std::size_t windowIndex = 0; windowIndex < walkersPerTemperature(); ++windowIndex)
+    if (firstWalker != 0uz) systems[firstWalker].shareOrCreateInterpolationGrids(systems.front(), stream);
+    for (std::size_t windowIndex = 1; windowIndex < walkersPerTemperature(); ++windowIndex)
     {
       const std::size_t walkerId = walkerIndex(temperatureIndex, windowIndex);
-      if (walkerId == 0uz) continue;
-      systems[walkerId].externalFieldInterpolationGrid = systems.front().externalFieldInterpolationGrid;
-      if (&systems[walkerId] != &source) systems[walkerId].interpolationGrids = source.interpolationGrids;
+      if (walkerId == 0uz || walkerId == firstWalker) continue;
+      systems[walkerId].shareOrCreateInterpolationGrids(systems[firstWalker], stream);
     }
   }
 
   // Checkpoints omit grids and device selection. A helper uses its target's
   // temperature and force field, including temperature-dependent grids.
+  // (And the maps of the energy bias of its target, which a helper read from a checkpoint was left without.)
   for (auto* group : {&helpers, &equilibrationHelpers})
     for (auto& helper : *group)
     {
       const auto& source = systems[helper.target];
-      helper.system.externalFieldInterpolationGrid = source.externalFieldInterpolationGrid;
-      helper.system.interpolationGrids = source.interpolationGrids;
+      // (the settings of the energy bias are those of the target too: the input of a continued run may have
+      // changed them, and it is given to the walkers only)
+      helper.system.energyBiasSettings = source.energyBiasSettings;
+      helper.system.energyBiasInputSpecified = source.energyBiasInputSpecified;
+      helper.system.componentEnergyBiasEnabled = source.componentEnergyBiasEnabled;
+      helper.system.shareOrCreateInterpolationGrids(source, stream);
       helper.system.cbmcDevice = source.cbmcDevice;
       helper.system.rebuildConfigurationDerivedState();
     }
@@ -3020,6 +3024,14 @@ static double missingLoading(const std::vector<double>& logPi, double delta, std
   if (size > 2uz) slope = std::max(slope, logPi[size - 2uz] - logPi[size - 3uz]);
   return missingLoading(edge, slope + delta, static_cast<double>(lowest + size - 1uz), mean);
 }
+
+// Whether a range misses too much of the loading, given the estimate of what it misses and the error of that estimate.
+// More samples do not make a range larger, they only tell better what it misses, so that an estimate within its own
+// error of the limit is no finding: for CBMC of argon in FAU that error is larger than the limit itself after 590,000
+// cycles. Production and the report of the isotherm share the test. The report compared without the error, and warned
+// about a range on which production had just finished without objection: 0.015 +/- 0.084 % against a limit of 0.01 %
+// for argon in FAU with 131 atoms.
+static bool missesLoading(double missing, double error, double limit) { return missing - error > limit; }
 
 // The number of loadings to add to a range that misses too much of the loading: the smallest number after which a
 // further extension would change the loading by less than the limit, with the same tail. Always adding the most is
@@ -4776,7 +4788,14 @@ static AwaitedLinks awaitedLinks(const ParallelTMMC& driver, std::span<const Win
 // at the top then waits for loadings that do not change the isotherm. Sampling does not settle them, but the steps
 // below them do: when these are reliable and show that everything above a lower loading changes the loading at the
 // highest pressure by less than half of what makes a range grow, the range ends there. The half keeps the shortened
-// range from growing at the next check. A top with reliable steps is left alone, because its window can pass.
+// range from growing at the next check. A top with reliable steps is left alone, because its window can pass: as long
+// as that window is on its way to a test. It is while it is tested, and while its refinement has not lasted longer
+// than its longest batch, after which a bias that has settled is tested anyway. A refinement beyond that has a bias
+// that does not settle, and a failed test tells the same about the travel. Reliable counts do not make such a window
+// pass: for CBMC of argon in FAU a range of 134 atoms, of which 132 were needed, had reliable steps at every check
+// from cycle 235,000 on, while its last window refined without a test until cycle 294,000 and then failed one. The
+// range was shortened at cycle 365,000, when a step had lost its support, and the run passed at 442,575. Runs of the
+// same system that were shortened before cycle 200,000 passed before 280,000.
 // A step for which a refinement waits is such a step without reliable statistics, whatever the counts of the run say
 // about it. These counts then do not tell what lies above it either: the steps below the first of them decide alone,
 // with the same extrapolation that would make a range grow from there.
@@ -4804,6 +4823,20 @@ static std::optional<std::size_t> neededCeilingProposal(const ParallelTMMC& driv
   const auto waiting = [&](std::size_t k) { return k < awaited.size() && awaited[k]; };
   const auto stalls = [&](std::size_t k) { return k < stalled.size() && stalled[k]; };
   const auto reliable = [&](std::size_t k) { return reliableLink(links[k], bins); };
+  // Whether a window that holds loadings above an end is no longer on its way to a test (see above).
+  const auto overdueAbove = [&](std::size_t end)
+  {
+    const auto& walkers = driver.systems;
+    if (tests.size() != walkers.size()) return false;
+    for (std::size_t id = 0; id < walkers.size(); ++id)
+    {
+      const auto& test = tests[id];
+      if (walkers[id].tmmc.maxMacrostate <= end || test.biasHeld || test.passed) continue;
+      if (test.failedTests > 0uz) return true;
+      if (test.refining && cycle > test.refinementStart + maximumRefinementBatchCycles) return true;
+    }
+    return false;
+  };
   // A stalled step does not get the statistics that its window needs, and what it took to stall tells that its
   // loading is improbable. When the counts of the run are reliable for it and for the steps above it, they tell how
   // improbable, and the loadings above an end are counted as they were measured. In FAU the steps to 131 and to 132
@@ -4851,12 +4884,14 @@ static std::optional<std::size_t> neededCeilingProposal(const ParallelTMMC& driv
       stalledAbove = stalledAbove || stalls(k);
     }
     if ((waitedAbove && !waitedBelow) || stalledAbove) sampled = false;
-    const bool accepted = settled && !sampled;
+    const bool overdue = sampled && overdueAbove(*needed);
+    const bool accepted = settled && (!sampled || overdue);
     nlohmann::json check = {{"cycle", cycle}, {"maximum", upper}, {"measured", anchor + steps}, {"floor", floor},
                             {"needed", *needed}, {"retainedReliable", settled}, {"aboveReliable", sampled},
                             {"proposal", accepted ? *needed : upper}};
     if (reached < measured) check["awaited"] = anchor + reached;
     if (stalledAbove) check["stalled"] = true;
+    if (overdue) check["overdue"] = true;
     if (counted) check["countedSteps"] = counted;
     stats["neededCeiling"] = check;
     if (!accepted) return;
@@ -6130,12 +6165,15 @@ void ParallelTMMC::recordOverlapStates(std::size_t cycle)
       if (neighbour && stateFits(systems[id].tmmc, systems[*neighbour]))
       {
         // Only the configuration is used. The energy grids are held by value: leave them out of the copy.
+        // (The maps of the energy bias as well, which every walker holds now.)
         auto& source = systems[*neighbour];
         auto grids = std::exchange(source.interpolationGrids, {});
         auto external = std::exchange(source.externalFieldInterpolationGrid, std::nullopt);
+        auto biasGrids = std::exchange(source.energyBiasGrids, {});
         state = source;
         source.interpolationGrids = std::move(grids);
         source.externalFieldInterpolationGrid = std::move(external);
+        source.energyBiasGrids = std::move(biasGrids);
       }
       else if (state && !stateFits(systems[id].tmmc, *state))
         state.reset();  // The window or its lambda grid has changed.
@@ -6790,6 +6828,52 @@ static std::vector<double> productionIncrements(const ParallelTMMC& driver, std:
   return chain;
 }
 
+// The same derivatives for an area that is read at the monolayer point (see BETSurfaceArea::MonolayerPoint). The
+// capacity is a function of the loadings at three pressures: the one with the largest n (1 - x)² and the two next to
+// it. An increment that grows by d raises ln Pi of all loadings above it by d, and the logarithm of the mean loading
+// at a pressure by d times the centred moment of those loadings over the mean. The capacity follows the logarithms of
+// the three loadings with weights that add up to one, the shift of the point included.
+static std::vector<double> monolayerPointLogAreaGradient(const std::vector<double>& logPi, std::size_t lowest,
+                                                         std::span<const SimulatedIsothermPoint> points,
+                                                         std::span<const double> logFugacityShifts,
+                                                         double saturationPressure,
+                                                         const BETSurfaceArea::MonolayerPoint& reference)
+{
+  std::vector<double> gradient(logPi.size() - 1uz), probabilities(logPi.size());
+  // The pressures in order, as the fit read them.
+  std::vector<std::size_t> order;
+  for (std::size_t i = 0; i < points.size(); ++i)
+  {
+    const double x = points[i].pressure / saturationPressure;
+    if (x > 0.0 && x < 1.0 && points[i].moleculesPerCell > 0.0) order.push_back(i);
+  }
+  std::ranges::stable_sort(order, {}, [&](std::size_t i) { return points[i].pressure; });
+  std::vector<IsothermPoint> sorted;
+  for (const auto index : order)
+    sorted.push_back({points[index].pressure / saturationPressure, points[index].moleculesPerCell});
+  // The maximum that a refit takes.
+  const auto centre = BETSurfaceArea::monolayerPointIndex(sorted, reference.searchLow, reference.searchHigh);
+  if (!centre) return gradient;
+  const std::size_t i = *centre;
+
+  const auto point = BETSurfaceArea::monolayerPointThrough(sorted[i - 1uz], sorted[i], sorted[i + 1uz]);
+  if (!point) return gradient;
+  const auto& weights = point->weights;
+  for (std::size_t j = 0; j < 3uz; ++j)
+  {
+    const std::size_t index = order[i + j - 1uz];
+    const double mean = meanAndCeiling(logPi, logFugacityShifts[index], lowest, probabilities).first;
+    if (!(mean > 0.0)) continue;
+    double tail = 0.0;
+    for (auto k = logPi.size() - 1uz; k > 0uz; --k)
+    {
+      tail += (static_cast<double>(lowest + k) - mean) * probabilities[k];
+      gradient[k - 1uz] += weights[j] * tail / mean;
+    }
+  }
+  return gradient;
+}
+
 std::vector<double> tmmcBETLogAreaGradient(const std::vector<double>& logPi, std::size_t lowest,
                                            std::span<const SimulatedIsothermPoint> points,
                                            std::span<const double> logFugacityShifts, double saturationPressure,
@@ -6797,6 +6881,9 @@ std::vector<double> tmmcBETLogAreaGradient(const std::vector<double>& logPi, std
 {
   if (logPi.size() < 2uz || points.size() != logFugacityShifts.size())
     throw std::invalid_argument("TMMC BET sensitivity requires a connected chain and one shift per pressure");
+  if (fit.monolayerPoint)
+    return monolayerPointLogAreaGradient(logPi, lowest, points, logFugacityShifts, saturationPressure,
+                                         *fit.monolayerPoint);
   // For a fixed OLS window, slope + intercept is the predicted ordinate at x = 1.
   std::vector<std::size_t> window;
   double meanX = 0.0, sxx = 0.0;
@@ -6866,7 +6953,8 @@ struct BETPrecision
     std::vector<double> areas;
     for (const auto& omitted : jack)
     {
-      const auto refit = fitNitrogenBETFixedWindow(omitted, mass, volume, fit.windowLow, fit.windowHigh, probe);
+      // (by the rule that gave the area: the monolayer point of each, or the line through the same window)
+      const auto refit = refitNitrogenBET(omitted, mass, volume, fit, probe);
       if (!validBETArea(refit)) return false;
       areas.push_back(refit.gravimetricArea);
     }
@@ -7208,10 +7296,8 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
     productionRangeInsufficient |= insufficient;
     // Keep every physical safeguard and requested loading target independent
     // of the extra confirmation samples requested by BET alone.
-    // More samples do not make a range larger, they only tell better what it misses. An estimate within its own error
-    // of the limit does not hold production: for CBMC of argon in FAU that error is larger than the limit itself after
-    // 590,000 cycles.
-    const bool missed = missing - missingError > loadingLimit;
+    // (an estimate within its own error of the limit does not hold production, see missesLoading)
+    const bool missed = missesLoading(missing, missingError, loadingLimit);
     readyExceptBET &= supported && !extendAll && !missed &&
                       (!targetRelativeLoadingError || worstError <= *targetRelativeLoadingError) &&
                       std::ranges::all_of(flags, [](auto flag) { return !flag; });
@@ -7291,7 +7377,7 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
       }
       else
         std::print(stream, "BET at cycle {}: {} ({} consecutive stable checks without a valid window). "
-                           "Precision requires connected samples and valid full and fixed-window fits.\n",
+                           "Precision requires connected samples and a monolayer point in every block.\n",
                    completedCycles, status.value("betStatus", "Incomplete"), status.at("invalidBETChecks").get<std::size_t>());
     }
     for (std::size_t id = first; id < end; ++id)
@@ -9061,9 +9147,26 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
           if (fullSupport) point["localCeilingProbability"] = meanAndCeiling(logPi, delta, minMacrostate).second;
           outputJson["output"]["tmmc"]["localFugacity"][temperatureIndex]["equilibrium"].push_back(std::move(point));
         }
-        if (fullSupport && !closedCeiling(*this) &&
-            missingLoading(logPi, delta, minMacrostate) > missingLoadingLimit(*this))
-          validity["ceilingPressuresPa"].push_back(targetPressure);
+        if (fullSupport && !closedCeiling(*this))
+        {
+          // The same test as in production, with the error of the estimate where the blocks give one.
+          const double gap = missingLoading(logPi, delta, minMacrostate);
+          double gapError = 0.0;
+          if (errorsAvailable)
+          {
+            std::vector<double> gaps(availableBlocks);
+            for (std::size_t block = 0; block < availableBlocks; ++block)
+              gaps[block] = missingLoading(jackknifeLogPi[block], delta, minMacrostate);
+            gapError = jackknifeErrorEstimate(gaps, gap, availableBlocks);
+          }
+          if (!validity.contains("maxMissingLoading") || gap > validity["maxMissingLoading"].get<double>())
+          {
+            validity["maxMissingLoading"] = gap;
+            validity["missingLoadingError"] = gapError;
+          }
+          if (missesLoading(gap, gapError, missingLoadingLimit(*this)))
+            validity["ceilingPressuresPa"].push_back(targetPressure);
+        }
 
         std::array<std::vector<double>, 3> blockValues;
         for (std::size_t branch = 0; branch < 3uz; ++branch)
@@ -9125,8 +9228,10 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
     }
     if (validity.contains("ceilingPressuresPa"))
       std::print(stream, "WARNING: the loadings above N = {} would change the loading by more than {:g} % at {} "
-                         "pressures. Increase the upper bound.\n",
-                 maxMacrostate, 100.0 * missingLoadingLimit(*this), validity["ceilingPressuresPa"].size());
+                         "pressures, by {:.2g} +/- {:.2g} % at most. Increase the upper bound.\n",
+                 maxMacrostate, 100.0 * missingLoadingLimit(*this), validity["ceilingPressuresPa"].size(),
+                 100.0 * validity["maxMissingLoading"].get<double>(),
+                 100.0 * validity["missingLoadingError"].get<double>());
     if (!fullSupport)
     {
       outputJson["output"]["tmmc"]["temperatures"].push_back(temperature);
@@ -9214,7 +9319,7 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
                              supportsNitrogenTPlot(frontComponent, temperature));
           if (localFugacity && branchIndex == 0uz && bet.monolayerPressureConsistent)
           {
-            // Use the primary fit window for both estimates.
+            // Use the rule of the primary fit for both estimates.
             auto area = pairedPi.compare(
                 logPi, jackknifeLogPi,
                 [&](const auto& pi) -> std::optional<double>
@@ -9227,8 +9332,7 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
                     points.push_back(
                         {point.pressure, toMoleculesPerUnitCell * meanAndCeiling(pi, delta, minMacrostate).first});
                   }
-                  const auto fit = fitNitrogenBETFixedWindow(points, unitCellMass, unitCellVolume, bet.windowLow,
-                                                             bet.windowHigh, probe);
+                  const auto fit = refitNitrogenBET(points, unitCellMass, unitCellVolume, bet, probe);
                   if (!(fit.gravimetricArea > 0.0)) return std::nullopt;
                   return fit.gravimetricArea;
                 });
@@ -9290,8 +9394,8 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
 
               if (bet.monolayerPressureConsistent)
               {
-                const BETSurfaceArea blockBet = fitNitrogenBETFixedWindow(
-                    blockPoints, unitCellMass, unitCellVolume, bet.windowLow, bet.windowHigh, probe);
+                const BETSurfaceArea blockBet =
+                    refitNitrogenBET(blockPoints, unitCellMass, unitCellVolume, bet, probe);
                 if (!(blockBet.monolayerCapacity > 0.0) || !(blockBet.gravimetricArea > 0.0))
                 {
                   ++betBlocksFailed;
@@ -9355,9 +9459,11 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
             if (betBlocksUsed > 0uz || betBlocksFailed > 0uz)
             {
               std::print(stream,
-                         "    BET jackknife errors:   {} solutions with one block left out (fixed Rouquerol window); {} "
+                         "    BET jackknife errors:   {} solutions with one block left out ({}); {} "
                          "refits failed{}\n",
-                         betBlocksUsed, betBlocksFailed,
+                         betBlocksUsed,
+                         bet.monolayerPoint ? "the monolayer point of each" : "fixed Rouquerol window",
+                         betBlocksFailed,
                          areaError.has_value() ? "" : " — need ≥ 3 successful solutions for a CI");
             }
             std::print(stream, "\n");

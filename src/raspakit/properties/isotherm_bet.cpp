@@ -147,6 +147,20 @@ static nlohmann::json validWindowsJson(const BETSurfaceArea& bet)
   return result;
 }
 
+// The monolayer point of a fit that has one, with the line through the window that is reported next to it.
+static nlohmann::json monolayerPointJson(const BETSurfaceArea& bet)
+{
+  if (!bet.monolayerPoint) return nullptr;
+  const auto& point = *bet.monolayerPoint;
+  return {{"relativePressure", point.relativePressure},
+          {"validWindows", point.windows},
+          {"searchLow", point.searchLow},
+          {"searchHigh", point.searchHigh},
+          {"windowLineArea", bet.gravimetricAreaOf(point.windowCapacity)},
+          {"windowLineCapacity", point.windowCapacity},
+          {"windowLineCConstant", point.windowCConstant}};
+}
+
 std::optional<double> validWindowsMeanError(const BETSurfaceArea& bet,
                                             std::span<const std::vector<SimulatedIsothermPoint>> leaveOneOutIsotherms,
                                             double mass, double cellVolume, const BETProbeProperties& probe,
@@ -163,11 +177,22 @@ std::optional<double> validWindowsMeanError(const BETSurfaceArea& bet,
   const double error = jackknifeErrorEstimate(means, bet.validWindows->meanCapacity, numberOfBlocks);
   return isFiniteValue(error) ? std::optional(error) : std::nullopt;
 }
+BETSurfaceArea refitNitrogenBET(std::span<const SimulatedIsothermPoint> points, double mass, double cellVolume,
+                                const BETSurfaceArea& fit, const BETProbeProperties& probe)
+{
+  if (!fit.monolayerPoint)
+    return fitNitrogenBETFixedWindow(points, mass, cellVolume, fit.windowLow, fit.windowHigh, probe);
+  return BETSurfaceArea::fromIsothermMonolayerPoint(nitrogenBETIsotherm(points, probe.saturationPressure), mass,
+                                                    cellVolume, *fit.monolayerPoint, probe.crossSection,
+                                                    probe.liquidVolume,
+                                                    saturationLoading(points, probe.saturationPressure));
+}
 
 void recordBETWindow(nlohmann::json& check, const BETSurfaceArea& bet, std::span<double> loadingErrors)
 {
   check["betStatus"] = bet.betStatus();
   check["betValidWindows"] = validWindowsJson(bet);
+  check["betMonolayerPoint"] = monolayerPointJson(bet);
   if (!bet.monolayerPressureConsistent && bet.gravimetricArea > 0.0 && isFiniteValue(bet.gravimetricArea))
   {
     check["diagnosticBETArea"] = bet.gravimetricArea;
@@ -232,6 +257,14 @@ void writeNitrogenBETSummary(std::ostream& stream, const BETSurfaceArea& bet, co
     std::print(stream, "{}    no linear BET window: Type I reading (monolayer = plateau, C from Henry slope)\n",
                indent);
   }
+  else if (bet.monolayerPointMissing)
+  {
+    std::print(stream,
+               "{}    Windows meet all four Rouquerol criteria, but n (1 - P/P0)² has no maximum inside any of them:\n"
+               "{}    the isotherm holds no BET monolayer there. Treat this area, from the line through a window, as\n"
+               "{}    an estimate.\n",
+               indent, indent, indent);
+  }
   else if (!bet.monolayerPressureConsistent && bet.monolayerCapacity > 0.0)
   {
     std::print(stream,
@@ -266,8 +299,23 @@ void writeNitrogenBETSummary(std::ostream& stream, const BETSurfaceArea& bet, co
   {
     std::print(stream, "{}    C constant:            {:14.4f} [-]\n", indent, bet.cConstant);
   }
-  std::print(stream, "{}    fit window:            {:.4g} -- {:.4g} in P/P0, r² = {:.5f}\n", indent, bet.windowLow,
-             bet.windowHigh, bet.rSquared);
+  if (bet.monolayerPoint)
+  {
+    const auto& point = *bet.monolayerPoint;
+    std::print(stream,
+               "{}    monolayer point:       P/P0 = {:.5g}, where n (1 - P/P0)² is largest: n_m is the loading\n"
+               "{}                           there and C = (P0/P - 1)². {} valid windows contain it.\n",
+               indent, point.relativePressure, indent, point.windows);
+    std::print(stream, "{}    fit window:            {:.4g} -- {:.4g} in P/P0, r² = {:.5f}; its BET line gives\n"
+                       "{}                           {:.4f} [m²/g], n_m = {:.4f}, C = {:.4f}\n",
+               indent, bet.windowLow, bet.windowHigh, bet.rSquared, indent,
+               bet.gravimetricAreaOf(point.windowCapacity), point.windowCapacity, point.windowCConstant);
+  }
+  else
+  {
+    std::print(stream, "{}    fit window:            {:.4g} -- {:.4g} in P/P0, r² = {:.5f}\n", indent, bet.windowLow,
+               bet.windowHigh, bet.rSquared);
+  }
   if (bet.validWindows)
   {
     const auto& valid = *bet.validWindows;
@@ -275,8 +323,9 @@ void writeNitrogenBETSummary(std::ostream& stream, const BETSurfaceArea& bet, co
                bet.gravimetricAreaOf(valid.meanCapacity),
                valid.meanCapacityError ? std::format(" ± {:.4f}", bet.gravimetricAreaOf(*valid.meanCapacityError)) : "",
                valid.count);
-    std::print(stream, "{}    range, valid windows:  {:14.4f} -- {:.4f} [m²/g] by the choice of the window\n", indent,
-               bet.gravimetricAreaOf(valid.lowestCapacity), bet.gravimetricAreaOf(valid.highestCapacity));
+    std::print(stream, "{}    range, valid windows:  {:14.4f} -- {:.4f} [m²/g] by the choice of the window{}\n",
+               indent, bet.gravimetricAreaOf(valid.lowestCapacity), bet.gravimetricAreaOf(valid.highestCapacity),
+               bet.monolayerPoint ? ", for the lines through them" : "");
   }
   writePostWindow(stream, bet, indent);
   if (bet.microporeVolume > 0.0)
@@ -306,7 +355,18 @@ void writeNitrogenBETTable(std::ostream& stream, const BETSurfaceArea& bet, cons
   {
     std::print(stream, "# Rouquerol window: {:.6g} -- {:.6g} in P/P0, r² = {:.5f}\n", bet.windowLow, bet.windowHigh,
                bet.rSquared);
-    if (!bet.monolayerPressureConsistent)
+    if (bet.monolayerPoint)
+    {
+      std::print(stream,
+                 "# Monolayer point: P/P0 = {:.6g}, the maximum of n(1-x)²; the capacity is the loading there, "
+                 "{:.6g} molecules / cell\n",
+                 bet.monolayerPoint->relativePressure, bet.monolayerCapacity);
+    }
+    else if (bet.monolayerPointMissing)
+    {
+      std::print(stream, "# Estimate only. n(1-x)² has no maximum inside a window that meets all four criteria.\n");
+    }
+    else if (!bet.monolayerPressureConsistent)
     {
       std::print(stream, "# Estimate only. No window meets all four Rouquerol criteria with r² ≥ 0.99.\n");
     }
@@ -373,6 +433,7 @@ nlohmann::json nitrogenBETJson(const BETSurfaceArea& bet, const BETProbeProperti
                         {"partialSurfaceWarning", post && post->partialSurfaceWarning},
                         {"diagnosticOnly", !bet.monolayerPressureConsistent},
                         {"validWindows", validWindowsJson(bet)},
+                        {"monolayerPoint", monolayerPointJson(bet)},
                         {"fitLeverage", leverage},
                         {"gravimetricArea", bet.gravimetricArea},
                         {"volumetricArea", bet.volumetricArea},
@@ -1018,7 +1079,10 @@ std::vector<double> logSpacedPressures(double lo, double hi, std::size_t count)
 
 double sipsCoverage(double pressure, double affinity, double exponent)
 {
-  if (!(pressure > 0.0) || !(affinity > 0.0) || !(exponent > 0.0))
+  // (an argument that is no number is read off its bits: under -ffast-math it is not known to fail 'x > 0', and
+  // went on to the finite test below, which gave a coverage of one for it)
+  if (isNotANumber(pressure) || isNotANumber(affinity) || isNotANumber(exponent) || !(pressure > 0.0) ||
+      !(affinity > 0.0) || !(exponent > 0.0))
   {
     return 0.0;
   }
@@ -1033,17 +1097,42 @@ double sipsCoverage(double pressure, double affinity, double exponent)
 
 double tothCoverage(double pressure, double affinity, double exponent)
 {
-  if (!(pressure > 0.0) || !(affinity > 0.0) || !(exponent > 0.0))
+  // (an argument that is no number is read off its bits, as in 'sipsCoverage')
+  if (isNotANumber(pressure) || isNotANumber(affinity) || isNotANumber(exponent) || !(pressure > 0.0) ||
+      !(affinity > 0.0) || !(exponent > 0.0))
   {
     return 0.0;
   }
+  // (the finite tests read the bits, as in 'sipsCoverage': under -ffast-math a NaN or an infinity is not known to
+  // fail a bound, and the product of an affinity and a pressure beyond the range of a double is an infinity)
   const double x = affinity * pressure;
-  const double xt = std::pow(x, exponent);
-  if (!(xt < 1.0e300))
+  if (!isFiniteValue(x))
   {
     return 1.0;
   }
-  return x / std::pow(1.0 + xt, 1.0 / exponent);
+  const double xt = std::pow(x, exponent);
+  if (!isFiniteValue(xt) || !(xt < 1.0e300))
+  {
+    return 1.0;
+  }
+  const double denominator = std::pow(1.0 + xt, 1.0 / exponent);
+  if (isFiniteValue(denominator))
+  {
+    return x / denominator;
+  }
+  // The denominator is x (1 + x^-t)^(1/t): for a small exponent it is beyond the range of a double while x is
+  // not, and the quotient, x over an infinity, was nought. Next to the largest numbers that is a coverage near
+  // one given as none (t = 0.01 and x = 1.7e308: 0.92). (A build that is free to multiply by the reciprocal of
+  // the power instead gave that one, and nought once the reciprocal was below the range: 2e-49 for t = 0.002
+  // and x = 1e300. The quotient is therefore taken of a denominator that was looked at.) With x taken out of
+  // both, the denominator is beyond the range only where the coverage is nought to every digit; below x = 1 it
+  // is at most 2^(1/t), where the quotient is nought as well.
+  if (x >= 1.0)
+  {
+    const double reduced = std::pow(1.0 + std::pow(x, -exponent), 1.0 / exponent);
+    return isFiniteValue(reduced) ? 1.0 / reduced : 0.0;
+  }
+  return 0.0;
 }
 
 double modelCoverage(const NitrogenBETPreIsothermFit& fit, double pressure)

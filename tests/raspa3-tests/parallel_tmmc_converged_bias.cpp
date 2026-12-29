@@ -856,6 +856,67 @@ TEST(PARALLEL_TMMC_BET, analytical_gradient_matches_fixed_window_refits_at_both_
   }
 }
 
+// An area that is read at the monolayer point follows the loadings at three pressures, and the point moves with them.
+// The derivatives contain that: they are those of the area of an isotherm whose point is found again.
+TEST(PARALLEL_TMMC_BET, analytical_gradient_matches_refits_at_the_monolayer_point)
+{
+  const BETProbeProperties probe{16.2, 57.7, 101325.0};
+  // Two kinds of sites, so that the isotherm is no BET isotherm: ln Pi of a BET isotherm with C = 80 and a term
+  // that fills the first loadings sooner.
+  std::vector<double> pi(21uz, std::log(80.0));
+  pi.front() = 0.0;
+  for (std::size_t n = 1; n < pi.size(); ++n) pi[n] += 0.4 * std::exp(-0.3 * static_cast<double>(n));
+  std::vector<double> shifts;
+  for (int j = 1; j <= 30; ++j) shifts.push_back(std::log(0.01 * j));
+  auto points = [&](const std::vector<double>& weights, double cells)
+  {
+    std::vector<SimulatedIsothermPoint> result;
+    for (double delta : shifts)
+    {
+      double sum = 0.0, moment = 0.0;
+      for (std::size_t n = 0; n < weights.size(); ++n)
+      {
+        const double w = std::exp(weights[n] + static_cast<double>(n) * delta);
+        sum += w;
+        moment += static_cast<double>(n) * w;
+      }
+      result.push_back({probe.saturationPressure * std::exp(delta), moment / sum / cells});
+    }
+    return result;
+  };
+  const auto full = fitNitrogenBET(points(pi, 8.0), 1000.0, 1000.0, probe);
+  ASSERT_TRUE(full.monolayerPoint);
+  ASSERT_EQ(full.betStatus(), "Valid");
+  // (between two of the pressures, so that the point can move)
+  const double position = full.monolayerPoint->relativePressure / 0.01;
+  ASSERT_GT(std::abs(position - std::round(position)), 0.05);
+  auto fit = [&](const std::vector<double>& weights, double cells)
+  { return refitNitrogenBET(points(weights, cells), 1000.0, 1000.0, full, probe); };
+  EXPECT_DOUBLE_EQ(fit(pi, 8.0).gravimetricArea, full.gravimetricArea);
+
+  const auto gradient = tmmcBETLogAreaGradient(pi, 0, points(pi, 1.0), shifts, probe.saturationPressure, full);
+  const auto replicated = tmmcBETLogAreaGradient(pi, 0, points(pi, 8.0), shifts, probe.saturationPressure, full);
+  ASSERT_EQ(gradient.size(), pi.size() - 1uz);
+  ASSERT_GT(std::abs(gradient[1]), 0.01);
+  // (the point moves with a loading by many times the change of that loading, which makes the area bend: the
+  // difference quotient is good to 1e-6 at best)
+  constexpr double step = 3.0e-6;
+  double moving = 0.0;
+  for (std::size_t i = 0; i < gradient.size(); ++i)
+  {
+    auto shifted = pi;
+    for (auto k = i + 1uz; k < pi.size(); ++k) shifted[k] += step;
+    const auto plus = fit(shifted, 8.0);
+    for (auto k = i + 1uz; k < pi.size(); ++k) shifted[k] -= 2.0 * step;
+    const auto minus = fit(shifted, 8.0);
+    ASSERT_TRUE(plus.monolayerPoint && minus.monolayerPoint);
+    moving = std::max(moving, std::abs(plus.monolayerPoint->relativePressure - minus.monolayerPoint->relativePressure));
+    EXPECT_NEAR(gradient[i], replicated[i], 1.0e-10);
+    EXPECT_NEAR(gradient[i], std::log(plus.gravimetricArea / minus.gravimetricArea) / (2.0 * step), 1.0e-6);
+  }
+  EXPECT_GT(moving, 1.0e-9);
+}
+
 TEST(PARALLEL_TMMC_CONVERGED_BIAS, automatic_production_extends_only_failing_walkers_until_all_pass)
 {
   ScopedCurrentPath scratch(scratchDirectory("tmmc_selective"));
@@ -956,6 +1017,90 @@ TEST(PARALLEL_TMMC_CONVERGED_BIAS, production_uses_the_boundary_limit_of_equilib
   EXPECT_FALSE(simulation.checkProduction(cycles += 1000));
   simulation.adaptiveCeiling = simulation.ceilingFinalized = true;
   EXPECT_FALSE(simulation.checkProduction(cycles += 1000));
+}
+
+// Production finishes on a range of which the missing loading exceeds the limit by less than its own error: more
+// samples cannot make the range larger. The report of the isotherm has to judge the range in the same way. It compared
+// without the error, and warned to increase the upper bound for a run that had just converged: CBMC of argon in FAU
+// with 131 atoms, where the estimate was 0.015 +/- 0.084 % against the limit of 0.01 %.
+TEST(PARALLEL_TMMC_CONVERGED_BIAS, the_report_judges_the_range_as_production_does)
+{
+  ScopedCurrentPath scratch(scratchDirectory("tmmc_report_range"));
+  auto parameters = makeParameters();
+  parameters.automaticProduction = parameters.automaticWindows = true;
+  parameters.numberOfBlocks = 5;
+  parameters.reweightingPressureRange = {10.0, 100.0};
+  ParallelTMMC simulation(makeSwappingSystem(), {300.0}, parameters);
+  simulation.setup();
+  simulation.productionTravel.resize(2);
+  for (std::size_t id = 0; id < 2; ++id)
+  {
+    simulation.productionTravel[id].crossings = parameters.requiredWindowCrossings;
+    auto& m = simulation.systems[id].tmmc;
+    simulation.productionStartCollectionMatrices.push_back(m.cmatrix);
+    for (std::size_t b = 0; b < parameters.numberOfBlocks; ++b)
+    {
+      for (auto& row : m.cmatrix) row += double3(100, 800, 100);
+      // One block has most of the insertions into the last loading, so that the tail beyond it is poorly known.
+      if (id == 1 && b == 2) m.cmatrix[m.maxMacrostate - 1uz - m.minMacrostate] += double3(0, 0, 100);
+      simulation.blockCollectionMatrices[id].push_back(m.cmatrix);
+    }
+  }
+  const double limit = 1.e-4;
+  std::size_t cycles = 10000;
+  struct Check
+  {
+    bool converged;
+    double missing, error;
+  };
+  auto production = [&](double pressure)
+  {
+    simulation.reweightingPressureRange = {10.0, pressure};
+    const bool converged = simulation.checkProduction(cycles += 1000);
+    const auto& check = simulation.outputJson["output"]["tmmc"]["productionChecks"][0];
+    EXPECT_EQ(check.at("missingLoadingLimit"), limit);
+    return Check{converged, check.at("maxMissingLoading").get<double>(), check.at("missingLoadingError").get<double>()};
+  };
+  auto report = [&]
+  {
+    simulation.performTransitionMatrixAnalysis();
+    simulation.stream.flush();
+    const auto text = combinedOutput();
+    return std::pair{simulation.outputJson["output"]["tmmc"]["isothermSupport"][0],
+                     text.substr(text.rfind("Collection-matrix support"))};
+  };
+
+  // Raise the pressure until the estimate exceeds the limit, by less than its error.
+  double pressure = 100.0;
+  auto check = production(pressure);
+  while (check.missing <= limit && pressure < 1.e8) check = production(pressure *= 1.02);
+  ASSERT_GT(check.missing, limit);
+  ASSERT_LT(check.missing - check.error, limit);
+  EXPECT_TRUE(check.converged);
+  {
+    const auto [support, text] = report();
+    EXPECT_NEAR(support.at("maxMissingLoading").get<double>(), check.missing, 1.e-12);
+    EXPECT_NEAR(support.at("missingLoadingError").get<double>(), check.error, 1.e-12);
+    EXPECT_FALSE(support.contains("ceilingPressuresPa")) << support.dump();
+    EXPECT_FALSE(text.contains("Increase the upper bound")) << text;
+  }
+
+  // Raise it further, until the error no longer explains the excess.
+  while (check.missing - check.error <= limit && pressure < 1.e8) check = production(pressure *= 1.02);
+  ASSERT_GT(check.missing - check.error, limit);
+  EXPECT_FALSE(check.converged);
+  {
+    const auto [support, text] = report();
+    ASSERT_TRUE(support.contains("ceilingPressuresPa")) << support.dump();
+    // (the pressures are listed from the lowest: the last one is the highest pressure of the isotherm)
+    EXPECT_NEAR(support.at("ceilingPressuresPa").back().get<double>(), pressure, 1.e-9 * pressure);
+    EXPECT_TRUE(text.contains(std::format("WARNING: the loadings above N = {} would change the loading by more than "
+                                          "0.01 % at {} pressures, by {:.2g} +/- {:.2g} % at most. Increase the upper "
+                                          "bound.",
+                                          simulation.maxMacrostate, support.at("ceilingPressuresPa").size(),
+                                          100.0 * check.missing, 100.0 * check.error)))
+        << text;
+  }
 }
 
 TEST(PARALLEL_TMMC_CONVERGED_BIAS, loading_error_resumes_low_window_despite_unrelated_crossing_failure)
