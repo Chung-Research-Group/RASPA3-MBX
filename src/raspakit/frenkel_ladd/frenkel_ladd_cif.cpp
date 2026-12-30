@@ -529,6 +529,10 @@ ParsedCifDocument parseCifDocument(std::string_view cifContent, std::string_view
         ++pos;
         continue;
       }
+      if (!sawDataBlock && pos == 0uz && doc.blockName.empty())
+      {
+        doc.blockName = tok.text;
+      }
     }
     ++pos;
   }
@@ -590,8 +594,12 @@ std::pair<std::string, std::size_t> resolveElementSymbolAndAtomicNumber(std::str
     std::string twoLetter{c0, c1Low};
     if (twoLetter == "Lw") twoLetter = "Lr";
 
+    const std::string oneCand(1, c0);
+    const bool c0IsValidOneLetter =
+        (PredefinedElements::atomicNumberData.find(oneCand) != PredefinedElements::atomicNumberData.end());
     const bool thirdIsAlpha = (s.size() >= 3 && std::isalpha(static_cast<unsigned char>(s[2])));
-    const bool tryTwoFirst = !fromSiteLabelOnly || std::islower(static_cast<unsigned char>(c1Orig)) || !thirdIsAlpha;
+    const bool tryTwoFirst = !fromSiteLabelOnly || std::islower(static_cast<unsigned char>(c1Orig)) ||
+                             (!c0IsValidOneLetter && !thirdIsAlpha);
     if (tryTwoFirst)
     {
       const auto it2 = PredefinedElements::atomicNumberData.find(twoLetter);
@@ -730,6 +738,7 @@ struct RawAtomSite
   std::string element{};
   std::size_t atomicNumber{0};
   double3 fractPos{};
+  double charge{0.0};
   std::string explicitFFType{};
 };
 
@@ -785,15 +794,63 @@ std::pair<double, int3> minimumImageDistanceAndShift(const FLCell& cell, const d
   return {std::sqrt(bestSq), bestShift};
 }
 
+bool canPerceiveMetalMetalBond(std::size_t z1, std::size_t z2, bool allowAllMetalMetal) noexcept
+{
+  if (!isMetalAtomicNumber(z1) || !isMetalAtomicNumber(z2)) return true;
+  if (allowAllMetalMetal) return true;
+  // Disallow spurious covalent bonds across oxo/hydroxo/carboxylate-bridged s-block, p-block, early d^0 (Sc/Y/Ti/Zr/Hf/
+  // Nb/Ta), lanthanide, and actinide clusters (e.g. Mg-MOF-74 rods, UiO-66 Zr6/Hf6 octahedra, MIL-125 Ti8 rings,
+  // MIL-53 Al/Ga/In chains), while allowing paddlewheel & dimetal transition-metal bonds (Cu, Cr, Mo, W, Ru, Rh, etc.).
+  auto isPaddlewheelOrDimetalCandidate = [](std::size_t z) noexcept -> bool
+  {
+    switch (z)
+    {
+      case 23:  // V
+      case 24:  // Cr
+      case 25:  // Mn
+      case 26:  // Fe
+      case 27:  // Co
+      case 28:  // Ni
+      case 29:  // Cu
+      case 30:  // Zn
+      case 42:  // Mo
+      case 43:  // Tc
+      case 44:  // Ru
+      case 45:  // Rh
+      case 46:  // Pd
+      case 47:  // Ag
+      case 48:  // Cd
+      case 74:  // W
+      case 75:  // Re
+      case 76:  // Os
+      case 77:  // Ir
+      case 78:  // Pt
+      case 79:  // Au
+        return true;
+      default:
+        return false;
+    }
+  };
+  return isPaddlewheelOrDimetalCandidate(z1) && isPaddlewheelOrDimetalCandidate(z2);
+}
+
 double covalentBondScaleFactor(std::size_t z1, std::size_t z2, double defaultScale) noexcept
 {
   const std::size_t lo = std::min(z1, z2);
   const std::size_t hi = std::max(z1, z2);
-  const bool hasMetal = isMetalAtomicNumber(z1) || isMetalAtomicNumber(z2);
+  const bool z1Metal = isMetalAtomicNumber(z1);
+  const bool z2Metal = isMetalAtomicNumber(z2);
+  const bool hasMetal = z1Metal || z2Metal;
+
+  if (z1Metal && z2Metal)
+  {
+    return std::max(defaultScale, 0.95);
+  }
 
   double sf = defaultScale;
   if ((z1 == 9 || z2 == 9) && hasMetal) sf = 0.80;  // F - metal
   if ((z1 == 8 || z2 == 8) && hasMetal) sf = 0.82;  // O - metal (matches final assignment in lammps_interface)
+  if ((z1 == 7 || z2 == 7) && hasMetal) sf = 0.82;  // N - metal (imidazolate / triazolate / pyrazine pillar bonds)
   if (lo == 1 && hi == 8) sf = 0.80;                // O - H
   if (lo == 6 && hi == 8) sf = 0.80;                // C - O
   if (lo == 1 && hi == 7) sf = 0.67;                // N - H
@@ -852,12 +909,53 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
   // Merge top-level options with JSON overrides if present.
   FLCifBuildOptions opts = baseOptions;
   const nlohmann::json& ov = opts.overrides;
+  bool allowAllMetalMetalBonds = false;
   if (ov.is_object() && !ov.empty())
   {
     if (ov.contains("cutoff_A")) opts.cutoffA = ov.at("cutoff_A").get<double>();
     if (ov.contains("shift_potential")) opts.shiftPotential = ov.at("shift_potential").get<bool>();
     if (ov.contains("tail_correction")) opts.tailCorrection = ov.at("tail_correction").get<bool>();
     if (ov.contains("bond_scale_factor")) opts.defaultBondScaleFactor = ov.at("bond_scale_factor").get<double>();
+    if (ov.contains("allow_all_metal_metal_bonds"))
+    {
+      allowAllMetalMetalBonds = ov.at("allow_all_metal_metal_bonds").get<bool>();
+    }
+    if (ov.contains("coulomb_style"))
+    {
+      const std::string cs = ov.at("coulomb_style").get<std::string>();
+      if (caseInSensStringCompare(cs, "none") || caseInSensStringCompare(cs, "off"))
+        opts.coulombStyle = FLCoulombStyle::None;
+      else if (caseInSensStringCompare(cs, "cut") || caseInSensStringCompare(cs, "coul/cut"))
+        opts.coulombStyle = FLCoulombStyle::Cut;
+      else if (caseInSensStringCompare(cs, "dsf") || caseInSensStringCompare(cs, "coul/dsf"))
+        opts.coulombStyle = FLCoulombStyle::Dsf;
+      else if (caseInSensStringCompare(cs, "wolf") || caseInSensStringCompare(cs, "coul/wolf"))
+        opts.coulombStyle = FLCoulombStyle::Wolf;
+      else
+        throw std::invalid_argument(
+            std::format("[FrenkelLadd][CIF]: unknown coulomb_style '{}' (expected none, cut, dsf, or wolf)", cs));
+    }
+    if (ov.contains("coulomb_cutoff_A")) opts.coulombCutoffA = ov.at("coulomb_cutoff_A").get<double>();
+    if (ov.contains("coulomb_alpha")) opts.coulombAlpha = ov.at("coulomb_alpha").get<double>();
+    if (ov.contains("dielectric")) opts.dielectric = ov.at("dielectric").get<double>();
+    auto readTriple = [&](std::string_view key, std::array<double, 3>& dst)
+    {
+      const auto& a = ov.at(std::string(key));
+      if (!a.is_array() || a.size() != 3uz)
+      {
+        throw std::invalid_argument(std::format("[FrenkelLadd][CIF]: '{}' must be a 3-element array", key));
+      }
+      dst = {a[0].get<double>(), a[1].get<double>(), a[2].get<double>()};
+    };
+    if (ov.contains("special_bonds"))
+    {
+      readTriple("special_bonds", opts.specialLJ);
+      opts.specialCoulomb = opts.specialLJ;
+    }
+    if (ov.contains("special_lj")) readTriple("special_lj", opts.specialLJ);
+    if (ov.contains("special_coul")) readTriple("special_coul", opts.specialCoulomb);
+    if (ov.contains("lj_14_scale")) opts.specialLJ[2] = ov.at("lj_14_scale").get<double>();
+    if (ov.contains("coul_14_scale")) opts.specialCoulomb[2] = ov.at("coul_14_scale").get<double>();
     if (ov.contains("mixing_rule"))
     {
       const std::string mixStr = ov.at("mixing_rule").get<std::string>();
@@ -877,9 +975,22 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
       }
     }
   }
-  if (!(opts.cutoffA > 0.0))
+  if (!(opts.cutoffA > 0.0) || !(opts.dielectric > 0.0))
   {
-    throw std::invalid_argument("[FrenkelLadd][CIF]: cutoff_A must be positive");
+    throw std::invalid_argument("[FrenkelLadd][CIF]: cutoff_A and dielectric must be positive");
+  }
+  if ((opts.coulombStyle == FLCoulombStyle::Dsf || opts.coulombStyle == FLCoulombStyle::Wolf) &&
+      !(opts.coulombAlpha > 0.0))
+  {
+    throw std::invalid_argument("[FrenkelLadd][CIF]: coulomb_alpha must be positive for dsf/wolf");
+  }
+  for (std::size_t m = 0; m < 3; ++m)
+  {
+    if (!isFiniteValue(opts.specialLJ[m]) || opts.specialLJ[m] < 0.0 || opts.specialLJ[m] > 1.0 ||
+        !isFiniteValue(opts.specialCoulomb[m]) || opts.specialCoulomb[m] < 0.0 || opts.specialCoulomb[m] > 1.0)
+    {
+      throw std::invalid_argument("[FrenkelLadd][CIF]: special_bonds weights must lie in [0, 1]");
+    }
   }
   if (opts.tailCorrection)
   {
@@ -996,6 +1107,9 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
   const auto colTypeSym = atomLoop->columnIndex("_atom_site_type_symbol");
   const auto colDesc = atomLoop->columnIndex("_atom_site_description");
   const auto colOcc = atomLoop->columnIndex("_atom_site_occupancy");
+  const auto colCharge = atomLoop->columnIndex("_atom_site_charge").has_value()
+                             ? atomLoop->columnIndex("_atom_site_charge")
+                             : atomLoop->columnIndex("_atom_site_partial_charge");
   const auto colFx = atomLoop->columnIndex("_atom_site_fract_x");
   const auto colFy = atomLoop->columnIndex("_atom_site_fract_y");
   const auto colFz = atomLoop->columnIndex("_atom_site_fract_z");
@@ -1060,6 +1174,10 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
       site.fractPos = wrapUnitFractional(cell.toFractional(cart));
     }
 
+    if (colCharge.has_value() && row[*colCharge] != "." && row[*colCharge] != "?")
+    {
+      site.charge = parseCifDouble(row[*colCharge], "_atom_site_charge");
+    }
     if (colDesc.has_value() && row[*colDesc] != "." && row[*colDesc] != "?")
     {
       if (uffDb.contains(row[*colDesc]))
@@ -1345,6 +1463,8 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
                                         j + 1, distA, sourceLabel));
                       }
                       if (isAlkaliAtomicNumber(z1) || isAlkaliAtomicNumber(z2)) continue;
+                      if (!canPerceiveMetalMetalBond(z1, z2, allowAllMetalMetalBonds)) continue;
+                      if (isMetalAtomicNumber(z1) && isMetalAtomicNumber(z2) && distA >= 3.05) continue;
                       const double rCovSum = rCov1 + PredefinedElements::predefinedElements[z2]._covalentRadius;
                       const double sf = covalentBondScaleFactor(z1, z2, opts.defaultBondScaleFactor);
                       if (distA * sf < rCovSum)
@@ -1377,6 +1497,8 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
                             distA, sourceLabel));
           }
           if (isAlkaliAtomicNumber(z1) || isAlkaliAtomicNumber(z2)) continue;
+          if (!canPerceiveMetalMetalBond(z1, z2, allowAllMetalMetalBonds)) continue;
+          if (isMetalAtomicNumber(z1) && isMetalAtomicNumber(z2) && distA >= 3.05) continue;
           const double rCovSum = rCov1 + PredefinedElements::predefinedElements[z2]._covalentRadius;
           const double sf = covalentBondScaleFactor(z1, z2, opts.defaultBondScaleFactor);
           if (distA * sf < rCovSum)
@@ -1787,14 +1909,14 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
         }
         else if (allMetalsOrH)
         {
-          // Bridging mu3-OH (e.g., UiO-66) vs mu-OH
-          bool hasZrOrHf = false;
+          // Bridging mu2-OH (2 metals + 1 H, e.g. MIL-53) -> sp3 framework O_3_f; coordinated water (1 metal + 2 H) ->
+          // O_3. Neither is trigonal planar sp2 O_2, avoiding an unphysical planar improper out-of-plane term.
+          std::size_t nMetalNb = 0uz;
           for (std::size_t eIdx : adjEdges[i])
           {
-            const std::size_t nbZ = sites[otherEndpoint(eIdx, i)].atomicNumber;
-            if (nbZ == 40 || nbZ == 72) hasZrOrHf = true;
+            if (isMetalAtomicNumber(sites[otherEndpoint(eIdx, i)].atomicNumber)) ++nMetalNb;
           }
-          siteTypes[i] = hasZrOrHf ? "O_3_f" : "O_2";
+          siteTypes[i] = (nMetalNb >= 2uz) ? "O_3_f" : "O_3";
         }
         else
         {
@@ -1899,9 +2021,11 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
       if (siteTypes[nb] == "O_3_f") hasMu4Oxo = true;
       if (!edges[eIdx].orderFromCif)
       {
-        if (isMetalAtomicNumber(sites[nb].atomicNumber))
+        const std::size_t nbZ = sites[nb].atomicNumber;
+        if (isMetalAtomicNumber(nbZ))
           edges[eIdx].order = 0.25;
-        else if (sites[nb].atomicNumber == 8)
+        else if (nbZ == 7 || nbZ == 8 || nbZ == 9 || nbZ == 15 || nbZ == 16 || nbZ == 17 || nbZ == 34 || nbZ == 35 ||
+                 nbZ == 53)
           edges[eIdx].order = 0.5;
       }
     }
@@ -1966,12 +2090,14 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
     }
     else if (deg == 6uz)
     {
-      candidates = {prefix + "6f3", prefix + "6+3", prefix + "6+2", prefix + "6+4",
-                    prefix + "6+5", prefix + "6+6", el + "6"};
+      candidates = {prefix + "6f3", prefix + "6+3", prefix + "6+2", prefix + "6+4", prefix + "6+5",
+                    prefix + "6+6", el + "6",       prefix + "4f2", prefix + "4+2", prefix + "4+3"};
     }
     else
     {
-      candidates = {prefix + "8f4", prefix + "6f3", prefix + "6+4", prefix + "6+3", prefix + "6+2", prefix + "3+4"};
+      candidates = {prefix + "8f4", prefix + "6f3", prefix + "6+4", prefix + "6+3", prefix + "6+2",
+                    prefix + "6+5", prefix + "6+6", el + "6",       prefix + "4f2", prefix + "4+2",
+                    prefix + "4+3", prefix + "3f4", prefix + "3+4"};
     }
 
     for (const std::string& cand : candidates)
@@ -2087,6 +2213,12 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
   ff.geometricMixing = opts.geometricMixing;
   ff.shiftPotential = opts.shiftPotential;
   ff.tailCorrection = opts.tailCorrection;
+  ff.coulombStyle = opts.coulombStyle;
+  ff.coulombCutoffA = opts.coulombCutoffA;
+  ff.coulombAlpha = opts.coulombAlpha;
+  ff.dielectric = opts.dielectric;
+  ff.specialLJ = opts.specialLJ;
+  ff.specialCoulomb = opts.specialCoulomb;
 
   const double twoPowMinusOneSixth = std::pow(2.0, -1.0 / 6.0);
   for (std::size_t typeId = 1; typeId <= data.atomTypes; ++typeId)
@@ -2150,6 +2282,68 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
     }
   }
 
+  // Apply optional JSON charge_overrides and optional charge neutralization.
+  std::vector<double> finalCharges(nAtoms, 0.0);
+  for (std::size_t i = 0; i < nAtoms; ++i) finalCharges[i] = sites[i].charge;
+  if (ov.is_object() && ov.contains("charge_overrides") && ov.at("charge_overrides").is_object())
+  {
+    for (const auto& [selector, qJson] : ov.at("charge_overrides").items())
+    {
+      const double qVal = qJson.get<double>();
+      if (!isFiniteValue(qVal))
+      {
+        throw std::invalid_argument("[FrenkelLadd][CIF]: non-finite charge in charge_overrides");
+      }
+      if (selector.starts_with("element:"))
+      {
+        const std::string elTarget = selector.substr(8);
+        for (std::size_t i = 0; i < nAtoms; ++i)
+        {
+          if (sites[i].element == elTarget) finalCharges[i] = qVal;
+        }
+      }
+      else if (selector.starts_with("type:"))
+      {
+        const std::string tTarget = selector.substr(5);
+        for (std::size_t i = 0; i < nAtoms; ++i)
+        {
+          if (typeMatchesPattern(siteTypes[i], tTarget, uffDb)) finalCharges[i] = qVal;
+        }
+      }
+      else
+      {
+        bool matchedLabel = false;
+        for (std::size_t i = 0; i < nAtoms; ++i)
+        {
+          if (sites[i].cifLabel == selector)
+          {
+            finalCharges[i] = qVal;
+            matchedLabel = true;
+          }
+        }
+        if (!matchedLabel)
+        {
+          std::size_t oneBasedId = 0;
+          const auto [ptr, ec] = std::from_chars(selector.data(), selector.data() + selector.size(), oneBasedId);
+          if (ec == std::errc{} && ptr == selector.data() + selector.size() && oneBasedId >= 1uz &&
+              oneBasedId <= nAtoms)
+          {
+            finalCharges[oneBasedId - 1uz] = qVal;
+          }
+        }
+      }
+    }
+  }
+  if (ov.is_object() && ov.value("neutralize_net_charge", false) && nAtoms > 0uz)
+  {
+    double netQ = 0.0;
+    for (double q : finalCharges) netQ += q;
+    const double shiftQ = netQ / static_cast<double>(nAtoms);
+    for (double& q : finalCharges) q -= shiftQ;
+  }
+
+  bool hasAnyCharges = false;
+  double netChargeE = 0.0;
   data.atoms.reserve(nAtoms);
   for (std::size_t i = 0; i < nAtoms; ++i)
   {
@@ -2157,7 +2351,9 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
     atom.id = i + 1uz;
     atom.molecule = moleculeByAtom[i];
     atom.type = typeNameToId.at(siteTypes[i]);
-    atom.charge = 0.0;
+    atom.charge = finalCharges[i];
+    if (atom.charge != 0.0) hasAnyCharges = true;
+    netChargeE += atom.charge;
     atom.position = cell.toCartesian(sites[i].fractPos);
     atom.image = int3(0, 0, 0);
     cell.wrapPositionAndUpdateImage(atom.position, atom.image);
@@ -3024,6 +3220,11 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
                                 {"sigma_A", ff.pairSelf[id].sigmaA}});
   }
 
+  const char* coulName =
+      (ff.coulombStyle == FLCoulombStyle::Dsf)
+          ? "dsf"
+          : (ff.coulombStyle == FLCoulombStyle::Wolf ? "wolf"
+                                                     : (ff.coulombStyle == FLCoulombStyle::Cut ? "cut" : "none"));
   out.summaryJson = {{"source_cif", std::string(sourceLabel)},
                      {"data_block", doc.blockName},
                      {"force_field", opts.forceFieldName},
@@ -3043,6 +3244,11 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
                      {"cutoff_A", ff.cutoffA},
                      {"mixing_rule", ff.geometricMixing ? "geometric" : "lorentz_berthelot"},
                      {"shift_potential", ff.shiftPotential},
+                     {"coulomb_style", coulName},
+                     {"has_partial_charges", hasAnyCharges},
+                     {"net_charge_e", netChargeE},
+                     {"special_lj", ff.specialLJ},
+                     {"special_coul", ff.specialCoulomb},
                      {"r2p_fit_applied", r2pFit != nullptr},
                      {"atom_types", std::move(atomTypesSummary)}};
 

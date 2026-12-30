@@ -35,6 +35,12 @@ struct FLCifBuildOptions
   bool geometricMixing{true};
   bool shiftPotential{true};
   bool tailCorrection{false};
+  FLCoulombStyle coulombStyle{FLCoulombStyle::None};
+  double coulombCutoffA{0.0};
+  double coulombAlpha{0.20};
+  double dielectric{1.0};
+  std::array<double, 3> specialLJ{0.0, 0.0, 1.0};
+  std::array<double, 3> specialCoulomb{0.0, 0.0, 1.0};
   double defaultBondScaleFactor{0.90};
   nlohmann::json overrides{nlohmann::json::object()};
 };

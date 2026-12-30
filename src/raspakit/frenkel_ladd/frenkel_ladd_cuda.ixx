@@ -50,14 +50,14 @@ void setCudaMaxNeighborsCapacity(FLForceFieldEvaluator& evaluator, int maxNeighb
                                                                 double etolRel, double ftolKcalMolA, double dmaxA,
                                                                 std::size_t maxIterations, std::size_t maxEvaluations);
 
-/// Executes fixed-cell Velocity-Verlet + momentum rescale + global CSVR 3D unwrapped per-type MSD sampling completely
-/// resident on the CUDA GPU in FP64 (`--fmad=false`), returning mean MSD [A^2] ordered identically to `sortedTypeIds`.
-[[nodiscard]] std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvaluator& evaluator,
-                                                             std::span<const double3> anchorUnwrappedBySlot,
-                                                             std::span<const std::size_t> sortedTypeIds,
-                                                             std::size_t equilibrationSteps, std::size_t averagingSteps,
-                                                             std::size_t sampleIntervalSteps, double temperatureK,
-                                                             double tauThermostatFs, double dtFs, std::uint64_t seed);
+/// Executes fixed-cell 3D unwrapped per-type MSD sampling (with GlobalCSVR or ProjectedLangevin BAOAB thermostat)
+/// completely resident on the CUDA GPU in FP64 (`--fmad=false`), returning mean MSD [A^2] ordered identically to
+/// `sortedTypeIds`.
+[[nodiscard]] std::vector<double> runFixedCellMSDGpuResident(
+    FLState& state, FLForceFieldEvaluator& evaluator, std::span<const double3> anchorUnwrappedBySlot,
+    std::span<const std::size_t> sortedTypeIds, std::size_t equilibrationSteps, std::size_t averagingSteps,
+    std::size_t sampleIntervalSteps, double temperatureK, double tauThermostatFs, double dtFs, std::uint64_t seed,
+    FLThermostatKind thermostat = FLThermostatKind::GlobalCSVR);
 
 struct FLGpuNphStepSample
 {
@@ -72,11 +72,12 @@ struct FLGpuNphStepSample
   double yz{0.0};
 };
 
-/// Executes restricted lower-triangular triclinic MTK NPH + global CSVR cell equilibration and averaging completely
-/// resident on the CUDA GPU in FP64 (`--fmad=false`), returning per-step thermodynamic/cell samples for the averaging
-/// window `(equilibrationSteps + 1 .. equilibrationSteps + averagingSteps)`.
+/// Executes restricted lower-triangular MTK NPH (Triclinic, Anisotropic, or Isotropic) + global CSVR cell
+/// equilibration and averaging completely resident on the CUDA GPU in FP64 (`--fmad=false`), returning per-step
+/// thermodynamic/cell samples for the averaging window `(equilibrationSteps + 1 .. equilibrationSteps +
+/// averagingSteps)`.
 [[nodiscard]] std::vector<FLGpuNphStepSample> runTriclinicNPHGpuResident(
     FLState& state, FLForceFieldEvaluator& evaluator, std::size_t equilibrationSteps, std::size_t averagingSteps,
     double temperatureK, double externalPressureAtm, double tauThermostatFs, double tauBarostatFs, double dtFs,
-    std::uint64_t seed);
+    std::uint64_t seed, FLBarostatMode barostatMode = FLBarostatMode::Triclinic);
 }  // namespace FrenkelLadd

@@ -91,6 +91,14 @@ enum class FLOptimizerKind : std::uint8_t
   LBFGS = 1
 };
 
+enum class FLBarostatMode : std::uint8_t
+{
+  Triclinic = 0,
+  Anisotropic = 1,
+  Isotropic = 2,
+  FixedCell = 3
+};
+
 inline constexpr std::string_view kBaselineCsvrModelId = "R2-P-v1-cp01";
 inline constexpr std::string_view kProjectedLangevinModelId = "R2-P-v1-langevin-comproj";
 
@@ -139,6 +147,7 @@ struct FLMinimizationSummary
 struct FLSwitchingSettings
 {
   double temperatureK{300.0};
+  double externalPressureAtm{0.0};
   double dtFs{1.0};
   double tauThermostatFs{100.0};
   std::size_t endpointEquilibrationSteps{30000};

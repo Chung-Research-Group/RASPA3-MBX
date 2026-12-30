@@ -112,6 +112,15 @@ struct GPULJPairPrecomp {
   double offset;
 };
 
+struct GPUSpecialPairTerm {
+  int s0;
+  int s1;
+  int shift1From0;
+  int pad;
+  double scaleLJ;
+  double scaleCoul;
+};
+
 struct GPUExcludedTarget {
   unsigned int slotB;
   int ox;
@@ -343,7 +352,7 @@ __global__ void kPackAtomsAndZeroScalars(int nAtoms, const double* rx, const dou
   if (idx < nAtoms) {
     dStorePackedAtom(atomsPacked, idx, rx[idx], ry[idx], rz[idx], (int)types[idx]);
   }
-  if (idx < 5) {
+  if (idx < 6) {
     energyTerms[idx] = 0.0;
   }
   if (idx < 9) {
@@ -735,6 +744,8 @@ __global__ void __launch_bounds__(128) kEvalNonbondedLJWarp4(
     int nAtoms, int stride, int maxNeighbors, double rcSq, const double* cell,
     const GPUAtomCoordType* atomsPacked, const GPULJPairPrecomp* ljTable,
     const int* neighCounts, const unsigned int* neighSlots, const int* neighShifts,
+    int coulStyle, double coulRcSq, double qqrd2eEff, double coulAlpha, double twoAlphaInvSqrtPi,
+    double coulShiftA, double coulShiftB, double selfCoulEnergy, const double* charges,
     int computeEnergy, int computeVirial,
     double* fx, double* fy, double* fz,
     double* energyTerms, double* virial9, int* errorCode) {
@@ -761,15 +772,18 @@ __global__ void __launch_bounds__(128) kEvalNonbondedLJWarp4(
   const size_t rowStride4 = 4 * nAtomsPad8;
   const bool canBitPack = (nAtoms < (1 << 24));
   const int zeroShiftPacked = dPackShift(0, 0, 0);
+  const double maxPairRcSq = (coulStyle != 0 && coulRcSq > rcSq) ? coulRcSq : rcSq;
 
   double fxi = 0.0, fyi = 0.0, fzi = 0.0;
   double eHalf = 0.0;
+  double eCoulHalf = 0.0;
   double vxx = 0.0, vyy = 0.0, vzz = 0.0, vxy = 0.0, vxz = 0.0, vyz = 0.0;
 
   if (atomI < nAtoms) {
     double xi, yi, zi;
     int typeI;
     dLoadPackedAtom(atomsPacked, atomI, xi, yi, zi, typeI);
+    const double qi = (coulStyle != 0) ? charges[atomI] : 0.0;
     const GPULJPairPrecomp* rowLJ = useSharedLJ ? &sLJ[typeI * stride] : &ljTable[typeI * stride];
     const int rawCnt = neighCounts[atomI];
     const int cnt = (rawCnt <= maxNeighbors) ? rawCnt : maxNeighbors;
@@ -818,19 +832,47 @@ __global__ void __launch_bounds__(128) kEvalNonbondedLJWarp4(
       }
 
       const double rSq = dx * dx + dy * dy + dz * dz;
-      if (rSq < rcSq) {
+      if (rSq < maxPairRcSq) {
         if (!(rSq > 1.0e-16)) {
           atomicExch(errorCode, 3);
         } else {
-          const GPULJPairPrecomp p = rowLJ[typeJ];
-          if (p.lj3 != 0.0) {
-            const double r2inv = 1.0 / rSq;
-            const double r6inv = r2inv * r2inv * r2inv;
-            if (computeEnergy) {
-              const double pairE = r6inv * (p.lj3 * r6inv - p.lj4) - p.offset;
-              eHalf += 0.5 * pairE;
+          const double r2inv = 1.0 / rSq;
+          double fpair = 0.0;
+          if (rSq < rcSq) {
+            const GPULJPairPrecomp p = rowLJ[typeJ];
+            if (p.lj3 != 0.0) {
+              const double r6inv = r2inv * r2inv * r2inv;
+              if (computeEnergy) {
+                const double pairE = r6inv * (p.lj3 * r6inv - p.lj4) - p.offset;
+                eHalf += 0.5 * pairE;
+              }
+              fpair += r2inv * r6inv * (p.lj1 * r6inv - p.lj2);
             }
-            const double fpair = r2inv * r6inv * (p.lj1 * r6inv - p.lj2);
+          }
+          if (coulStyle != 0 && rSq < coulRcSq) {
+            const double qq = qi * charges[slotJ];
+            if (qq != 0.0) {
+              const double r = sqrt(rSq);
+              const double rinv = 1.0 / r;
+              const double cqq = qqrd2eEff * qq;
+              if (coulStyle == 1) {
+                if (computeEnergy) {
+                  eCoulHalf += 0.5 * cqq * (rinv - coulShiftB);
+                }
+                fpair += cqq * rinv * r2inv;
+              } else {
+                const double ar = coulAlpha * r;
+                const double erfcVal = erfc(ar);
+                const double expVal = exp(-ar * ar);
+                if (computeEnergy) {
+                  eCoulHalf += 0.5 * cqq * (erfcVal * rinv - coulShiftB + coulShiftA * r);
+                }
+                const double fScalar = cqq * (erfcVal * r2inv + twoAlphaInvSqrtPi * expVal * rinv - coulShiftA);
+                fpair += fScalar * rinv;
+              }
+            }
+          }
+          if (fpair != 0.0) {
             const double gx = fpair * dx;
             const double gy = fpair * dy;
             const double gz = fpair * dz;
@@ -873,6 +915,16 @@ __global__ void __launch_bounds__(128) kEvalNonbondedLJWarp4(
     if (threadIdx.x == 0 && eBlk != 0.0) {
       atomicAdd(&energyTerms[4], eBlk);
     }
+    if (coulStyle != 0) {
+      const double ecBlk = dBlockReduceSum128ToTid0(eCoulHalf, sWarp4);
+      if (threadIdx.x == 0) {
+        const double addSelf = (blockIdx.x == 0) ? selfCoulEnergy : 0.0;
+        const double totC = ecBlk + addSelf;
+        if (totC != 0.0) {
+          atomicAdd(&energyTerms[5], totC);
+        }
+      }
+    }
   }
   if (computeVirial) {
     const double bxx = dBlockReduceSum128ToTid0(vxx, sWarp4);
@@ -897,7 +949,12 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
     int nAngles, int bEndAngles, const GPUAngleTerm* angles, const GPUAngleCoeff* angleCoeffs,
     int nDihedrals, int bEndDiheds, const GPUDihedralTerm* dihedrals, const GPUDihedralCoeff* dihedralCoeffs,
     int nImpGroups, int bEndImpGroups, const GPUImproperGroup* impGroups,
-    int nFallbackImp, const GPUFallbackImproper* fallbackImpropers, const GPUImproperCoeff* improperCoeffs,
+    int nFallbackImp, int bEndFallbackImp, const GPUFallbackImproper* fallbackImpropers,
+    const GPUImproperCoeff* improperCoeffs,
+    int nSpecialPairs, const GPUSpecialPairTerm* specialPairs,
+    int ljStride, double ljRcSq, const unsigned short* types, const GPULJPairPrecomp* ljTable,
+    int coulStyle, double coulRcSq, double qqrd2eEff, double coulAlpha, double twoAlphaInvSqrtPi,
+    double coulShiftA, double coulShiftB, const double* charges,
     const double* cell, const double* rx, const double* ry, const double* rz,
     int computeEnergy, int computeVirial,
     double* fx, double* fy, double* fz,
@@ -911,6 +968,7 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
 
   const int bIdx = (int)blockIdx.x;
   double eLocal = 0.0;
+  double eCoulSpecialLocal = 0.0;
   double vLoc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   int energySlot = 0;
 
@@ -1208,7 +1266,7 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
         }
       }
     }
-  } else {
+  } else if (bIdx < bEndFallbackImp) {
     energySlot = 3;
     const int idx = (bIdx - bEndImpGroups) * 128 + (int)threadIdx.x;
     if (idx < nFallbackImp) {
@@ -1295,12 +1353,83 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
         }
       }
     }
+  } else {
+    energySlot = 4;
+    const int idx = (bIdx - bEndFallbackImp) * 128 + (int)threadIdx.x;
+    if (idx < nSpecialPairs) {
+      const GPUSpecialPairTerm sp = specialPairs[idx];
+      double sx, sy, sz;
+      dDecodeBondedShift(sp.shift1From0, cell, sShiftX, sShiftY, sShiftZ, sx, sy, sz);
+      const double dx = (rx[sp.s1] - rx[sp.s0]) + sx;
+      const double dy = (ry[sp.s1] - ry[sp.s0]) + sy;
+      const double dz = (rz[sp.s1] - rz[sp.s0]) + sz;
+      const double rSq = dx * dx + dy * dy + dz * dz;
+      if (!(rSq > 1.0e-16)) {
+        atomicExch(errorCode, 3);
+      } else {
+        const double r2inv = 1.0 / rSq;
+        double fpair = 0.0;
+        if (sp.scaleLJ != 0.0 && rSq < ljRcSq) {
+          const GPULJPairPrecomp p = ljTable[(int)types[sp.s0] * ljStride + (int)types[sp.s1]];
+          if (p.lj3 != 0.0) {
+            const double r6inv = r2inv * r2inv * r2inv;
+            if (computeEnergy) {
+              eLocal = sp.scaleLJ * (r6inv * (p.lj3 * r6inv - p.lj4) - p.offset);
+            }
+            fpair += sp.scaleLJ * r2inv * r6inv * (p.lj1 * r6inv - p.lj2);
+          }
+        }
+        if (coulStyle != 0 && rSq < coulRcSq) {
+          const double qq = charges[sp.s0] * charges[sp.s1];
+          if (qq != 0.0) {
+            const double r = sqrt(rSq);
+            const double rinv = 1.0 / r;
+            const double cqq = qqrd2eEff * qq;
+            if (coulStyle == 1) {
+              if (sp.scaleCoul != 0.0) {
+                if (computeEnergy) {
+                  eCoulSpecialLocal = sp.scaleCoul * cqq * (rinv - coulShiftB);
+                }
+                fpair += sp.scaleCoul * cqq * rinv * r2inv;
+              }
+            } else {
+              const double ar = coulAlpha * r;
+              const double erfcVal = erfc(ar);
+              const double expVal = exp(-ar * ar);
+              const double exclOneMinusW = 1.0 - sp.scaleCoul;
+              if (computeEnergy) {
+                eCoulSpecialLocal = cqq * ((erfcVal - exclOneMinusW) * rinv - coulShiftB + coulShiftA * r);
+              }
+              const double fScalar =
+                  cqq * ((erfcVal - exclOneMinusW) * r2inv + twoAlphaInvSqrtPi * expVal * rinv - coulShiftA);
+              fpair += fScalar * rinv;
+            }
+          }
+        }
+        if (fpair != 0.0) {
+          const double gx = fpair * dx;
+          const double gy = fpair * dy;
+          const double gz = fpair * dz;
+          dAddAtomForce(fx, fy, fz, sp.s0, -gx, -gy, -gz);
+          dAddAtomForce(fx, fy, fz, sp.s1, gx, gy, gz);
+          if (computeVirial) {
+            dAccumVirialLocal(vLoc, dx, dy, dz, -gx, -gy, -gz);
+          }
+        }
+      }
+    }
   }
 
   if (computeEnergy) {
     const double eBlk = dBlockReduceSum128ToTid0(eLocal, sWarp4);
     if (threadIdx.x == 0 && eBlk != 0.0) {
       atomicAdd(&energyTerms[energySlot], eBlk);
+    }
+    if (bIdx >= bEndFallbackImp && coulStyle != 0) {
+      const double ecBlk = dBlockReduceSum128ToTid0(eCoulSpecialLocal, sWarp4);
+      if (threadIdx.x == 0 && ecBlk != 0.0) {
+        atomicAdd(&energyTerms[5], ecBlk);
+      }
     }
   }
   if (computeVirial) {
@@ -1329,7 +1458,7 @@ __global__ void kVerletHalfKickDriftWrapAndSkin(
     const double* pruneRx, const double* pruneRy, const double* pruneRz,
     int* needsRebuild, int* needsPrune) {
   const int slot = blockIdx.x * blockDim.x + threadIdx.x;
-  if (slot < 5) {
+  if (slot < 6) {
     energyTerms[slot] = 0.0;
   }
   if (slot >= nAtoms) return;
@@ -1707,7 +1836,8 @@ __global__ void __launch_bounds__(128) kSwitchingCsvrStage3(
       resFy += postPartials2[7 * b + 1];
       resFz += postPartials2[7 * b + 2];
     }
-    const double uReal = energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4];
+    const double uReal =
+        energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4] + energyTerms[5];
     GPUStepRecord rec;
     rec.uReal = uReal;
     rec.uEC = totUEC;
@@ -1879,7 +2009,7 @@ __global__ void __launch_bounds__(128) kLangevinBaoabProjectAndWrap(
   __syncthreads();
 
   const int slot = blockIdx.x * 128 + threadIdx.x;
-  if (slot < 5) {
+  if (slot < 6) {
     energyTerms[slot] = 0.0;
   }
   if (slot >= nAtoms) return;
@@ -1996,7 +2126,8 @@ __global__ void __launch_bounds__(128) kLangevinPostStage3(
       resFy += postPartials2[7 * b + 1];
       resFz += postPartials2[7 * b + 2];
     }
-    const double uReal = energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4];
+    const double uReal =
+        energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4] + energyTerms[5];
     GPUStepRecord rec;
     rec.uReal = uReal;
     rec.uEC = totUEC;
@@ -2092,7 +2223,8 @@ __global__ void kFireInitControl(int numBlocks, double ftolKcalMolA,
                                  const double* energyTerms, const double* firePartials1,
                                  GPUFireControl* ctrl, GPUFireControl* nextCtrl) {
   if (blockIdx.x == 0 && threadIdx.x == 0) {
-    const double pe0 = energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4];
+    const double pe0 =
+        energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4] + energyTerms[5];
     double maxF2 = 0.0;
     for (int b = 0; b < numBlocks; ++b) {
       maxF2 = fmax(maxF2, firePartials1[4 * b + 3]);
@@ -2148,7 +2280,8 @@ __global__ void __launch_bounds__(128) kFireControlAndVelStage2(
       f2 += firePartials1[4 * b + 2];
       maxF2 = fmax(maxF2, firePartials1[4 * b + 3]);
     }
-    const double curPE = energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4];
+    const double curPE =
+        energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4] + energyTerms[5];
     const double maxF = sqrt(maxF2);
     GPUFireControl nc = c;
     nc.finalPE = curPE;
@@ -2261,7 +2394,7 @@ __global__ void __launch_bounds__(128) kFireStepWrapAndSkinStage3(
     const double* pruneRx, const double* pruneRy, const double* pruneRz,
     int* needsRebuild, int* needsPrune) {
   const int slot = blockIdx.x * 128 + threadIdx.x;
-  if (slot < 5) {
+  if (slot < 6) {
     energyTerms[slot] = 0.0;
   }
   if (*errorCode != 0 || nextCtrl->converged != 0) return;
@@ -2427,7 +2560,7 @@ __global__ void __launch_bounds__(128) kNphStage1KineticReduce(
 }
 
 __global__ void __launch_bounds__(128) kNphStage1bPropagateAndWrap(
-    int nAtoms, int numBlocks, int useDualList, int maxShiftBound,
+    int nAtoms, int numBlocks, int useDualList, int maxShiftBound, int baroMode,
     double dtFs, double halfDtFs, double halfDtAccel,
     double nuReal, double barostatMassW, double pExtKcalA3,
     double fixedX, double fixedY, double fixedZ,
@@ -2473,16 +2606,27 @@ __global__ void __launch_bounds__(128) kNphStage1bPropagateAndWrap(
     const double mtkMeasure = (2.0 * traceKE) / nuReal;
     const double volOld = sOldCell[3] * sOldCell[4] * sOldCell[5];
     const double pv = pExtKcalA3 * volOld;
-    const double baroF1[6] = {
+    double baroF1[6] = {
         (virial9[0] + kxx - pv) + mtkMeasure,
         (virial9[4] + kyy - pv) + mtkMeasure,
         (virial9[8] + kzz - pv) + mtkMeasure,
         0.5 * (virial9[1] + virial9[3]) + kxy,
         0.5 * (virial9[2] + virial9[6]) + kxz,
         0.5 * (virial9[5] + virial9[7]) + kyz};
+    if (baroMode == 2) {
+      const double fIso = (baroF1[0] + baroF1[1] + baroF1[2]) / 3.0;
+      baroF1[0] = fIso; baroF1[1] = fIso; baroF1[2] = fIso;
+      baroF1[3] = 0.0; baroF1[4] = 0.0; baroF1[5] = 0.0;
+    } else if (baroMode == 1) {
+      baroF1[3] = 0.0; baroF1[4] = 0.0; baroF1[5] = 0.0;
+    }
     const double etaStep = halfDtFs / barostatMassW;
     for (int k = 0; k < 6; ++k) {
-      sMidEta[k] = eta[k] + etaStep * baroF1[k];
+      sMidEta[k] = (baroMode >= 1 && k >= 3) ? 0.0 : (eta[k] + etaStep * baroF1[k]);
+    }
+    if (baroMode == 2) {
+      const double eIso = (sMidEta[0] + sMidEta[1] + sMidEta[2]) / 3.0;
+      sMidEta[0] = eIso; sMidEta[1] = eIso; sMidEta[2] = eIso;
     }
 
     const double expX = exp(dtFs * sMidEta[0]);
@@ -2494,9 +2638,16 @@ __global__ void __launch_bounds__(128) kNphStage1bPropagateAndWrap(
     sNewCell[3] = sOldCell[3] * expX;
     sNewCell[4] = sOldCell[4] * expY;
     sNewCell[5] = sOldCell[5] * expZ;
-    sNewCell[6] = sOldCell[6] * expX + dtFs * sOldCell[4] * sMidEta[3];
-    sNewCell[7] = sOldCell[7] * expX + dtFs * (sOldCell[8] * sMidEta[3] + sOldCell[5] * sMidEta[4]);
-    sNewCell[8] = sOldCell[8] * expY + dtFs * sOldCell[5] * sMidEta[5];
+    if (baroMode == 0) {
+      sNewCell[6] = sOldCell[6] * expX + dtFs * sOldCell[4] * sMidEta[3];
+      sNewCell[7] = sOldCell[7] * expX + dtFs * (sOldCell[8] * sMidEta[3] + sOldCell[5] * sMidEta[4]);
+      sNewCell[8] = sOldCell[8] * expY + dtFs * sOldCell[5] * sMidEta[5];
+    } else {
+      // Scale row vectors (a, b, c) along their own directions so lattice angles alpha, beta, gamma stay exact
+      sNewCell[6] = sOldCell[6] * expY;
+      sNewCell[7] = sOldCell[7] * expZ;
+      sNewCell[8] = sOldCell[8] * expZ;
+    }
 
     if (blockIdx.x == 0) {
       for (int k = 0; k < 9; ++k) nextCell[k] = sNewCell[k];
@@ -2550,7 +2701,7 @@ __global__ void __launch_bounds__(128) kNphStage1bPropagateAndWrap(
   __syncthreads();
 
   const int slot = blockIdx.x * 128 + threadIdx.x;
-  if (slot < 5) energyTerms[slot] = 0.0;
+  if (slot < 6) energyTerms[slot] = 0.0;
   if (slot >= nAtoms) return;
 
   const double traceEta = (sMidEta[0] + sMidEta[1] + sMidEta[2]) / nuReal;
@@ -2728,7 +2879,7 @@ __global__ void __launch_bounds__(128) kNphStage2HalfKickAndReduce(
 }
 
 __global__ void __launch_bounds__(128) kNphStage3Baro2AndRemoveVcm(
-    int nAtoms, int numBlocks, double halfDtFs, double nuReal, double barostatMassW,
+    int nAtoms, int numBlocks, int baroMode, double halfDtFs, double nuReal, double barostatMassW,
     double pExtKcalA3, double totalMassU,
     const double* cell, const double* eta, double* nextEta,
     const double* virial9, const double* nphPartials9,
@@ -2753,16 +2904,27 @@ __global__ void __launch_bounds__(128) kNphStage3Baro2AndRemoveVcm(
       const double mtkMeasure = (2.0 * traceKE) / nuReal;
       const double vol = cell[3] * cell[4] * cell[5];
       const double pv = pExtKcalA3 * vol;
-      const double baroF2[6] = {
+      double baroF2[6] = {
           (virial9[0] + sum[0] - pv) + mtkMeasure,
           (virial9[4] + sum[1] - pv) + mtkMeasure,
           (virial9[8] + sum[2] - pv) + mtkMeasure,
           0.5 * (virial9[1] + virial9[3]) + sum[3],
           0.5 * (virial9[2] + virial9[6]) + sum[4],
           0.5 * (virial9[5] + virial9[7]) + sum[5]};
+      if (baroMode == 2) {
+        const double fIso = (baroF2[0] + baroF2[1] + baroF2[2]) / 3.0;
+        baroF2[0] = fIso; baroF2[1] = fIso; baroF2[2] = fIso;
+        baroF2[3] = 0.0; baroF2[4] = 0.0; baroF2[5] = 0.0;
+      } else if (baroMode == 1) {
+        baroF2[3] = 0.0; baroF2[4] = 0.0; baroF2[5] = 0.0;
+      }
       const double etaStep = halfDtFs / barostatMassW;
       for (int k = 0; k < 6; ++k) {
-        nextEta[k] = eta[k] + etaStep * baroF2[k];
+        nextEta[k] = (baroMode >= 1 && k >= 3) ? 0.0 : (eta[k] + etaStep * baroF2[k]);
+      }
+      if (baroMode == 2) {
+        const double eIso = (nextEta[0] + nextEta[1] + nextEta[2]) / 3.0;
+        nextEta[0] = eIso; nextEta[1] = eIso; nextEta[2] = eIso;
       }
       *latchedStep = stepInputs[*stepCursor];
     }
@@ -2835,7 +2997,8 @@ __global__ void __launch_bounds__(128) kNphStage4CsvrAndSample(
     for (int k = 0; k < 6; ++k) eta[k] = nextEta[k];
     if (in.sampleRecordIdx >= 0 && samples != nullptr) {
       GPUNphStepSample smp;
-      smp.peKcalMol = energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4];
+      smp.peKcalMol =
+          energyTerms[0] + energyTerms[1] + energyTerms[2] + energyTerms[3] + energyTerms[4] + energyTerms[5];
       smp.tempK = (2.0 * sKeFinal) / (nuReal * boltz);
       smp.lx = cell[3];
       smp.ly = cell[4];

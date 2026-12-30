@@ -751,7 +751,7 @@ double readVolumeFile(const std::filesystem::path& path)
 PairAnalysisResult analyzePairStreams(std::istream& forwardStream, std::istream& backwardStream,
                                       std::span<const EinsteinTypeEntry> types, double volumeA3, double temperatureK,
                                       std::size_t nrep, std::optional<std::size_t> expectedSwitchSteps,
-                                      std::optional<std::size_t> inputNodeCount)
+                                      std::optional<std::size_t> inputNodeCount, double externalPressureAtm)
 {
   const EinsteinReferenceResult ec = computeEinsteinReference(types, volumeA3, temperatureK, nrep);
   const SwitchingPathIntegral forwardIntegral =
@@ -774,6 +774,7 @@ PairAnalysisResult analyzePairStreams(std::istream& forwardStream, std::istream&
   result.omegaRadPerSec = ec.omegaRadPerSec;
   result.endpointTargetKcalMol = ec.endpointTargetKcalMol;
   result.temperatureK = temperatureK;
+  result.externalPressureAtm = externalPressureAtm;
   result.volumeA3 = volumeA3;
   result.fECTotalKcalMol = ec.fECTotalKcalMol;
   result.fCOMTotalKcalMol = ec.fCOMTotalKcalMol;
@@ -785,6 +786,8 @@ PairAnalysisResult analyzePairStreams(std::istream& forwardStream, std::istream&
   result.fRawKJMolAtom = fRawTotalKcalMol * Constants::SI::kcalToKJ * invN;
   result.fCOMKJMolAtom = ec.fCOMTotalKcalMol * Constants::SI::kcalToKJ * invN;
   result.fCorrectedKJMolAtom = fCellTotalKcalMol * Constants::SI::kcalToKJ * invN;
+  result.pvKJMolAtom = (externalPressureAtm * volumeA3 * Constants::SI::atmA3ToKJMol) * invN;
+  result.gCorrectedKJMolAtom = result.fCorrectedKJMolAtom + result.pvKJMolAtom;
   result.absDissipationKJMolAtom = std::abs(dissipationKcalMol) * Constants::SI::kcalToKJ * invN;
   if (inputNodeCount.has_value() && *inputNodeCount > 0)
   {
@@ -809,6 +812,7 @@ PairAnalysisResult analyzePairDirectory(const std::filesystem::path& pairDirecto
   const std::filesystem::path backwardPath = pairDirectory / "backward.dat";
 
   double temperatureK = overrideTemperatureK.value_or(300.0);
+  double externalPressureAtm = 0.0;
   std::size_t nrep = overrideNrep.value_or(0);
   std::optional<std::size_t> expectedSwitchSteps{};
   std::optional<std::size_t> expectedEqSteps{};
@@ -835,6 +839,10 @@ PairAnalysisResult analyzePairDirectory(const std::filesystem::path& pairDirecto
       if (!overrideTemperatureK.has_value() && cfg.contains("temperature_K"))
       {
         temperatureK = cfg.at("temperature_K").get<double>();
+      }
+      if (cfg.contains("external_pressure_atm") && cfg["external_pressure_atm"].is_number())
+      {
+        externalPressureAtm = cfg.at("external_pressure_atm").get<double>();
       }
       if (cfg.contains("seed") && cfg["seed"].is_number_integer())
       {
@@ -941,8 +949,8 @@ PairAnalysisResult analyzePairDirectory(const std::filesystem::path& pairDirecto
     throw std::runtime_error(std::format("[FrenkelLadd]: cannot open '{}'", backwardPath.string()));
   }
 
-  PairAnalysisResult result =
-      analyzePairStreams(forwardStream, backwardStream, types, volumeA3, temperatureK, nrep, expectedSwitchSteps);
+  PairAnalysisResult result = analyzePairStreams(forwardStream, backwardStream, types, volumeA3, temperatureK, nrep,
+                                                 expectedSwitchSteps, std::nullopt, externalPressureAtm);
   if (strictConditions && expectedAtoms.has_value() && result.totalAtoms != *expectedAtoms)
   {
     throw std::invalid_argument("[FrenkelLadd]: total atom count in force_k.dat does not match conditions.json");
@@ -1068,56 +1076,83 @@ MultiPairSummary summarizeIndependentPairs(std::span<const PairAnalysisResult> p
   summary.validatedF = false;
 
   ExactAccumulator sumAcc{};
+  ExactAccumulator sumGAcc{};
+  ExactAccumulator sumQAcc{};
+  double maxQ = 0.0;
   for (const PairAnalysisResult& pair : pairs)
   {
+    const double gVal = (pair.gCorrectedKJMolAtom != 0.0 || pair.externalPressureAtm != 0.0) ? pair.gCorrectedKJMolAtom
+                                                                                             : pair.fCorrectedKJMolAtom;
     summary.pairValuesKJMolAtom.push_back(pair.fCorrectedKJMolAtom);
+    summary.pairGValuesKJMolAtom.push_back(gVal);
+    summary.pairAbsDissipationKJMolAtom.push_back(pair.absDissipationKJMolAtom);
+    if (pair.seed.has_value()) summary.pairSeeds.push_back(*pair.seed);
     sumAcc.add(pair.fCorrectedKJMolAtom);
+    sumGAcc.add(gVal);
+    sumQAcc.add(pair.absDissipationKJMolAtom);
+    maxQ = std::max(maxQ, pair.absDissipationKJMolAtom);
   }
-  const double mean = sumAcc.total() / static_cast<double>(pairs.size());
+  const double invCount = 1.0 / static_cast<double>(pairs.size());
+  const double mean = sumAcc.total() * invCount;
+  const double meanG = sumGAcc.total() * invCount;
   summary.meanFCorrectedKJMolAtom = mean;
+  summary.meanGCorrectedKJMolAtom = meanG;
+  summary.meanAbsDissipationKJMolAtom = sumQAcc.total() * invCount;
+  summary.maxAbsDissipationKJMolAtom = maxQ;
 
   if (pairs.size() >= 2)
   {
     ExactAccumulator varAcc{};
-    for (double val : summary.pairValuesKJMolAtom)
+    ExactAccumulator varGAcc{};
+    for (std::size_t i = 0; i < pairs.size(); ++i)
     {
-      const double diff = val - mean;
+      const double diff = summary.pairValuesKJMolAtom[i] - mean;
+      const double diffG = summary.pairGValuesKJMolAtom[i] - meanG;
       varAcc.add(diff * diff);
+      varGAcc.add(diffG * diffG);
     }
     const double sampleVar = varAcc.total() / static_cast<double>(pairs.size() - 1);
-    summary.standardErrorKJMolAtom = std::sqrt(sampleVar / static_cast<double>(pairs.size()));
+    const double sampleVarG = varGAcc.total() / static_cast<double>(pairs.size() - 1);
+    summary.standardErrorKJMolAtom = std::sqrt(sampleVar * invCount);
+    summary.standardErrorGKJMolAtom = std::sqrt(sampleVarG * invCount);
   }
   return summary;
 }
 
 nlohmann::json PairAnalysisResult::toJson() const
 {
-  nlohmann::json out = {{"N_atoms", this->totalAtoms},
-                        {"nrep", this->nrep},
-                        {"M_u", this->totalMassU},
-                        {"S_A2_mol_kcal", this->massWeightedComplianceA2MolPerKcal},
-                        {"minimum_spring_kcal_mol_A2", this->minimumSpringKcalMolA2},
-                        {"omega_rad_s", this->omegaRadPerSec},
-                        {"endpoint_target_kcal_mol", this->endpointTargetKcalMol},
-                        {"T_K", this->temperatureK},
-                        {"V_A3", this->volumeA3},
-                        {"F_EC_total_kcal_mol", this->fECTotalKcalMol},
-                        {"F_COM_total_kcal_mol", this->fCOMTotalKcalMol},
-                        {"I_forward_total_kcal_mol", this->iForwardTotalKcalMol},
-                        {"I_reverse_total_kcal_mol", this->iReverseTotalKcalMol},
-                        {"W_real_minus_EC_total_kcal_mol", this->wRealMinusECTotalKcalMol},
-                        {"Q_signed_total_kcal_mol", this->qSignedTotalKcalMol},
-                        {"F_raw_kcal_mol_atom", this->fRawKcalMolAtom},
-                        {"F_raw_kJ_mol_atom", this->fRawKJMolAtom},
-                        {"F_COM_kJ_mol_atom", this->fCOMKJMolAtom},
-                        {"F_COM_corrected_kJ_mol_atom", this->fCorrectedKJMolAtom},
-                        {"abs_dissipation_kJ_mol_atom", this->absDissipationKJMolAtom},
-                        {"switch_samples_forward", this->switchSamplesForward},
-                        {"switch_samples_reverse", this->switchSamplesReverse},
-                        {"status", this->status},
-                        {"validated_F", this->validatedF},
-                        {"normalization", "kJ per mol of framework atoms"},
-                        {"input_sha256", this->inputSha256}};
+  nlohmann::json out = {
+      {"N_atoms", this->totalAtoms},
+      {"nrep", this->nrep},
+      {"M_u", this->totalMassU},
+      {"S_A2_mol_kcal", this->massWeightedComplianceA2MolPerKcal},
+      {"minimum_spring_kcal_mol_A2", this->minimumSpringKcalMolA2},
+      {"omega_rad_s", this->omegaRadPerSec},
+      {"endpoint_target_kcal_mol", this->endpointTargetKcalMol},
+      {"T_K", this->temperatureK},
+      {"P_ext_atm", this->externalPressureAtm},
+      {"V_A3", this->volumeA3},
+      {"F_EC_total_kcal_mol", this->fECTotalKcalMol},
+      {"F_COM_total_kcal_mol", this->fCOMTotalKcalMol},
+      {"I_forward_total_kcal_mol", this->iForwardTotalKcalMol},
+      {"I_reverse_total_kcal_mol", this->iReverseTotalKcalMol},
+      {"W_real_minus_EC_total_kcal_mol", this->wRealMinusECTotalKcalMol},
+      {"Q_signed_total_kcal_mol", this->qSignedTotalKcalMol},
+      {"F_raw_kcal_mol_atom", this->fRawKcalMolAtom},
+      {"F_raw_kJ_mol_atom", this->fRawKJMolAtom},
+      {"F_COM_kJ_mol_atom", this->fCOMKJMolAtom},
+      {"F_COM_corrected_kJ_mol_atom", this->fCorrectedKJMolAtom},
+      {"PV_kJ_mol_atom", this->pvKJMolAtom},
+      {"G_COM_corrected_kJ_mol_atom", (this->gCorrectedKJMolAtom != 0.0 || this->externalPressureAtm != 0.0)
+                                          ? this->gCorrectedKJMolAtom
+                                          : this->fCorrectedKJMolAtom},
+      {"abs_dissipation_kJ_mol_atom", this->absDissipationKJMolAtom},
+      {"switch_samples_forward", this->switchSamplesForward},
+      {"switch_samples_reverse", this->switchSamplesReverse},
+      {"status", this->status},
+      {"validated_F", this->validatedF},
+      {"normalization", "kJ per mol of framework atoms"},
+      {"input_sha256", this->inputSha256}};
   if (this->seed.has_value())
   {
     out["seed"] = *this->seed;
@@ -1151,16 +1186,21 @@ nlohmann::json MultiPairSummary::toJson() const
   nlohmann::json out = {{"pair_count", this->pairCount},
                         {"mean_F_COM_corrected_kJ_mol_atom", this->meanFCorrectedKJMolAtom},
                         {"pair_values_kJ_mol_atom", this->pairValuesKJMolAtom},
+                        {"mean_G_COM_corrected_kJ_mol_atom", this->meanGCorrectedKJMolAtom},
+                        {"pair_G_values_kJ_mol_atom", this->pairGValuesKJMolAtom},
+                        {"mean_abs_dissipation_kJ_mol_atom", this->meanAbsDissipationKJMolAtom},
+                        {"max_abs_dissipation_kJ_mol_atom", this->maxAbsDissipationKJMolAtom},
+                        {"pair_abs_dissipation_kJ_mol_atom", this->pairAbsDissipationKJMolAtom},
                         {"shares_cell_and_springs", this->sharesCellAndSprings},
                         {"validated_F", this->validatedF}};
-  if (this->standardErrorKJMolAtom.has_value())
+  if (!this->pairSeeds.empty())
   {
-    out["SE_kJ_mol_atom"] = *this->standardErrorKJMolAtom;
+    out["pair_seeds"] = this->pairSeeds;
   }
-  else
-  {
-    out["SE_kJ_mol_atom"] = nullptr;
-  }
+  out["SE_kJ_mol_atom"] = this->standardErrorKJMolAtom.has_value() ? nlohmann::json(*this->standardErrorKJMolAtom)
+                                                                   : nlohmann::json(nullptr);
+  out["SE_G_kJ_mol_atom"] = this->standardErrorGKJMolAtom.has_value() ? nlohmann::json(*this->standardErrorGKJMolAtom)
+                                                                      : nlohmann::json(nullptr);
   return out;
 }
 }  // namespace FrenkelLadd

@@ -2260,3 +2260,790 @@ C1  C2  A
     EXPECT_NEAR(preBuilt.ffParams.bonds.at(1uz).r0A, 1.3792564054008, 1.0e-9);
   }
 }
+
+TEST(FrenkelLadd, coulomb_dsf_wolf_cut_and_special_bonds_14_cpu_gpu)
+{
+  using namespace FrenkelLadd;
+
+  // Triclinic periodic cell containing:
+  //  (a) a non-planar 4-atom chain (O1-C1-C2-O2 plus H caps) with true 1-4 pairs (shortest graph distance == 3), and
+  //  (b) a nearby 5-membered ring (N1-C3-C4-C5-C6 + H caps) where every ring pair has shortest graph distance <= 2
+  //      (so 3-bond paths around the 5-ring must be classified as 1-3, NOT 1-4!).
+  const std::string cifText = R"CIF(
+data_coulomb_special_test
+_cell_length_a 12.4
+_cell_length_b 12.1
+_cell_length_c 12.6
+_cell_angle_alpha 87.0
+_cell_angle_beta  89.0
+_cell_angle_gamma 85.0
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_Cartn_x
+_atom_site_Cartn_y
+_atom_site_Cartn_z
+_atom_site_charge
+O1  O  2.10  2.30  2.40  -0.54
+C1  C  3.34  2.85  2.55   0.31
+C2  C  4.46  1.96  3.04   0.29
+O2  O  5.62  2.58  3.56  -0.52
+H1  H  1.42  2.96  2.21   0.38
+H2  H  3.62  3.32  1.61   0.04
+H3  H  3.15  3.65  3.27   0.05
+H4  H  4.12  1.25  3.80   0.03
+H5  H  4.81  1.38  2.18   0.04
+H6  H  6.31  1.94  3.75   0.37
+N1  N  7.50  6.80  6.40  -0.42
+C3  C  8.76  7.22  6.68   0.18
+C4  C  8.74  8.57  6.82  -0.14
+C5  C  7.42  8.98  6.60  -0.12
+C6  C  6.68  7.87  6.35   0.16
+H7  H  7.22  5.84  6.26   0.29
+H8  H  9.64  6.59  6.74   0.09
+H9  H  9.60  9.19  7.03   0.08
+H10 H  7.06  9.99  6.63   0.07
+H11 H  5.61  7.82  6.17   0.09
+)CIF";
+
+  // 1. Verify charge_overrides + neutralize_net_charge in CIF builder
+  {
+    FLCifBuildOptions qOpts{};
+    qOpts.overrides = {{"charge_overrides", {{"O1", -0.60}}}, {"neutralize_net_charge", true}};
+    const FLCifBuildResult qBuilt = buildFrameworkFromCIFString(cifText, qOpts, "q_neutral.cif");
+    double qSum = 0.0;
+    for (const FLAtomRecord& a : qBuilt.data.atoms) qSum += a.charge;
+    EXPECT_NEAR(qSum, 0.0, 1.0e-12);
+  }
+
+  // 2. Verify shortest-path rule on an isolated 5-membered ring without H: all atom pairs are at graph distance 1 or 2,
+  // so changing 1-4 weights must leave the energy completely invariant!
+  {
+    const std::string ring5OnlyCif = R"CIF(
+data_ring5_only
+_cell_length_a 15.0
+_cell_length_b 15.0
+_cell_length_c 15.0
+_cell_angle_alpha 90.0
+_cell_angle_beta  90.0
+_cell_angle_gamma 90.0
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_Cartn_x
+_atom_site_Cartn_y
+_atom_site_Cartn_z
+_atom_site_charge
+N1  N  7.50  6.80  6.40  -0.40
+C3  C  8.76  7.22  6.68   0.20
+C4  C  8.74  8.57  6.82  -0.10
+C5  C  7.42  8.98  6.60  -0.10
+C6  C  6.68  7.87  6.35   0.40
+)CIF";
+    FLCifBuildOptions oA{};
+    oA.cutoffA = 6.5;
+    oA.coulombStyle = FLCoulombStyle::Dsf;
+    oA.coulombCutoffA = 6.5;
+    oA.specialLJ = {0.0, 0.0, 0.0};
+    oA.specialCoulomb = {0.0, 0.0, 0.0};
+    const FLCifBuildResult bA = buildFrameworkFromCIFString(ring5OnlyCif, oA, "ring5_a.cif");
+
+    FLCifBuildOptions oB = oA;
+    oB.specialLJ = {0.0, 0.0, 1.0};
+    oB.specialCoulomb = {0.0, 0.0, 1.0};
+    const FLCifBuildResult bB = buildFrameworkFromCIFString(ring5OnlyCif, oB, "ring5_b.cif");
+
+    FLForceFieldEvaluator evA(bA.data, bA.ffParams, 1.0, 1uz);
+    FLForceFieldEvaluator evB(bB.data, bB.ffParams, 1.0, 1uz);
+    const FLState stA = FLForceFieldEvaluator::makeInitialState(bA.data, bA.ffParams);
+    EXPECT_NEAR(evA.evaluate(stA).energy.pe, evB.evaluate(stA).energy.pe, 1.0e-13);
+  }
+
+  // 3. Test Dsf, Wolf, and Cut (shifted & unshifted) with Amber-like 1-4 weights (specialLJ=0.5, specialCoul=5/6):
+  //    - analytical vs central finite-difference forces AND full virial tensor
+  //    - LAMMPS styles/coefficients round-trip I/O
+  //    - periodic replication equivalence (12 A CSR fallback path vs 24 A 4x4 cluster path, 1-thread & 4-thread)
+  //    - CPU vs CUDA GPU single-point + 40-step pure NVE parity
+  struct StyleCase
+  {
+    FLCoulombStyle style;
+    bool shiftPot;
+  };
+  const std::array<StyleCase, 4> cases = {{{FLCoulombStyle::Dsf, true},
+                                           {FLCoulombStyle::Wolf, true},
+                                           {FLCoulombStyle::Cut, true},
+                                           {FLCoulombStyle::Cut, false}}};
+
+  for (const StyleCase& sc : cases)
+  {
+    FLCifBuildOptions opts{};
+    opts.cutoffA = 5.4;
+    opts.shiftPotential = sc.shiftPot;
+    opts.coulombStyle = sc.style;
+    opts.coulombCutoffA = 5.2;
+    opts.coulombAlpha = 0.22;
+    opts.dielectric = 1.25;
+    opts.specialLJ = {0.0, 0.0, 0.5};
+    opts.specialCoulomb = {0.0, 0.0, 5.0 / 6.0};
+    opts.overrides = {{"neutralize_net_charge", true}};
+
+    const FLCifBuildResult built = buildFrameworkFromCIFString(cifText, opts, "coulomb_special_test.cif");
+    ASSERT_EQ(built.data.atoms.size(), 20uz);
+
+    FLForceFieldEvaluator cpu1(built.data, built.ffParams, 0.8, 1uz);
+    FLForceFieldEvaluator cpu4(built.data, built.ffParams, 0.8, 4uz);
+    const FLState st0 = FLForceFieldEvaluator::makeInitialState(built.data, built.ffParams);
+    const FLEvaluationResult r1 = cpu1.evaluate(st0);
+    const FLEvaluationResult r4 = cpu4.evaluate(st0);
+
+    EXPECT_GT(std::abs(r1.energy.ecoul), 1.0e-2);
+    EXPECT_NEAR(r4.energy.ecoul, r1.energy.ecoul, 1.0e-12);
+    EXPECT_NEAR(r4.energy.evdwl, r1.energy.evdwl, 1.0e-12);
+    EXPECT_NEAR(r4.energy.pe, r1.energy.pe, 1.0e-12);
+
+    // Confirm 1-4 scaling actually alters both evdwl and ecoul on the chain!
+    if (sc.style == FLCoulombStyle::Dsf)
+    {
+      FLForceFieldParameters ffNo14 = built.ffParams;
+      ffNo14.specialLJ = {0.0, 0.0, 0.0};
+      ffNo14.specialCoulomb = {0.0, 0.0, 0.0};
+      FLForceFieldEvaluator cpuNo14(built.data, ffNo14, 0.8, 1uz);
+      const FLEvaluationResult rNo14 = cpuNo14.evaluate(st0);
+      EXPECT_GT(std::abs(r1.energy.evdwl - rNo14.energy.evdwl), 1.0e-4);
+      EXPECT_GT(std::abs(r1.energy.ecoul - rNo14.energy.ecoul), 1.0e-2);
+    }
+
+    // Central finite-difference forces across all 20 atoms * 3 axes
+    constexpr double kH = 1.0e-6;
+    for (std::size_t slot = 0; slot < st0.atoms.size(); ++slot)
+    {
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        FLState stP = st0;
+        FLState stM = st0;
+        if (axis == 0)
+        {
+          stP.atoms[slot].position.x += kH;
+          stM.atoms[slot].position.x -= kH;
+        }
+        else if (axis == 1)
+        {
+          stP.atoms[slot].position.y += kH;
+          stM.atoms[slot].position.y -= kH;
+        }
+        else
+        {
+          stP.atoms[slot].position.z += kH;
+          stM.atoms[slot].position.z -= kH;
+        }
+        stP.wrapAllPositions();
+        stM.wrapAllPositions();
+        cpu1.invalidateNeighborList();
+        const double eP = cpu1.evaluate(stP, false).energy.pe;
+        cpu1.invalidateNeighborList();
+        const double eM = cpu1.evaluate(stM, false).energy.pe;
+        const double fdF = -(eP - eM) / (2.0 * kH);
+        const double anaF = (axis == 0)   ? r1.forcesBySlot[slot].x
+                            : (axis == 1) ? r1.forcesBySlot[slot].y
+                                          : r1.forcesBySlot[slot].z;
+        EXPECT_NEAR(anaF, fdF, 1.0e-6) << "style=" << static_cast<int>(sc.style) << " slot=" << slot
+                                       << " axis=" << axis;
+      }
+    }
+
+    // Central finite-difference configurational virial diagonal via isotropic & axial affine strain
+    {
+      constexpr double kEps = 1.0e-6;
+      auto applyDiagonalStrain = [&](double ex, double ey, double ez) -> double
+      {
+        FLState stS = st0;
+        stS.cell.lx *= (1.0 + ex);
+        stS.cell.xy *= (1.0 + ex);
+        stS.cell.ly *= (1.0 + ey);
+        stS.cell.xz *= (1.0 + ex);
+        stS.cell.yz *= (1.0 + ey);
+        stS.cell.lz *= (1.0 + ez);
+        for (std::size_t s = 0; s < stS.atoms.size(); ++s)
+        {
+          const double3 frac = st0.cell.toFractional(st0.unwrappedPositionBySlot(s));
+          stS.atoms[s].position = stS.cell.toCartesian(frac);
+          stS.atoms[s].image = int3(0, 0, 0);
+          stS.cell.wrapPositionAndUpdateImage(stS.atoms[s].position, stS.atoms[s].image);
+        }
+        cpu1.invalidateNeighborList();
+        return cpu1.evaluate(stS, false).energy.pe;
+      };
+      const double wxxFD =
+          -(applyDiagonalStrain(+kEps, 0.0, 0.0) - applyDiagonalStrain(-kEps, 0.0, 0.0)) / (2.0 * kEps);
+      const double wyyFD =
+          -(applyDiagonalStrain(0.0, +kEps, 0.0) - applyDiagonalStrain(0.0, -kEps, 0.0)) / (2.0 * kEps);
+      const double wzzFD =
+          -(applyDiagonalStrain(0.0, 0.0, +kEps) - applyDiagonalStrain(0.0, 0.0, -kEps)) / (2.0 * kEps);
+      EXPECT_NEAR(r1.virialKcalMol.m11, wxxFD, 5.0e-5);
+      EXPECT_NEAR(r1.virialKcalMol.m22, wyyFD, 5.0e-5);
+      EXPECT_NEAR(r1.virialKcalMol.m33, wzzFD, 5.0e-5);
+    }
+
+    // LAMMPS styles + coefficients + data file round-trip
+    {
+      const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "raspa3_fl_coul_io_ut";
+      std::filesystem::remove_all(tmpDir);
+      std::filesystem::create_directories(tmpDir);
+      const std::filesystem::path dPath = tmpDir / "system.data";
+      const std::filesystem::path sPath = tmpDir / "forcefield.styles.in";
+      const std::filesystem::path cPath = tmpDir / "forcefield.coefficients.in";
+      writeLammpsDataFile(dPath, built.data);
+      writeLammpsForceFieldFiles(sPath, cPath, built.ffParams);
+      const FLLammpsDataFile rereadData = readLammpsDataFile(dPath);
+      const FLForceFieldParameters rereadFF = readLammpsForceFieldFiles(sPath, cPath);
+      EXPECT_EQ(rereadFF.coulombStyle, built.ffParams.coulombStyle);
+      EXPECT_NEAR(rereadFF.dielectric, built.ffParams.dielectric, 1.0e-12);
+      for (std::size_t k = 0; k < 3; ++k)
+      {
+        EXPECT_NEAR(rereadFF.specialLJ[k], built.ffParams.specialLJ[k], 1.0e-12);
+        EXPECT_NEAR(rereadFF.specialCoulomb[k], built.ffParams.specialCoulomb[k], 1.0e-12);
+      }
+      FLForceFieldEvaluator rereadEval(rereadData, rereadFF, 0.8, 1uz);
+      const FLState rereadSt = FLForceFieldEvaluator::makeInitialState(rereadData, rereadFF);
+      const FLEvaluationResult rereadRes = rereadEval.evaluate(rereadSt);
+      EXPECT_NEAR(rereadRes.energy.ecoul, r1.energy.ecoul, 1.0e-10);
+      EXPECT_NEAR(rereadRes.energy.pe, r1.energy.pe, 1.0e-10);
+      std::filesystem::remove_all(tmpDir);
+    }
+
+    // Explicit 2x2x2 replication cross-checks CSR fallback (12 A cell) vs 4x4 Morton cluster path (24 A supercell)!
+    const FLReplicationEquivalence repEq =
+        replicatePeriodicGraphExplicit(built.data, built.ffParams, int3(2, 2, 2), std::nullopt, 4uz, false);
+    EXPECT_TRUE(repEq.passedEquivalence);
+    EXPECT_LT(repEq.dEnergyKJMolAtom, 1.0e-10);
+    EXPECT_LT(repEq.maxForceDiffKcalMolA, 1.0e-9);
+
+    FLForceFieldEvaluator repCpu4(repEq.replicatedData, built.ffParams, 0.8, 4uz);
+    const FLState repSt = FLForceFieldEvaluator::makeInitialState(repEq.replicatedData, built.ffParams);
+    const FLEvaluationResult repCpuRes = repCpu4.evaluate(repSt);
+    EXPECT_NEAR(repCpuRes.energy.ecoul, 8.0 * r1.energy.ecoul, 1.0e-9);
+    EXPECT_NEAR(repCpuRes.energy.evdwl, 8.0 * r1.energy.evdwl, 1.0e-9);
+
+    if (isCudaGpuAvailable())
+    {
+      FLForceFieldEvaluator repGpu(repEq.replicatedData, built.ffParams, 0.8, 1uz);
+      attachCudaForceFieldBackend(repGpu);
+      const FLEvaluationResult gpuRes = repGpu.evaluate(repSt);
+      EXPECT_NEAR(gpuRes.energy.ebond, repCpuRes.energy.ebond, 1.0e-10);
+      EXPECT_NEAR(gpuRes.energy.eangle, repCpuRes.energy.eangle, 1.0e-10);
+      EXPECT_NEAR(gpuRes.energy.edihed, repCpuRes.energy.edihed, 1.0e-10);
+      EXPECT_NEAR(gpuRes.energy.eimp, repCpuRes.energy.eimp, 1.0e-10);
+      EXPECT_NEAR(gpuRes.energy.evdwl, repCpuRes.energy.evdwl, 1.0e-10);
+      EXPECT_NEAR(gpuRes.energy.ecoul, repCpuRes.energy.ecoul, 1.0e-10);
+      EXPECT_NEAR(gpuRes.energy.pe, repCpuRes.energy.pe, 1.0e-10);
+      for (std::size_t k = 0; k < 6; ++k)
+      {
+        EXPECT_NEAR(gpuRes.pressureAtm[k], repCpuRes.pressureAtm[k], 1.0e-7);
+      }
+      for (std::size_t s = 0; s < repSt.atoms.size(); ++s)
+      {
+        EXPECT_NEAR((gpuRes.forcesBySlot[s] - repCpuRes.forcesBySlot[s]).length(), 0.0, 1.0e-10);
+      }
+
+      if (sc.style == FLCoulombStyle::Dsf)
+      {
+        FLState nveCpuSt = repSt;
+        FLState nveGpuSt = repSt;
+        const FLPureNVEBenchmarkResult nveCpu = runPureNVEFixedCell(nveCpuSt, repCpu4, 40uz, 250.0, 0.5, 777111ull);
+        const FLPureNVEBenchmarkResult nveGpu = runPureNVEFixedCell(nveGpuSt, repGpu, 40uz, 250.0, 0.5, 777111ull);
+        EXPECT_NEAR(nveGpu.finalPEKcalMol, nveCpu.finalPEKcalMol, 1.0e-9);
+        EXPECT_NEAR(nveGpu.finalKEKcalMol, nveCpu.finalKEKcalMol, 1.0e-9);
+      }
+    }
+  }
+}
+
+TEST(FrenkelLadd, multi_seed_gibbs_pressure_barostat_modes_and_msd_thermostat)
+{
+  using namespace FrenkelLadd;
+
+  const std::filesystem::path repoRoot = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+  const std::filesystem::path calf20Cif = repoRoot / "examples" / "advanced" / "2d_nvt_w_calf20" / "CALF-20.cif";
+  ASSERT_TRUE(std::filesystem::exists(calf20Cif));
+
+  // 1. Verify BarostatMode invariants (FixedCell, Isotropic, Anisotropic) on monoclinic CALF-20 (beta = 115.895 deg)
+  const FLCifBuildResult calfBuilt = buildFrameworkFromCIF(calf20Cif);
+  const FLCell c0 = calfBuilt.data.cell;
+  const auto cellAnglesCos = [](const FLCell& c) -> std::array<double, 3>
+  {
+    const double3 a(c.lx, 0.0, 0.0);
+    const double3 b(c.xy, c.ly, 0.0);
+    const double3 cv(c.xz, c.yz, c.lz);
+    return {double3::dot(b, cv) / (b.length() * cv.length()), double3::dot(a, cv) / (a.length() * cv.length()),
+            double3::dot(a, b) / (a.length() * b.length())};
+  };
+  const std::array<double, 3> cos0 = cellAnglesCos(c0);
+
+  for (FLBarostatMode bMode : {FLBarostatMode::FixedCell, FLBarostatMode::Isotropic, FLBarostatMode::Anisotropic})
+  {
+    FLThermalPreparationSettings prepCfg{};
+    prepCfg.temperatureK = 300.0;
+    prepCfg.externalPressureAtm = 500.0;
+    prepCfg.dtFs = 1.0;
+    prepCfg.nptEquilibrationSteps = 12uz;
+    prepCfg.nptAveragingSteps = 12uz;
+    prepCfg.msdEquilibrationSteps = 10uz;
+    prepCfg.msdAveragingSteps = 10uz;
+    prepCfg.sampleIntervalSteps = 2uz;
+    prepCfg.nptBlockSteps = 6uz;
+    prepCfg.seed = 20261231ull;
+    prepCfg.nrep = 1uz;
+    prepCfg.numThreads = 2uz;
+    prepCfg.useGPU = isCudaGpuAvailable();
+    prepCfg.barostatMode = bMode;
+    prepCfg.msdThermostat = FLThermostatKind::ProjectedLangevin;
+
+    const FLThermalPreparationOutput prepOut =
+        prepareThermalCellAndSprings(calfBuilt.data, calfBuilt.ffParams, prepCfg);
+    const std::array<double, 3> cosM = cellAnglesCos(prepOut.meanCell);
+
+    if (bMode == FLBarostatMode::FixedCell)
+    {
+      EXPECT_NEAR(prepOut.meanCell.lx, c0.lx, 1.0e-12);
+      EXPECT_NEAR(prepOut.meanCell.ly, c0.ly, 1.0e-12);
+      EXPECT_NEAR(prepOut.meanCell.lz, c0.lz, 1.0e-12);
+      EXPECT_NEAR(prepOut.meanCell.xz, c0.xz, 1.0e-12);
+    }
+    else if (bMode == FLBarostatMode::Isotropic)
+    {
+      for (std::size_t k = 0; k < 3; ++k) EXPECT_NEAR(cosM[k], cos0[k], 1.0e-11);
+      const double scaleX = prepOut.meanCell.lx / c0.lx;
+      EXPECT_NEAR(prepOut.meanCell.ly / c0.ly, scaleX, 1.0e-11);
+      EXPECT_NEAR(prepOut.meanCell.lz / c0.lz, scaleX, 1.0e-11);
+    }
+    else if (bMode == FLBarostatMode::Anisotropic)
+    {
+      for (std::size_t k = 0; k < 3; ++k) EXPECT_NEAR(cosM[k], cos0[k], 1.0e-11);
+    }
+  }
+
+  // 2. FullPipeline multi-seed run (3 seeds) with ExternalPressureAtm = 1000 atm, CoulombStyle = "dsf",
+  //    SupercellFactors = [1, 1, 1], BarostatMode = "Isotropic", Thermostat = "ProjectedLangevin", MsdThermostat =
+  //    "Match", followed by parent-directory multi-pair Replay verification!
+  const std::filesystem::path tmpRun = std::filesystem::temp_directory_path() / "raspa3_fl_multiseed_gibbs_ut";
+  std::filesystem::remove_all(tmpRun);
+
+  const nlohmann::json runCfg = {{"Mode", "FullPipeline"},
+                                 {"CIFFile", calf20Cif.string()},
+                                 {"OutputDirectory", tmpRun.string()},
+                                 {"CoulombStyle", "dsf"},
+                                 {"Cutoff", 4.0},
+                                 {"CoulombCutoff", 4.0},
+                                 {"RunZeroKelvinRelaxation", false},
+                                 {"RunExplicitReplication", true},
+                                 {"SupercellFactors", {1, 1, 1}},
+                                 {"RunPostSwitchQuench", true},
+                                 {"Device", isCudaGpuAvailable() ? "GPU" : "CPU"},
+                                 {"Threads", 2},
+                                 {"Thermostat", "ProjectedLangevin"},
+                                 {"MsdThermostat", "Match"},
+                                 {"BarostatMode", "Isotropic"},
+                                 {"Optimizer", "FIRE"},
+                                 {"Temperature", 300.0},
+                                 {"ExternalPressureAtm", 1000.0},
+                                 {"TimeStepFs", 1.0},
+                                 {"NPTDurationPsEach", 0.01},
+                                 {"MSDDurationPsEach", 0.01},
+                                 {"EndpointEquilibrationPs", 0.01},
+                                 {"SwitchDurationPsEach", 0.02},
+                                 {"NumIndependentPairs", 3},
+                                 {"Seed", 314159}};
+  FrenkelLaddDriver runDrv(FrenkelLaddDriver::parseSettingsJson(runCfg, tmpRun));
+  runDrv.run();
+
+  EXPECT_TRUE(std::filesystem::exists(tmpRun / "summary.json"));
+  for (int k = 1; k <= 3; ++k)
+  {
+    const std::filesystem::path pDir = tmpRun / std::format("pair{}", k);
+    EXPECT_TRUE(std::filesystem::exists(pDir / "forward.dat"));
+    EXPECT_TRUE(std::filesystem::exists(pDir / "backward.dat"));
+    EXPECT_TRUE(std::filesystem::exists(pDir / "conditions.json"));
+    EXPECT_TRUE(std::filesystem::exists(pDir / "geometry.json"));
+  }
+
+  EXPECT_EQ(runDrv.resultJson.at("msd_thermostat").get<std::string>(), "projected_langevin_baoab");
+  EXPECT_EQ(runDrv.resultJson.at("barostat_mode").get<std::string>(), "isotropic");
+  EXPECT_FALSE(runDrv.resultJson.at("validated_F").get<bool>());
+
+  const nlohmann::json& mp = runDrv.resultJson.at("multi_pair_summary");
+  EXPECT_EQ(mp.at("pair_count").get<std::size_t>(), 3uz);
+  EXPECT_EQ(mp.at("pair_seeds").size(), 3uz);
+  ASSERT_TRUE(mp.at("SE_kJ_mol_atom").is_number());
+  ASSERT_TRUE(mp.at("SE_G_kJ_mol_atom").is_number());
+  EXPECT_GT(mp.at("SE_kJ_mol_atom").get<double>(), 0.0);
+  EXPECT_TRUE(runDrv.resultJson.at("pipeline").at("geometry").contains("post_switch_rmsd_A"));
+  EXPECT_GE(runDrv.resultJson.at("pipeline").at("geometry").at("post_switch_rmsd_A").get<double>(), 0.0);
+
+  const double meanF = runDrv.resultJson.at("F_COM_corrected_kJ_mol_atom").get<double>();
+  const double meanG = runDrv.resultJson.at("G_COM_corrected_kJ_mol_atom").get<double>();
+  const double pvAtom = runDrv.resultJson.at("PV_kJ_mol_atom").get<double>();
+  EXPECT_GT(pvAtom, 0.0);
+  EXPECT_NEAR(meanG, meanF + pvAtom, 1.0e-11);
+
+  // Replay directly from the parent run directory (auto-discovers pair1..pair3 and conditions.json
+  // external_pressure_atm)
+  const nlohmann::json replayCfg = {{"Mode", "Replay"}, {"PairDirectory", tmpRun.string()}};
+  FrenkelLaddDriver replayDrv(FrenkelLaddDriver::parseSettingsJson(replayCfg, tmpRun));
+  replayDrv.run();
+  EXPECT_EQ(replayDrv.resultJson.at("mode").get<std::string>(), "replay_multi_pair");
+  EXPECT_NEAR(replayDrv.resultJson.at("F_COM_corrected_kJ_mol_atom").get<double>(), meanF, 1.0e-10);
+  EXPECT_NEAR(replayDrv.resultJson.at("G_COM_corrected_kJ_mol_atom").get<double>(), meanG, 1.0e-10);
+  EXPECT_NEAR(replayDrv.resultJson.at("SE_kJ_mol_atom").get<double>(), mp.at("SE_kJ_mol_atom").get<double>(), 1.0e-10);
+  EXPECT_FALSE(replayDrv.resultJson.at("validated_F").get<bool>());
+
+  std::filesystem::remove_all(tmpRun);
+}
+
+TEST(FrenkelLadd, uff4mof_diverse_sbu_families_and_general_contact_diagnostics)
+{
+  using namespace FrenkelLadd;
+
+  const std::filesystem::path repoRoot = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+
+  // 1. Cu-BTC (HKUST-1): F m -3 m symmetry expansion + Cu-Cu paddlewheel bond (order = 0.25, Cu4+2) + charges
+  {
+    const std::filesystem::path cuBtcCif =
+        repoRoot / "examples" / "basic" / "11_mc_adsorption_of_co2_in_cu_btc" / "Cu-BTC.cif";
+    ASSERT_TRUE(std::filesystem::exists(cuBtcCif));
+    FLCifBuildOptions opts{};
+    opts.coulombStyle = FLCoulombStyle::Dsf;
+    opts.cutoffA = 10.0;
+    opts.coulombCutoffA = 10.0;
+    const FLCifBuildResult built = buildFrameworkFromCIF(cuBtcCif, opts);
+    EXPECT_EQ(built.data.atoms.size(), 624uz);
+    EXPECT_GT(std::ranges::count(built.siteTypeNames, "Cu4+2"), 0);
+
+    // Every Cu in HKUST-1 has 4 carboxylate O neighbors + 1 paddlewheel Cu neighbor (24 Cu-Cu bonds across 48 Cu)
+    std::size_t cuCuBonds = 0;
+    for (const FLBondedRecord& b : built.data.bonds)
+    {
+      const std::string& t1 = built.siteElementSymbols[b.atomIds[0] - 1];
+      const std::string& t2 = built.siteElementSymbols[b.atomIds[1] - 1];
+      if (t1 == "Cu" && t2 == "Cu") ++cuCuBonds;
+    }
+    EXPECT_EQ(cuCuBonds, 24uz);
+
+    const FLContactDiagnostics diag = assessStructureContacts(built.data, built.siteTypeNames);
+    EXPECT_FALSE(diag.contactFlag);
+    EXPECT_EQ(diag.unusualMetalCoordination, 0uz);
+
+    FLForceFieldEvaluator cpuEval(built.data, built.ffParams, 1.5, 4uz);
+    const FLState st = FLForceFieldEvaluator::makeInitialState(built.data, built.ffParams);
+    const FLEvaluationResult cpuRes = cpuEval.evaluate(st);
+    EXPECT_TRUE(std::isfinite(cpuRes.energy.pe));
+    EXPECT_NE(cpuRes.energy.ecoul, 0.0);
+    if (isCudaGpuAvailable())
+    {
+      FLForceFieldEvaluator gpuEval(built.data, built.ffParams, 1.5, 1uz);
+      attachCudaForceFieldBackend(gpuEval);
+      const FLEvaluationResult gpuRes = gpuEval.evaluate(st);
+      EXPECT_NEAR(gpuRes.energy.pe, cpuRes.energy.pe, 1.0e-9);
+      EXPECT_NEAR(gpuRes.energy.ecoul, cpuRes.energy.ecoul, 1.0e-9);
+    }
+  }
+
+  // 2. Mg-MOF-74 (5-coord open-metal Mg6f3 rods with Mg...Mg ~ 2.95 A: zero spurious Mg-Mg bonds, DDEC6 charges,
+  //    plus Becker/Lee C1..C4 _atom_site_type_symbol disambiguation)
+  {
+    const std::filesystem::path mgPacmanCif =
+        repoRoot / "examples" / "raspa3_mbx" / "6_gcmc_co2_mg_mof74" / "Mg_MOF74_pacman.cif";
+    const std::filesystem::path mgLeeCif =
+        repoRoot / "examples" / "advanced" / "10_mc_polarization_co2_in_mg_mof74" / "Mg-MOF-74.cif";
+    ASSERT_TRUE(std::filesystem::exists(mgPacmanCif));
+    ASSERT_TRUE(std::filesystem::exists(mgLeeCif));
+
+    FLCifBuildOptions opts{};
+    opts.cutoffA = 3.2;
+    opts.coulombStyle = FLCoulombStyle::Wolf;
+    opts.coulombCutoffA = 3.2;
+    const FLCifBuildResult built = buildFrameworkFromCIF(mgPacmanCif, opts);
+    ASSERT_EQ(built.data.atoms.size(), 162uz);
+    EXPECT_EQ(std::ranges::count(built.siteTypeNames, "Mg6f3"), 18);
+
+    for (const FLBondedRecord& b : built.data.bonds)
+    {
+      const bool bothMg =
+          (built.siteElementSymbols[b.atomIds[0] - 1] == "Mg" && built.siteElementSymbols[b.atomIds[1] - 1] == "Mg");
+      EXPECT_FALSE(bothMg) << "Spurious Mg-Mg bond perceived across oxo-bridged MOF-74 rod!";
+    }
+    const FLContactDiagnostics diag = assessStructureContacts(built.data, built.siteTypeNames);
+    EXPECT_FALSE(diag.contactFlag);
+
+    const FLCifBuildResult leeBuilt = buildFrameworkFromCIF(mgLeeCif);
+    EXPECT_EQ(leeBuilt.data.atoms.size(), 324uz);
+    EXPECT_EQ(std::ranges::count(leeBuilt.siteTypeNames, "Mg6f3"), 36);
+    EXPECT_FALSE(assessStructureContacts(leeBuilt.data, leeBuilt.siteTypeNames).contactFlag);
+  }
+
+  // 3. CALF-20 (Zn-triazolate-oxalate) & CPL-1 (headerless pymatgen CIF block "cpl-1", Cu-pyrazine-pzdc)
+  {
+    const std::filesystem::path calf20Cif = repoRoot / "examples" / "advanced" / "2d_nvt_w_calf20" / "CALF-20.cif";
+    const std::filesystem::path cpl1Cif = repoRoot / "examples" / "density_grids" /
+                                          "5_mc_adsorption_of_c2h2_in_cpl_1_split_density_equitable_binning" /
+                                          "CPL-1.cif";
+    ASSERT_TRUE(std::filesystem::exists(calf20Cif));
+    ASSERT_TRUE(std::filesystem::exists(cpl1Cif));
+
+    const FLCifBuildResult calf = buildFrameworkFromCIF(calf20Cif);
+    EXPECT_EQ(calf.data.atoms.size(), 44uz);
+    EXPECT_GT(std::ranges::count(calf.siteTypeNames, "N_R"), 0);
+    EXPECT_FALSE(assessStructureContacts(calf.data, calf.siteTypeNames).contactFlag);
+
+    const FLCifBuildResult cpl1 = buildFrameworkFromCIF(cpl1Cif);
+    EXPECT_EQ(cpl1.summaryJson.at("data_block").get<std::string>(), "cpl-1");
+    EXPECT_EQ(cpl1.data.atoms.size(), 80uz);
+    EXPECT_EQ(std::ranges::count(cpl1.siteTypeNames, "Cu4+2"), 4);
+    EXPECT_FALSE(assessStructureContacts(cpl1.data, cpl1.siteTypeNames).contactFlag);
+  }
+
+  // 4. UiO-66(Zr) hexanuclear Zr6O4(OH)4(HCO2)12 SBU: 8-coordinate Zr8f4, mu3-O & mu3-OH -> O_3_f, zero Zr-Zr bonds
+  //    even at Zr...Zr = 3.394 A (< 2 * r_cov(Zr) = 3.50 A), and contactFlag == false despite 8-coord Zr!
+  {
+    std::ostringstream ss;
+    ss << "data_uio66_sbu\n_cell_length_a 26.0\n_cell_length_b 26.0\n_cell_length_c 26.0\n"
+       << "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n"
+       << "_symmetry_space_group_name_H-M 'P 1'\n"
+       << "loop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_Cartn_x\n_atom_site_Cartn_y\n_atom_site_Cartn_"
+          "z\n";
+    const double3 ctr(13.0, 13.0, 13.0);
+    constexpr double kRZr = 2.40;
+    const std::array<double3, 6> axes = {double3(1, 0, 0),  double3(-1, 0, 0), double3(0, 1, 0),
+                                         double3(0, -1, 0), double3(0, 0, 1),  double3(0, 0, -1)};
+    for (std::size_t i = 0; i < 6; ++i)
+    {
+      const double3 p = ctr + kRZr * axes[i];
+      std::print(ss, "Zr{} Zr {:.8f} {:.8f} {:.8f}\n", i + 1, p.x, p.y, p.z);
+    }
+    std::size_t oIdx = 0;
+    std::size_t hIdx = 0;
+    for (int sx : {-1, 1})
+    {
+      for (int sy : {-1, 1})
+      {
+        for (int sz : {-1, 1})
+        {
+          const double3 fDir(static_cast<double>(sx), static_cast<double>(sy), static_cast<double>(sz));
+          const bool isMu3Oxo = (sx * sy * sz > 0);
+          const double dO = isMu3Oxo ? 1.05 : 1.12;
+          const double3 pO = ctr + dO * fDir;
+          std::print(ss, "Of{} O {:.8f} {:.8f} {:.8f}\n", ++oIdx, pO.x, pO.y, pO.z);
+          if (!isMu3Oxo)
+          {
+            const double3 pH = ctr + (dO + 0.96 / std::sqrt(3.0)) * fDir;
+            std::print(ss, "Hf{} H {:.8f} {:.8f} {:.8f}\n", ++hIdx, pH.x, pH.y, pH.z);
+          }
+        }
+      }
+    }
+    std::size_t cIdx = 0;
+    const double invSqrt2 = 1.0 / std::sqrt(2.0);
+    for (std::size_t i = 0; i < 6; ++i)
+    {
+      for (std::size_t j = i + 1; j < 6; ++j)
+      {
+        if (std::abs(double3::dot(axes[i], axes[j])) > 1.0e-6) continue;  // skip opposite vertices
+        const double3 u = invSqrt2 * (axes[i] + axes[j]);
+        const double3 v = invSqrt2 * (axes[i] - axes[j]);
+        const double3 pOa = ctr + 3.70 * u + 1.12 * v;
+        const double3 pOb = ctr + 3.70 * u - 1.12 * v;
+        const double3 pC = ctr + 4.26 * u;
+        const double3 pH = ctr + 5.35 * u;
+        std::print(ss, "Oc{} O {:.8f} {:.8f} {:.8f}\n", ++oIdx, pOa.x, pOa.y, pOa.z);
+        std::print(ss, "Oc{} O {:.8f} {:.8f} {:.8f}\n", ++oIdx, pOb.x, pOb.y, pOb.z);
+        std::print(ss, "Cc{} C {:.8f} {:.8f} {:.8f}\n", ++cIdx, pC.x, pC.y, pC.z);
+        std::print(ss, "Hc{} H {:.8f} {:.8f} {:.8f}\n", ++hIdx, pH.x, pH.y, pH.z);
+      }
+    }
+
+    const FLCifBuildResult uio = buildFrameworkFromCIFString(ss.str(), {}, "uio66_sbu.cif");
+    EXPECT_EQ(std::ranges::count(uio.siteTypeNames, "Zr8f4"), 6);
+    EXPECT_EQ(std::ranges::count(uio.siteTypeNames, "O_3_f"), 8);
+    EXPECT_EQ(std::ranges::count(uio.siteTypeNames, "O_2"), 24);
+    EXPECT_EQ(std::ranges::count(uio.siteTypeNames, "C_R"), 12);
+    for (const FLBondedRecord& b : uio.data.bonds)
+    {
+      EXPECT_FALSE(uio.siteElementSymbols[b.atomIds[0] - 1] == "Zr" &&
+                   uio.siteElementSymbols[b.atomIds[1] - 1] == "Zr");
+    }
+    const FLContactDiagnostics uioDiag = assessStructureContacts(uio.data, uio.siteTypeNames);
+    EXPECT_FALSE(uioDiag.contactFlag);
+    EXPECT_EQ(uioDiag.unusualMetalCoordination, 0uz);
+  }
+
+  // 5. ZIF-8 tetrahedral Zn(mIm)4 node: Zn3f2 coordinated solely to 4 imidazolate N_R (zero oxygens, Zn-N order = 0.5)
+  //    + aromatic 5-ring C_R/N_R + sp3 methyl C_3, with contactFlag == false!
+  {
+    std::ostringstream ss;
+    ss << "data_zif8_node\n_cell_length_a 26.0\n_cell_length_b 26.0\n_cell_length_c 26.0\n"
+       << "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n"
+       << "_symmetry_space_group_name_H-M 'P 1'\n"
+       << "loop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_Cartn_x\n_atom_site_Cartn_y\n_atom_site_Cartn_"
+          "z\n";
+    const double3 ctr(13.0, 13.0, 13.0);
+    std::print(ss, "Zn1 Zn {:.8f} {:.8f} {:.8f}\n", ctr.x, ctr.y, ctr.z);
+
+    const double invSqrt3 = 1.0 / std::sqrt(3.0);
+    const std::array<double3, 4> tDirs = {invSqrt3 * double3(1, 1, 1), invSqrt3 * double3(1, -1, -1),
+                                          invSqrt3 * double3(-1, 1, -1), invSqrt3 * double3(-1, -1, 1)};
+    const double r5 = 1.36 / (2.0 * std::sin(36.0 * std::numbers::pi / 180.0));
+    std::size_t idx = 1;
+    for (const double3& t : tDirs)
+    {
+      const double3 ref = (std::abs(t.x) < 0.9) ? double3(1, 0, 0) : double3(0, 1, 0);
+      double3 p = double3::cross(t, ref);
+      p = p / p.length();
+      const double3 q = double3::cross(t, p);
+      const double3 rCtr = ctr + (1.99 + r5) * t;
+
+      for (int v = 0; v < 5; ++v)
+      {
+        const double ang = std::numbers::pi - static_cast<double>(v) * (2.0 * std::numbers::pi / 5.0);
+        const double3 radial = std::cos(ang) * t + std::sin(ang) * p;
+        const double3 pos = rCtr + r5 * radial;
+        const bool isN = (v == 0 || v == 3);
+        std::print(ss, "{}{} {} {:.8f} {:.8f} {:.8f}\n", isN ? "N" : "C", ++idx, isN ? "N" : "C", pos.x, pos.y, pos.z);
+        if (v == 2)
+        {
+          // Attach sp3 methyl (-CH3) pointing outward along radial
+          const double3 cMe = pos + 1.50 * radial;
+          std::print(ss, "Cm{} C {:.8f} {:.8f} {:.8f}\n", ++idx, cMe.x, cMe.y, cMe.z);
+          for (int h = 0; h < 3; ++h)
+          {
+            const double phi = static_cast<double>(h) * (2.0 * std::numbers::pi / 3.0);
+            const double3 hDir =
+                (1.0 / 3.0) * radial + (std::sqrt(8.0) / 3.0) * (std::cos(phi) * p + std::sin(phi) * q);
+            // Re-orthonormalize transverse basis around radial for exact tetrahedral C-H = 1.09 A
+            double3 e1 = double3::cross(radial, q);
+            e1 = e1 / e1.length();
+            const double3 e2 = double3::cross(radial, e1);
+            (void)hDir;
+            const double3 hPos = cMe + 1.09 * ((1.0 / 3.0) * radial +
+                                               (std::sqrt(8.0) / 3.0) * (std::cos(phi) * e1 + std::sin(phi) * e2));
+            std::print(ss, "Hm{} H {:.8f} {:.8f} {:.8f}\n", ++idx, hPos.x, hPos.y, hPos.z);
+          }
+        }
+        else if (v != 0)
+        {
+          const double bLen = isN ? 1.01 : 1.08;
+          const double3 hPos = pos + bLen * radial;
+          std::print(ss, "Hr{} H {:.8f} {:.8f} {:.8f}\n", ++idx, hPos.x, hPos.y, hPos.z);
+        }
+      }
+    }
+
+    const FLCifBuildResult zif = buildFrameworkFromCIFString(ss.str(), {}, "zif8_node.cif");
+    EXPECT_EQ(std::ranges::count(zif.siteTypeNames, "Zn3f2"), 1);
+    EXPECT_EQ(std::ranges::count(zif.siteTypeNames, "N_R"), 8);
+    EXPECT_EQ(std::ranges::count(zif.siteTypeNames, "C_R"), 12);
+    EXPECT_EQ(std::ranges::count(zif.siteTypeNames, "C_3"), 4);
+
+    // Check Zn3f2 - N_R UFF4MOF bond length uses bond order 0.5 (r0 > r1(Zn3f2) + r1(N_R))
+    const auto& db = builtinUff4MofDatabase();
+    const double rSumSingle = db.at("Zn3f2").r1A + db.at("N_R").r1A;
+    for (const FLBondedRecord& b : zif.data.bonds)
+    {
+      const std::string& t1 = zif.siteTypeNames[b.atomIds[0] - 1];
+      const std::string& t2 = zif.siteTypeNames[b.atomIds[1] - 1];
+      if ((t1 == "Zn3f2" && t2 == "N_R") || (t1 == "N_R" && t2 == "Zn3f2"))
+      {
+        EXPECT_GT(zif.ffParams.bonds.at(b.type).r0A, rSumSingle + 0.04);
+      }
+    }
+    const FLContactDiagnostics zifDiag = assessStructureContacts(zif.data, zif.siteTypeNames);
+    EXPECT_FALSE(zifDiag.contactFlag);
+  }
+
+  // 6. MIL-53(Al) 1D periodic corner-sharing Al(mu2-OH)(HCO2)2 chain + 2-fold interpenetrated 3D catenated crystal
+  {
+    std::ostringstream ss;
+    ss << "data_mil53_chain\n_cell_length_a 18.0\n_cell_length_b 18.0\n_cell_length_c 7.20\n"
+       << "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n"
+       << "_symmetry_space_group_name_H-M 'P 1'\n"
+       << "loop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_Cartn_x\n_atom_site_Cartn_y\n_atom_site_Cartn_"
+          "z\n";
+    std::print(ss, "Al1 Al 9.00 9.00 0.00\n");
+    std::print(ss, "Al2 Al 9.00 9.00 3.60\n");
+    std::print(ss, "Ooh1 O 9.62 9.00 1.80\n");
+    std::print(ss, "Hoh1 H 10.58 9.00 1.80\n");
+    std::print(ss, "Ooh2 O 8.38 9.00 5.40\n");
+    std::print(ss, "Hoh2 H 7.42 9.00 5.40\n");
+
+    const double c55 = std::cos(55.0 * std::numbers::pi / 180.0);
+    const double s55 = std::sin(55.0 * std::numbers::pi / 180.0);
+    const std::array<std::pair<double3, double>, 2> segs = {std::make_pair(double3(c55, s55, 0.0), 1.80),
+                                                            std::make_pair(double3(-c55, s55, 0.0), 5.40)};
+    std::size_t fIdx = 0;
+    for (const auto& [dVec, zMid] : segs)
+    {
+      for (double sgn : {1.0, -1.0})
+      {
+        ++fIdx;
+        const double3 base(9.0, 9.0, 0.0);
+        const double3 pOa = base + (1.77 * sgn) * dVec + double3(0.0, 0.0, zMid - 1.12);
+        const double3 pOb = base + (1.77 * sgn) * dVec + double3(0.0, 0.0, zMid + 1.12);
+        const double3 pC = base + (2.33 * sgn) * dVec + double3(0.0, 0.0, zMid);
+        const double3 pH = base + (3.42 * sgn) * dVec + double3(0.0, 0.0, zMid);
+        std::print(ss, "Oa{} O {:.8f} {:.8f} {:.8f}\n", fIdx, pOa.x, pOa.y, pOa.z);
+        std::print(ss, "Ob{} O {:.8f} {:.8f} {:.8f}\n", fIdx, pOb.x, pOb.y, pOb.z);
+        std::print(ss, "Cf{} C {:.8f} {:.8f} {:.8f}\n", fIdx, pC.x, pC.y, pC.z);
+        std::print(ss, "Hf{} H {:.8f} {:.8f} {:.8f}\n", fIdx, pH.x, pH.y, pH.z);
+      }
+    }
+
+    const FLCifBuildResult mil53 = buildFrameworkFromCIFString(ss.str(), {}, "mil53_chain.cif");
+    EXPECT_EQ(std::ranges::count(mil53.siteTypeNames, "Al6+3"), 2);
+    EXPECT_EQ(std::ranges::count(mil53.siteTypeNames, "O_3_f"), 2);  // both mu2-OH oxygens (2 Al + 1 H)
+    EXPECT_EQ(std::ranges::count(mil53.siteTypeNames, "O_2"), 8);
+    EXPECT_EQ(std::ranges::count(mil53.siteTypeNames, "C_R"), 4);
+    // Only the 4 carboxylate C_R centers get 3-axis impropers (= 12); mu2-OH O_3_f must NOT receive planar impropers!
+    EXPECT_EQ(mil53.data.impropers.size(), 12uz);
+    EXPECT_FALSE(assessStructureContacts(mil53.data, mil53.siteTypeNames).contactFlag);
+
+    // Two catenated 3D periodic cubic nets (Zn(-C#C-)3 primitive cubic + body-centered shifted copy)
+    const std::string catenatedCif = R"CIF(
+data_catenated_2net
+_cell_length_a 5.10
+_cell_length_b 5.10
+_cell_length_c 5.10
+_cell_angle_alpha 90
+_cell_angle_beta  90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_Cartn_x
+_atom_site_Cartn_y
+_atom_site_Cartn_z
+Zn1  Zn  0.00  0.00  0.00
+C1x  C   1.95  0.00  0.00
+C2x  C   3.15  0.00  0.00
+C1y  C   0.00  1.95  0.00
+C2y  C   0.00  3.15  0.00
+C1z  C   0.00  0.00  1.95
+C2z  C   0.00  0.00  3.15
+Zn2  Zn  2.55  2.55  2.55
+C3x  C   4.50  2.55  2.55
+C4x  C   0.60  2.55  2.55
+C3y  C   2.55  4.50  2.55
+C4y  C   2.55  0.60  2.55
+C3z  C   2.55  2.55  4.50
+C4z  C   2.55  2.55  0.60
+)CIF";
+    const FLCifBuildResult cat = buildFrameworkFromCIFString(catenatedCif, {}, "catenated_2net.cif");
+    EXPECT_EQ(cat.summaryJson.at("subnetworks").get<std::size_t>(), 2uz);
+    EXPECT_EQ(std::ranges::count(cat.siteTypeNames, "Zn4+2"), 2);
+    EXPECT_EQ(std::ranges::count(cat.siteTypeNames, "C_1"), 12);
+    std::set<std::size_t> molIds;
+    for (const FLAtomRecord& a : cat.data.atoms) molIds.insert(a.molecule);
+    EXPECT_EQ(molIds.size(), 2uz);
+    EXPECT_FALSE(assessStructureContacts(cat.data, cat.siteTypeNames).contactFlag);
+  }
+}

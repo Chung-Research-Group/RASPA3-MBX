@@ -1201,6 +1201,7 @@ FLSwitchingRunOutput FLSwitchingSession::finalize()
   this->output_.analysis.omegaRadPerSec = ecRef.omegaRadPerSec;
   this->output_.analysis.endpointTargetKcalMol = ecRef.endpointTargetKcalMol;
   this->output_.analysis.temperatureK = this->settings_.temperatureK;
+  this->output_.analysis.externalPressureAtm = this->settings_.externalPressureAtm;
   this->output_.analysis.volumeA3 = this->anchor_.referenceVolumeA3;
   this->output_.analysis.fECTotalKcalMol = ecRef.fECTotalKcalMol;
   this->output_.analysis.fCOMTotalKcalMol = ecRef.fCOMTotalKcalMol;
@@ -1212,6 +1213,10 @@ FLSwitchingRunOutput FLSwitchingSession::finalize()
   this->output_.analysis.fRawKJMolAtom = fRawTotal * Constants::SI::kcalToKJ * invN;
   this->output_.analysis.fCOMKJMolAtom = ecRef.fCOMTotalKcalMol * Constants::SI::kcalToKJ * invN;
   this->output_.analysis.fCorrectedKJMolAtom = fCellTotal * Constants::SI::kcalToKJ * invN;
+  this->output_.analysis.pvKJMolAtom =
+      (this->settings_.externalPressureAtm * this->anchor_.referenceVolumeA3 * Constants::SI::atmA3ToKJMol) * invN;
+  this->output_.analysis.gCorrectedKJMolAtom =
+      this->output_.analysis.fCorrectedKJMolAtom + this->output_.analysis.pvKJMolAtom;
   this->output_.analysis.absDissipationKJMolAtom = std::abs(qSignedKcalMol) * Constants::SI::kcalToKJ * invN;
   this->output_.analysis.switchSamplesForward = iFwd.sampleCount;
   this->output_.analysis.switchSamplesReverse = iRev.sampleCount;
@@ -1277,10 +1282,41 @@ FLSwitchingRunOutput FLSwitchingSession::finalize()
       epOut << epJson.dump(2) << '\n';
     }
 
+    const std::filesystem::path condPath = *this->outputDir_ / "conditions.json";
+    if (!std::filesystem::exists(condPath))
+    {
+      nlohmann::json typesArr = nlohmann::json::array();
+      for (const EinsteinTypeEntry& t : this->anchor_.typeTable)
+      {
+        typesArr.push_back({t.typeId, t.count, t.massU});
+      }
+      nlohmann::json outCond = {
+          {"model", this->settings_.model},
+          {"settings",
+           {{"temperature_K", this->settings_.temperatureK},
+            {"external_pressure_atm", this->settings_.externalPressureAtm},
+            {"seed", this->settings_.seed},
+            {"dt_fs", this->settings_.dtFs},
+            {"endpoint_eq_ps", (static_cast<double>(this->eq_) * this->settings_.dtFs) / 1000.0},
+            {"switch_ps_each", (static_cast<double>(this->sw_) * this->settings_.dtFs) / 1000.0}}},
+          {"replication", {{"nrep", this->anchor_.nrep}, {"N", ecRef.totalAtoms}, {"types", std::move(typesArr)}}}};
+      if (this->settings_.thermostat == FLThermostatKind::ProjectedLangevin)
+      {
+        outCond["settings"]["thermostat"] = "projected_langevin_baoab";
+        outCond["settings"]["tau_thermostat_fs"] = this->settings_.tauThermostatFs;
+      }
+      std::ofstream condOut(condPath);
+      condOut << outCond.dump(2) << '\n';
+    }
+
     this->output_.analysis.inputSha256["forward.dat"] = sha256HexFile(*this->outputDir_ / "forward.dat");
     this->output_.analysis.inputSha256["backward.dat"] = sha256HexFile(*this->outputDir_ / "backward.dat");
     this->output_.analysis.inputSha256["force_k.dat"] = sha256HexFile(*this->outputDir_ / "force_k.dat");
     this->output_.analysis.inputSha256["volume.dat"] = sha256HexFile(*this->outputDir_ / "volume.dat");
+    if (std::filesystem::exists(condPath))
+    {
+      this->output_.analysis.inputSha256["conditions.json"] = sha256HexFile(condPath);
+    }
     if (!this->anchor_.referenceDigest.empty())
     {
       this->output_.analysis.inputSha256["spring_reference"] = this->anchor_.referenceDigest;
@@ -2059,6 +2095,10 @@ FLSwitchingRunOutput runFixedCellSwitchingFromStoredReference(const std::filesys
     {
       const nlohmann::json& cfg = cond["settings"];
       if (cfg.contains("temperature_K")) settings.temperatureK = cfg["temperature_K"].get<double>();
+      if (cfg.contains("external_pressure_atm"))
+      {
+        settings.externalPressureAtm = cfg["external_pressure_atm"].get<double>();
+      }
       if (cfg.contains("dt_fs")) settings.dtFs = cfg["dt_fs"].get<double>();
       if (cfg.contains("seed")) settings.seed = cfg["seed"].get<std::uint64_t>();
       if (cfg.contains("endpoint_eq_ps"))
@@ -2100,6 +2140,7 @@ FLSwitchingRunOutput runFixedCellSwitchingFromStoredReference(const std::filesys
         {"model", settings.model},
         {"settings",
          {{"temperature_K", settings.temperatureK},
+          {"external_pressure_atm", settings.externalPressureAtm},
           {"seed", settings.seed},
           {"dt_fs", settings.dtFs},
           {"endpoint_eq_ps", (static_cast<double>(settings.endpointEquilibrationSteps) * settings.dtFs) / 1000.0},

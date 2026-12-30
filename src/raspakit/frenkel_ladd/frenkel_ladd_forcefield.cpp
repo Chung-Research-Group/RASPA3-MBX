@@ -703,14 +703,67 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
       }
       else if (cmd == "pair_style")
       {
-        if (words.size() != 3 || !words[1].starts_with("lj/cut"))
+        if (words.size() < 3)
         {
-          throw std::invalid_argument(std::format("[FrenkelLadd]: expected 'pair_style lj/cut <rc>' at {}", ctx));
+          throw std::invalid_argument(std::format("[FrenkelLadd]: invalid pair_style at {}", ctx));
         }
-        ff.cutoffA = parseDoubleChecked(words[2], ctx);
-        if (!(ff.cutoffA > 0.0))
+        const std::string& ps = words[1];
+        if (ps == "lj/cut")
+        {
+          if (words.size() != 3)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: expected 'pair_style lj/cut <rc>' at {}", ctx));
+          }
+          ff.coulombStyle = FLCoulombStyle::None;
+          ff.cutoffA = parseDoubleChecked(words[2], ctx);
+          ff.coulombCutoffA = 0.0;
+        }
+        else if (ps == "lj/cut/coul/cut")
+        {
+          if (words.size() != 3 && words.size() != 4)
+          {
+            throw std::invalid_argument(
+                std::format("[FrenkelLadd]: expected 'pair_style lj/cut/coul/cut <rc_lj> [rc_coul]' at {}", ctx));
+          }
+          ff.coulombStyle = FLCoulombStyle::Cut;
+          ff.cutoffA = parseDoubleChecked(words[2], ctx);
+          ff.coulombCutoffA = (words.size() == 4) ? parseDoubleChecked(words[3], ctx) : ff.cutoffA;
+        }
+        else if (ps == "lj/cut/coul/dsf" || ps == "lj/cut/coul/wolf")
+        {
+          if (words.size() != 4 && words.size() != 5)
+          {
+            throw std::invalid_argument(
+                std::format("[FrenkelLadd]: expected 'pair_style {} <alpha> <rc_lj> [rc_coul]' at {}", ps, ctx));
+          }
+          ff.coulombStyle = (ps == "lj/cut/coul/dsf") ? FLCoulombStyle::Dsf : FLCoulombStyle::Wolf;
+          ff.coulombAlpha = parseDoubleChecked(words[2], ctx);
+          ff.cutoffA = parseDoubleChecked(words[3], ctx);
+          ff.coulombCutoffA = (words.size() == 5) ? parseDoubleChecked(words[4], ctx) : ff.cutoffA;
+          if (!(ff.coulombAlpha > 0.0))
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: coulomb alpha must be positive at {}", ctx));
+          }
+        }
+        else
+        {
+          throw std::invalid_argument(std::format("[FrenkelLadd]: unsupported pair_style '{}' at {}", ps, ctx));
+        }
+        if (!(ff.cutoffA > 0.0) || (ff.coulombStyle != FLCoulombStyle::None && !(ff.coulombCutoffA > 0.0)))
         {
           throw std::invalid_argument(std::format("[FrenkelLadd]: cutoff must be positive at {}", ctx));
+        }
+      }
+      else if (cmd == "dielectric")
+      {
+        if (words.size() != 2)
+        {
+          throw std::invalid_argument(std::format("[FrenkelLadd]: expected 'dielectric <val>' at {}", ctx));
+        }
+        ff.dielectric = parseDoubleChecked(words[1], ctx);
+        if (!(ff.dielectric > 0.0))
+        {
+          throw std::invalid_argument(std::format("[FrenkelLadd]: dielectric must be positive at {}", ctx));
         }
       }
       else if (cmd == "bond_style")
@@ -841,23 +894,78 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
       }
       else if (cmd == "special_bonds")
       {
-        if (words.size() == 5 && words[1] == "lj/coul")
+        if (words.size() < 2)
         {
-          for (std::size_t k = 0; k < 3; ++k)
+          throw std::invalid_argument(std::format("[FrenkelLadd]: invalid special_bonds syntax at {}", ctx));
+        }
+        std::size_t k = 1;
+        while (k < words.size())
+        {
+          const std::string& kw = words[k];
+          if (kw == "lj/coul" && k + 3 < words.size())
           {
-            const double val = parseDoubleChecked(words[2 + k], ctx);
-            ff.specialLJ[k] = val;
-            ff.specialCoulomb[k] = val;
+            for (std::size_t m = 0; m < 3; ++m)
+            {
+              const double val = parseDoubleChecked(words[k + 1 + m], ctx);
+              ff.specialLJ[m] = val;
+              ff.specialCoulomb[m] = val;
+            }
+            k += 4;
+          }
+          else if (kw == "lj" && k + 3 < words.size())
+          {
+            for (std::size_t m = 0; m < 3; ++m)
+            {
+              ff.specialLJ[m] = parseDoubleChecked(words[k + 1 + m], ctx);
+            }
+            k += 4;
+          }
+          else if (kw == "coul" && k + 3 < words.size())
+          {
+            for (std::size_t m = 0; m < 3; ++m)
+            {
+              ff.specialCoulomb[m] = parseDoubleChecked(words[k + 1 + m], ctx);
+            }
+            k += 4;
+          }
+          else if (kw == "amber")
+          {
+            ff.specialLJ = {0.0, 0.0, 0.5};
+            ff.specialCoulomb = {0.0, 0.0, 5.0 / 6.0};
+            ++k;
+          }
+          else if (kw == "opls")
+          {
+            ff.specialLJ = {0.0, 0.0, 0.5};
+            ff.specialCoulomb = {0.0, 0.0, 0.5};
+            ++k;
+          }
+          else if (kw == "dreiding")
+          {
+            ff.specialLJ = {0.0, 0.0, 1.0};
+            ff.specialCoulomb = {0.0, 0.0, 1.0};
+            ++k;
+          }
+          else if (kw == "charmm")
+          {
+            ff.specialLJ = {0.0, 0.0, 0.0};
+            ff.specialCoulomb = {0.0, 0.0, 0.0};
+            ++k;
+          }
+          else
+          {
+            throw std::invalid_argument(
+                std::format("[FrenkelLadd]: unsupported special_bonds token '{}' at {}", kw, ctx));
           }
         }
-        else
+        for (std::size_t m = 0; m < 3; ++m)
         {
-          throw std::invalid_argument(std::format("[FrenkelLadd]: unsupported special_bonds syntax at {}", ctx));
-        }
-        if (ff.specialLJ[0] != 0.0 || ff.specialLJ[1] != 0.0 || ff.specialLJ[2] != 1.0)
-        {
-          throw std::invalid_argument(
-              std::format("[FrenkelLadd]: only special_bonds lj/coul 0.0 0.0 1.0 is supported at {}", ctx));
+          if (!(ff.specialLJ[m] >= 0.0 && ff.specialLJ[m] <= 1.0) ||
+              !(ff.specialCoulomb[m] >= 0.0 && ff.specialCoulomb[m] <= 1.0))
+          {
+            throw std::invalid_argument(
+                std::format("[FrenkelLadd]: special_bonds weights must lie in [0, 1] at {}", ctx));
+          }
         }
       }
       else if (cmd == "pair_modify")
@@ -1262,13 +1370,44 @@ void writeLammpsForceFieldFiles(const std::filesystem::path& stylesPath, const s
       throw std::runtime_error(std::format("[FrenkelLadd]: cannot write styles file '{}'", stylesPath.string()));
     }
     std::print(sout, "units real\natom_style full\nboundary p p p\n");
-    std::print(sout, "pair_style lj/cut {:.17g}\n", ff.cutoffA);
+    if (ff.dielectric != 1.0)
+    {
+      std::print(sout, "dielectric {:.17g}\n", ff.dielectric);
+    }
+    const double rcCoul = (ff.coulombCutoffA > 0.0) ? ff.coulombCutoffA : ff.cutoffA;
+    if (ff.coulombStyle == FLCoulombStyle::None)
+    {
+      std::print(sout, "pair_style lj/cut {:.17g}\n", ff.cutoffA);
+    }
+    else if (ff.coulombStyle == FLCoulombStyle::Cut)
+    {
+      if (std::abs(rcCoul - ff.cutoffA) < 1.0e-14)
+        std::print(sout, "pair_style lj/cut/coul/cut {:.17g}\n", ff.cutoffA);
+      else
+        std::print(sout, "pair_style lj/cut/coul/cut {:.17g} {:.17g}\n", ff.cutoffA, rcCoul);
+    }
+    else
+    {
+      const std::string_view ps = (ff.coulombStyle == FLCoulombStyle::Dsf) ? "lj/cut/coul/dsf" : "lj/cut/coul/wolf";
+      if (std::abs(rcCoul - ff.cutoffA) < 1.0e-14)
+        std::print(sout, "pair_style {} {:.17g} {:.17g}\n", ps, ff.coulombAlpha, ff.cutoffA);
+      else
+        std::print(sout, "pair_style {} {:.17g} {:.17g} {:.17g}\n", ps, ff.coulombAlpha, ff.cutoffA, rcCoul);
+    }
     std::print(sout, "{}\n", formatStyleLine("bond_style", bondStyles));
     std::print(sout, "{}\n", formatStyleLine("angle_style", angleStyles));
     std::print(sout, "{}\n", formatStyleLine("dihedral_style", dihedralStyles));
     std::print(sout, "{}\n", formatStyleLine("improper_style", improperStyles));
-    std::print(sout, "special_bonds lj/coul {:.17g} {:.17g} {:.17g}\n", ff.specialLJ[0], ff.specialLJ[1],
-               ff.specialLJ[2]);
+    if (ff.specialLJ == ff.specialCoulomb)
+    {
+      std::print(sout, "special_bonds lj/coul {:.17g} {:.17g} {:.17g}\n", ff.specialLJ[0], ff.specialLJ[1],
+                 ff.specialLJ[2]);
+    }
+    else
+    {
+      std::print(sout, "special_bonds lj {:.17g} {:.17g} {:.17g} coul {:.17g} {:.17g} {:.17g}\n", ff.specialLJ[0],
+                 ff.specialLJ[1], ff.specialLJ[2], ff.specialCoulomb[0], ff.specialCoulomb[1], ff.specialCoulomb[2]);
+    }
     std::print(sout, "pair_modify mix {} shift {} tail no\n", ff.geometricMixing ? "geometric" : "arithmetic",
                ff.shiftPotential ? "yes" : "no");
   }
@@ -1970,6 +2109,15 @@ struct FLForceFieldEvaluator::ClusterWorkspace
     std::uint32_t shift3{};
   };
 
+  struct FastSpecialPairTerm
+  {
+    std::uint32_t s0{};
+    std::uint32_t s1{};
+    std::uint32_t shift1From0{};
+    double scaleLJ{0.0};
+    double scaleCoul{0.0};
+  };
+
   struct BondedTaskDesc
   {
     std::uint8_t kind{};
@@ -2055,7 +2203,17 @@ struct FLForceFieldEvaluator::ClusterWorkspace
   std::vector<FastDihedralTerm> fastDihedrals{};
   std::vector<FastImproperGroup> fastImproperGroups{};
   std::vector<FastFallbackImproper> fastFallbackImpropers{};
+  std::vector<FastSpecialPairTerm> fastSpecialPairs{};
   std::vector<BondedTaskDesc> bondedTasks{};
+
+  FLCoulombStyle coulStyle{FLCoulombStyle::None};
+  double ljRcSq{0.0};
+  double coulRcSq{0.0};
+  double qqrd2eEff{332.06371};
+  double coulAlpha{0.20};
+  double twoAlphaInvSqrtPi{0.0};
+  double coulShiftA{0.0};
+  double coulShiftB{0.0};
 
   // 4x4 Morton cluster nonbonded layout
   std::size_t iClusters{0};
@@ -2074,6 +2232,7 @@ struct FLForceFieldEvaluator::ClusterWorkspace
   std::vector<AlignedDouble4> localX{};
   std::vector<AlignedDouble4> localY{};
   std::vector<AlignedDouble4> localZ{};
+  std::vector<AlignedDouble4> localCharge{};
   std::vector<std::uint16_t> localType{};
   std::vector<std::size_t> iRowOffset{};
 
@@ -2580,6 +2739,151 @@ double evalClusterTilePortable(FLForceFieldEvaluator::ClusterWorkspace& cw,
     return 0.0;
   }
 }
+
+template <bool ComputeEnergy>
+std::pair<double, double> evalClusterTileLjCoulombPortable(
+    FLForceFieldEvaluator::ClusterWorkspace& cw, const FLForceFieldEvaluator::ClusterWorkspace::ClusterTile& tile,
+    FLForceFieldEvaluator::ClusterWorkspace::PerThreadClusterData& td, bool usePruned,
+    std::atomic<int>& errCode) noexcept
+{
+  const std::size_t icCount = tile.icEnd - tile.icBegin;
+  const std::uint32_t* bStart = usePruned ? tile.prunedStart.data() : tile.outerStart.data();
+  const std::uint32_t* bJC = usePruned ? tile.prunedJC.data() : tile.outerJC.data();
+  const std::uint32_t* bMask = usePruned ? tile.prunedMask.data() : tile.outerMask.data();
+  const double ljRcSq = cw.ljRcSq;
+  const double coulRcSq = cw.coulRcSq;
+  const double maxPairRcSq = std::max(ljRcSq, coulRcSq);
+  const bool isCutCoul = (cw.coulStyle == FLCoulombStyle::Cut);
+
+  ExactAccumulator eVdwAcc{};
+  ExactAccumulator eCoulAcc{};
+  for (std::size_t localIC = 0; localIC < icCount; ++localIC)
+  {
+    const std::size_t ic = tile.icBegin + localIC;
+    const std::size_t i0 = ic * 4uz;
+    const double* xi = cw.localX[ic].v;
+    const double* yi = cw.localY[ic].v;
+    const double* zi = cw.localZ[ic].v;
+    const double* qi = cw.localCharge[ic].v;
+    double fix[4] = {0.0, 0.0, 0.0, 0.0};
+    double fiy[4] = {0.0, 0.0, 0.0, 0.0};
+    double fiz[4] = {0.0, 0.0, 0.0, 0.0};
+    double eVdwCluster = 0.0;
+    double eCoulCluster = 0.0;
+
+    for (std::uint32_t e = bStart[localIC]; e < bStart[localIC + 1uz]; ++e)
+    {
+      const std::uint32_t jc = bJC[e];
+      const std::uint32_t mask16 = bMask[e];
+      const std::size_t j0 = static_cast<std::size_t>(jc) * 4uz;
+      const double* xj = cw.localX[jc].v;
+      const double* yj = cw.localY[jc].v;
+      const double* zj = cw.localZ[jc].v;
+      const double* qj = cw.localCharge[jc].v;
+      double* fjx = td.clusterJFx[jc].v;
+      double* fjy = td.clusterJFy[jc].v;
+      double* fjz = td.clusterJFz[jc].v;
+
+      for (std::uint32_t a = 0; a < 4u; ++a)
+      {
+        const std::uint32_t bits = (mask16 >> (4u * a)) & 0xFu;
+        if (bits == 0u) continue;
+        const std::size_t row = cw.iRowOffset[i0 + a];
+        const double qia = qi[a];
+        for (std::uint32_t l = 0; l < 4u; ++l)
+        {
+          if (((bits >> l) & 1u) == 0u) continue;
+          const double dx = xj[l] - xi[a];
+          const double dy = yj[l] - yi[a];
+          const double dz = zj[l] - zi[a];
+          const double rSq = dx * dx + dy * dy + dz * dz;
+          if (rSq >= maxPairRcSq) continue;
+          if (!(rSq > 1.0e-16)) [[unlikely]]
+          {
+            errCode.store(3, std::memory_order_relaxed);
+            return {0.0, 0.0};
+          }
+          const double r2inv = 1.0 / rSq;
+          double fpair = 0.0;
+          if (rSq < ljRcSq)
+          {
+            const std::size_t idx = row + cw.localType[j0 + l];
+            const double lj3 = cw.lj3Table[idx];
+            if (lj3 != 0.0)
+            {
+              const double r6inv = r2inv * r2inv * r2inv;
+              if constexpr (ComputeEnergy)
+              {
+                eVdwCluster += r6inv * (lj3 * r6inv - cw.lj4Table[idx]) - cw.ljOffsetTable[idx];
+              }
+              fpair += r2inv * r6inv * (cw.lj1Table[idx] * r6inv - cw.lj2Table[idx]);
+            }
+          }
+          const double qq = qia * qj[l];
+          if (rSq < coulRcSq && qq != 0.0)
+          {
+            const double r = std::sqrt(rSq);
+            const double rinv = 1.0 / r;
+            const double cqq = cw.qqrd2eEff * qq;
+            if (isCutCoul)
+            {
+              if constexpr (ComputeEnergy)
+              {
+                eCoulCluster += cqq * (rinv - cw.coulShiftB);
+              }
+              fpair += cqq * rinv * r2inv;
+            }
+            else
+            {
+              const double ar = cw.coulAlpha * r;
+              const double erfcVal = std::erfc(ar);
+              const double expVal = std::exp(-ar * ar);
+              if constexpr (ComputeEnergy)
+              {
+                eCoulCluster += cqq * (erfcVal * rinv - cw.coulShiftB + cw.coulShiftA * r);
+              }
+              const double fScalar = cqq * (erfcVal * r2inv + cw.twoAlphaInvSqrtPi * expVal * rinv - cw.coulShiftA);
+              fpair += fScalar * rinv;
+            }
+          }
+          if (fpair != 0.0)
+          {
+            const double gx = fpair * dx;
+            const double gy = fpair * dy;
+            const double gz = fpair * dz;
+            fix[a] -= gx;
+            fiy[a] -= gy;
+            fiz[a] -= gz;
+            fjx[l] += gx;
+            fjy[l] += gy;
+            fjz[l] += gz;
+          }
+        }
+      }
+    }
+    for (std::size_t a = 0; a < 4; ++a)
+    {
+      cw.clusterIFx[ic].v[a] = fix[a];
+      cw.clusterIFy[ic].v[a] = fiy[a];
+      cw.clusterIFz[ic].v[a] = fiz[a];
+    }
+    if constexpr (ComputeEnergy)
+    {
+      if (eVdwCluster != 0.0) eVdwAcc.add(eVdwCluster);
+      if (eCoulCluster != 0.0) eCoulAcc.add(eCoulCluster);
+    }
+  }
+  if constexpr (ComputeEnergy)
+  {
+    return {eVdwAcc.total(), eCoulAcc.total()};
+  }
+  else
+  {
+    (void)eVdwAcc;
+    (void)eCoulAcc;
+    return {0.0, 0.0};
+  }
+}
 }  // namespace
 
 FLForceFieldEvaluator::FLForceFieldEvaluator() = default;
@@ -2597,9 +2901,9 @@ FLState FLForceFieldEvaluator::makeInitialState(const FLLammpsDataFile& data, co
   for (std::size_t slot = 0; slot < state.atoms.size(); ++slot)
   {
     const FLAtomRecord& atom = state.atoms[slot];
-    if (std::abs(atom.charge) > 1.0e-15)
+    if (!isFiniteValue(atom.charge))
     {
-      throw std::invalid_argument("[FrenkelLadd]: non-zero atomic charge encountered in neutral R2-P evaluator");
+      throw std::invalid_argument("[FrenkelLadd]: non-finite atomic charge in input structure");
     }
     state.idToSlot[atom.id] = slot;
     double mass = 0.0;
@@ -2659,9 +2963,87 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
   }
 
   this->typeBySlot.resize(this->atomCount);
+  this->chargeBySlot.resize(this->atomCount);
+  double sumChargeSq = 0.0;
+  bool anyNonzeroCharge = false;
   for (std::size_t slot = 0; slot < this->atomCount; ++slot)
   {
     this->typeBySlot[slot] = static_cast<std::uint16_t>(initial.atoms[slot].type);
+    const double q = initial.atoms[slot].charge;
+    if (!std::isfinite(q))
+    {
+      throw std::invalid_argument("[FrenkelLadd]: non-finite partial charge in input atoms");
+    }
+    this->chargeBySlot[slot] = q;
+    if (q != 0.0) anyNonzeroCharge = true;
+    sumChargeSq += q * q;
+  }
+
+  if (!(parameters.cutoffA > 0.0) || !(parameters.dielectric > 0.0))
+  {
+    throw std::invalid_argument("[FrenkelLadd]: cutoffA and dielectric must be positive");
+  }
+  for (std::size_t m = 0; m < 3; ++m)
+  {
+    if (!std::isfinite(parameters.specialLJ[m]) || parameters.specialLJ[m] < 0.0 || parameters.specialLJ[m] > 1.0 ||
+        !std::isfinite(parameters.specialCoulomb[m]) || parameters.specialCoulomb[m] < 0.0 ||
+        parameters.specialCoulomb[m] > 1.0)
+    {
+      throw std::invalid_argument("[FrenkelLadd]: specialLJ and specialCoulomb weights must lie in [0, 1]");
+    }
+  }
+
+  this->ljCutoffA = parameters.cutoffA;
+  this->coulCutoffA = (parameters.coulombStyle != FLCoulombStyle::None)
+                          ? ((parameters.coulombCutoffA > 0.0) ? parameters.coulombCutoffA : parameters.cutoffA)
+                          : 0.0;
+  if (parameters.coulombStyle != FLCoulombStyle::None && !(this->coulCutoffA > 0.0))
+  {
+    throw std::invalid_argument("[FrenkelLadd]: coulombCutoffA must be positive");
+  }
+  if ((parameters.coulombStyle == FLCoulombStyle::Dsf || parameters.coulombStyle == FLCoulombStyle::Wolf) &&
+      !(parameters.coulombAlpha > 0.0))
+  {
+    throw std::invalid_argument("[FrenkelLadd]: coulombAlpha must be positive for Dsf/Wolf electrostatics");
+  }
+
+  this->hasActiveCoulomb = (parameters.coulombStyle != FLCoulombStyle::None) && anyNonzeroCharge;
+  this->maxCutoffA = this->hasActiveCoulomb ? std::max(this->ljCutoffA, this->coulCutoffA) : this->ljCutoffA;
+  constexpr double kLammpsQqrd2eReal = 332.06371;
+  this->qqrd2eEff = kLammpsQqrd2eReal / parameters.dielectric;
+  this->coulAlpha = parameters.coulombAlpha;
+  this->coulShiftA = 0.0;
+  this->coulShiftB = 0.0;
+  this->selfCoulombEnergyKcalMol = 0.0;
+
+  if (this->hasActiveCoulomb)
+  {
+    const double rc = this->coulCutoffA;
+    if (parameters.coulombStyle == FLCoulombStyle::Cut)
+    {
+      this->coulShiftA = 0.0;
+      this->coulShiftB = parameters.shiftPotential ? (1.0 / rc) : 0.0;
+      this->selfCoulombEnergyKcalMol = 0.0;
+    }
+    else
+    {
+      const double twoBySqrtPi = 2.0 / std::sqrt(std::numbers::pi);
+      const double arc = this->coulAlpha * rc;
+      const double erfcC = std::erfc(arc);
+      const double expC = std::exp(-arc * arc);
+      if (parameters.coulombStyle == FLCoulombStyle::Dsf)
+      {
+        this->coulShiftA = (erfcC / (rc * rc)) + (twoBySqrtPi * this->coulAlpha * expC / rc);
+        this->coulShiftB = (erfcC / rc) + this->coulShiftA * rc;
+      }
+      else
+      {
+        this->coulShiftA = 0.0;
+        this->coulShiftB = erfcC / rc;
+      }
+      this->selfCoulombEnergyKcalMol =
+          -this->qqrd2eEff * (0.5 * this->coulShiftB + (this->coulAlpha / std::sqrt(std::numbers::pi))) * sumChargeSq;
+    }
   }
 
   const std::size_t stride = this->maxAtomType + 1;
@@ -2922,44 +3304,140 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
     }
   }
 
-  // Build exact 1-2 and 1-3 covalently excluded pairs keyed by unwrapped periodic offset (Sec. 3.2).
-  auto addExcludedPair = [&](std::size_t a, std::size_t b, const int3& offsetBFromA)
+  // Build exact shortest-path 1-2, 1-3, and (when scaled) 1-4 topological pairs keyed by unwrapped periodic offset.
+  auto makeCanonicalPairKey = [](std::size_t a, std::size_t b,
+                                 const int3& offsetBFromA) -> std::optional<ExcludedPairKey>
   {
-    if (a == b && offsetBFromA == int3(0, 0, 0)) return;
-    if (a <= b)
+    if (a == b && offsetBFromA == int3(0, 0, 0)) return std::nullopt;
+    if (a < b)
     {
-      this->excluded12And13.push_back(ExcludedPairKey{a, b, offsetBFromA.x, offsetBFromA.y, offsetBFromA.z});
+      return ExcludedPairKey{a, b, offsetBFromA.x, offsetBFromA.y, offsetBFromA.z};
     }
-    else
+    if (b < a)
     {
-      this->excluded12And13.push_back(ExcludedPairKey{b, a, -offsetBFromA.x, -offsetBFromA.y, -offsetBFromA.z});
+      return ExcludedPairKey{b, a, -offsetBFromA.x, -offsetBFromA.y, -offsetBFromA.z};
     }
+    // Periodic self-image (a == b, offset != 0): canonicalize to lexicographically positive offset
+    if (std::tie(offsetBFromA.x, offsetBFromA.y, offsetBFromA.z) > std::make_tuple(0, 0, 0))
+    {
+      return ExcludedPairKey{a, a, offsetBFromA.x, offsetBFromA.y, offsetBFromA.z};
+    }
+    return ExcludedPairKey{a, a, -offsetBFromA.x, -offsetBFromA.y, -offsetBFromA.z};
   };
 
+  std::vector<ExcludedPairKey> dist1Pairs;
+  std::vector<ExcludedPairKey> dist2Pairs;
   for (std::size_t u = 0; u < this->atomCount; ++u)
   {
     for (const auto& [v, offVFromU] : adjacency[u])
     {
-      if (u < v)
+      if (u <= v)
       {
-        addExcludedPair(u, v, offVFromU);
+        if (const auto k1 = makeCanonicalPairKey(u, v, offVFromU); k1.has_value()) dist1Pairs.push_back(*k1);
       }
       for (const auto& [w, offWFromV] : adjacency[v])
       {
-        if (w == u && (offVFromU + offWFromV) == int3(0, 0, 0)) continue;
-        addExcludedPair(u, w, offVFromU + offWFromV);
+        if (const auto k2 = makeCanonicalPairKey(u, w, offVFromU + offWFromV); k2.has_value())
+          dist2Pairs.push_back(*k2);
       }
     }
   }
-  std::ranges::sort(this->excluded12And13);
-  const auto uniqueEnd = std::ranges::unique(this->excluded12And13);
-  this->excluded12And13.erase(uniqueEnd.begin(), uniqueEnd.end());
+  auto sortAndUnique = [](std::vector<ExcludedPairKey>& vec)
+  {
+    std::ranges::sort(vec);
+    const auto uEnd = std::ranges::unique(vec);
+    vec.erase(uEnd.begin(), uEnd.end());
+  };
+  sortAndUnique(dist1Pairs);
+  sortAndUnique(dist2Pairs);
+  {
+    std::vector<ExcludedPairKey> filtered2;
+    filtered2.reserve(dist2Pairs.size());
+    std::ranges::set_difference(dist2Pairs, dist1Pairs, std::back_inserter(filtered2));
+    dist2Pairs = std::move(filtered2);
+  }
+
+  const bool needExclude14 =
+      (parameters.specialLJ[2] != 1.0) || (this->hasActiveCoulomb && parameters.specialCoulomb[2] != 1.0);
+  std::vector<ExcludedPairKey> dist3Pairs;
+  if (needExclude14)
+  {
+    for (const ExcludedPairKey& p2 : dist2Pairs)
+    {
+      const int3 offBFromA(p2.ox, p2.oy, p2.oz);
+      for (const auto& [z, offZFromB] : adjacency[p2.slotB])
+      {
+        if (const auto k3 = makeCanonicalPairKey(p2.slotA, z, offBFromA + offZFromB); k3.has_value())
+        {
+          dist3Pairs.push_back(*k3);
+        }
+      }
+      if (p2.slotA != p2.slotB)
+      {
+        const int3 offAFromB(-p2.ox, -p2.oy, -p2.oz);
+        for (const auto& [z, offZFromA] : adjacency[p2.slotA])
+        {
+          if (const auto k3 = makeCanonicalPairKey(p2.slotB, z, offAFromB + offZFromA); k3.has_value())
+          {
+            dist3Pairs.push_back(*k3);
+          }
+        }
+      }
+    }
+    sortAndUnique(dist3Pairs);
+    std::vector<ExcludedPairKey> tmp3;
+    tmp3.reserve(dist3Pairs.size());
+    std::ranges::set_difference(dist3Pairs, dist1Pairs, std::back_inserter(tmp3));
+    std::vector<ExcludedPairKey> filtered3;
+    filtered3.reserve(tmp3.size());
+    std::ranges::set_difference(tmp3, dist2Pairs, std::back_inserter(filtered3));
+    dist3Pairs = std::move(filtered3);
+  }
+
+  auto pushToVerletExclusion = [&](const ExcludedPairKey& k)
+  {
+    this->excluded12And13.push_back(k);
+    if (k.slotA == k.slotB)
+    {
+      this->excluded12And13.push_back(ExcludedPairKey{k.slotA, k.slotB, -k.ox, -k.oy, -k.oz});
+    }
+  };
+  for (const ExcludedPairKey& k : dist1Pairs) pushToVerletExclusion(k);
+  for (const ExcludedPairKey& k : dist2Pairs) pushToVerletExclusion(k);
+  if (needExclude14)
+  {
+    for (const ExcludedPairKey& k : dist3Pairs) pushToVerletExclusion(k);
+  }
+  sortAndUnique(this->excluded12And13);
 
   this->excludedByMinSlot.assign(this->atomCount, {});
   for (const ExcludedPairKey& key : this->excluded12And13)
   {
     this->excludedByMinSlot[key.slotA].push_back(
         ExcludedTarget{static_cast<std::uint32_t>(key.slotB), key.ox, key.oy, key.oz});
+  }
+
+  auto emitSpecialPairsForBand = [&](const std::vector<ExcludedPairKey>& band, double wLJ, double wCoul)
+  {
+    for (const ExcludedPairKey& k : band)
+    {
+      const std::size_t tA = this->typeBySlot[k.slotA];
+      const std::size_t tB = this->typeBySlot[k.slotB];
+      const bool activeLJ = (wLJ != 0.0) && (this->ljPrecompTable[tA * stride + tB].lj3 != 0.0);
+      const bool activeCoul = this->hasActiveCoulomb &&
+                              (this->chargeBySlot[k.slotA] * this->chargeBySlot[k.slotB] != 0.0) &&
+                              ((parameters.coulombStyle == FLCoulombStyle::Cut) ? (wCoul != 0.0) : true);
+      if (activeLJ || activeCoul)
+      {
+        this->specialPairs.push_back(FLSpecialPairTerm{k.slotA, k.slotB, int3(k.ox, k.oy, k.oz), wLJ, wCoul});
+      }
+    }
+  };
+  emitSpecialPairsForBand(dist1Pairs, parameters.specialLJ[0], parameters.specialCoulomb[0]);
+  emitSpecialPairsForBand(dist2Pairs, parameters.specialLJ[1], parameters.specialCoulomb[1]);
+  if (needExclude14)
+  {
+    emitSpecialPairsForBand(dist3Pairs, parameters.specialLJ[2], parameters.specialCoulomb[2]);
   }
 
   this->buildRx.resize(this->atomCount, 0.0);
@@ -2985,8 +3463,16 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
   ClusterWorkspace& cw = *this->clusterWorkspace;
   cw.hasAvx2 = cpuSupportsAvx2AndFma();
   cw.pruneSkinA = (this->neighborSkinA >= 1.0) ? (0.35 * this->neighborSkinA) : 0.0;
-  const double innerCut = this->params.cutoffA + cw.pruneSkinA + 1.0e-4;
+  const double innerCut = this->maxCutoffA + cw.pruneSkinA + 1.0e-4;
   cw.innerCutoffSq = innerCut * innerCut;
+  cw.coulStyle = this->hasActiveCoulomb ? parameters.coulombStyle : FLCoulombStyle::None;
+  cw.ljRcSq = this->ljCutoffA * this->ljCutoffA;
+  cw.coulRcSq = this->coulCutoffA * this->coulCutoffA;
+  cw.qqrd2eEff = this->qqrd2eEff;
+  cw.coulAlpha = this->coulAlpha;
+  cw.twoAlphaInvSqrtPi = (2.0 * this->coulAlpha) / std::sqrt(std::numbers::pi);
+  cw.coulShiftA = this->coulShiftA;
+  cw.coulShiftB = this->coulShiftB;
 
   cw.lj1Table.resize(this->ljPrecompTable.size());
   cw.lj2Table.resize(this->ljPrecompTable.size());
@@ -3191,11 +3677,22 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
           ClusterWorkspace::BondedTaskDesc{kind, static_cast<std::uint32_t>(beg), static_cast<std::uint32_t>(end)});
     }
   };
+  cw.fastSpecialPairs.reserve(this->specialPairs.size());
+  for (const FLSpecialPairTerm& sp : this->specialPairs)
+  {
+    cw.fastSpecialPairs.push_back(ClusterWorkspace::FastSpecialPairTerm{
+        static_cast<std::uint32_t>(sp.slotA), static_cast<std::uint32_t>(sp.slotB),
+        registerBondedShift(sp.unwrappedOffsetBFromA), sp.scaleLJ, sp.scaleCoul});
+  }
+  std::ranges::sort(cw.fastSpecialPairs,
+                    [&](const auto& a, const auto& b) { return initMorton[a.s0] < initMorton[b.s0]; });
+
   appendBondedTasks(0u, cw.fastBonds.size(), 256uz);
   appendBondedTasks(1u, cw.fastAngles.size(), 256uz);
   appendBondedTasks(2u, cw.fastDihedrals.size(), 192uz);
   appendBondedTasks(3u, cw.fastImproperGroups.size(), 64uz);
   appendBondedTasks(4u, cw.fastFallbackImpropers.size(), 64uz);
+  appendBondedTasks(5u, cw.fastSpecialPairs.size(), 256uz);
 
   cw.threadData.resize(this->threadCount);
   for (std::size_t t = 0; t < this->threadCount; ++t)
@@ -3373,7 +3870,7 @@ void FLForceFieldEvaluator::ensureNeighborList(const FLState& state)
 void FLForceFieldEvaluator::rebuildNeighborListFromEvalR(const FLCell& cell)
 {
   ClusterWorkspace& cw = *this->clusterWorkspace;
-  const double buildRadius = this->params.cutoffA + this->neighborSkinA;
+  const double buildRadius = this->maxCutoffA + this->neighborSkinA;
   const double buildRadiusSq = buildRadius * buildRadius;
   const double3 widths = cell.perpendicularHeights();
   const bool wantCluster = (cell.minimumPerpendicularHeight() > buildRadius);
@@ -4013,6 +4510,7 @@ void FLForceFieldEvaluator::rebuildNeighborListFromEvalR(const FLCell& cell)
     cw.localX.resize(cw.jClusters);
     cw.localY.resize(cw.jClusters);
     cw.localZ.resize(cw.jClusters);
+    cw.localCharge.assign(cw.jClusters, AlignedDouble4{});
     cw.pruneLocalX.resize(cw.jClusters);
     cw.pruneLocalY.resize(cw.jClusters);
     cw.pruneLocalZ.resize(cw.jClusters);
@@ -4026,10 +4524,14 @@ void FLForceFieldEvaluator::rebuildNeighborListFromEvalR(const FLCell& cell)
       const std::uint16_t tp = this->typeBySlot[s];
       cw.localType[k] = tp;
       cw.iRowOffset[k] = static_cast<std::size_t>(tp) * stride;
+      cw.localCharge[k >> 2u].v[k & 3u] = this->chargeBySlot[s];
     }
     for (std::size_t gs = 0; gs < cw.nGhosts; ++gs)
     {
-      cw.localType[cw.iPadded + gs] = this->typeBySlot[cw.ghostSlot[gs]];
+      const std::size_t jLoc = cw.iPadded + gs;
+      const std::uint32_t s = cw.ghostSlot[gs];
+      cw.localType[jLoc] = this->typeBySlot[s];
+      cw.localCharge[jLoc >> 2u].v[jLoc & 3u] = this->chargeBySlot[s];
     }
 
     cw.clusterIFx.assign(cw.iClusters, AlignedDouble4{});
@@ -4633,66 +5135,39 @@ void FLForceFieldEvaluator::executeBondedTask(std::size_t taskIdx, std::size_t t
     return;
   }
 
-  // desc.kind == 4u: fallback impropers
-  ExactAccumulator eImpAcc{};
-  double eImpBlk = 0.0;
-  for (std::size_t idx = beg; idx < end; ++idx)
+  if (desc.kind == 4u)
   {
-    const ClusterWorkspace::FastFallbackImproper& term = cw.fastFallbackImpropers[idx];
-    const FLImproperCoeff& coeff = this->improperCoeffsFlat[term.coeffType];
-    const double cx = px[term.s0];
-    const double cy = py[term.s0];
-    const double cz = pz[term.s0];
-    const double3 u((px[term.s1] - cx) + bshX[term.shift1], (py[term.s1] - cy) + bshY[term.shift1],
-                    (pz[term.s1] - cz) + bshZ[term.shift1]);
-    const double3 v((px[term.s2] - cx) + bshX[term.shift2], (py[term.s2] - cy) + bshY[term.shift2],
-                    (pz[term.s2] - cz) + bshZ[term.shift2]);
-    const double3 w((px[term.s3] - cx) + bshX[term.shift3], (py[term.s3] - cy) + bshY[term.shift3],
-                    (pz[term.s3] - cz) + bshZ[term.shift3]);
-    CosineDerivatives cd{};
-    if (!cosineWithGradientsNoThrow(double3::cross(u, v), w, cd)) [[unlikely]]
+    ExactAccumulator eImpAcc{};
+    double eImpBlk = 0.0;
+    for (std::size_t idx = beg; idx < end; ++idx)
     {
-      this->evalErrorCode.store(2, std::memory_order_relaxed);
-      return;
-    }
-    const double sAbs = std::sqrt(std::max(0.0, 1.0 - cd.cosAngle * cd.cosAngle));
-    if (coeff.style == FLImproperStyle::HarmonicAngle)
-    {
-      const double chi = std::asin(cd.cosAngle);
-      const double dChi = chi - coeff.c0;
-      if (computeEnergy)
+      const ClusterWorkspace::FastFallbackImproper& term = cw.fastFallbackImpropers[idx];
+      const FLImproperCoeff& coeff = this->improperCoeffsFlat[term.coeffType];
+      const double cx = px[term.s0];
+      const double cy = py[term.s0];
+      const double cz = pz[term.s0];
+      const double3 u((px[term.s1] - cx) + bshX[term.shift1], (py[term.s1] - cy) + bshY[term.shift1],
+                      (pz[term.s1] - cz) + bshZ[term.shift1]);
+      const double3 v((px[term.s2] - cx) + bshX[term.shift2], (py[term.s2] - cy) + bshY[term.shift2],
+                      (pz[term.s2] - cz) + bshZ[term.shift2]);
+      const double3 w((px[term.s3] - cx) + bshX[term.shift3], (py[term.s3] - cy) + bshY[term.shift3],
+                      (pz[term.s3] - cz) + bshZ[term.shift3]);
+      CosineDerivatives cd{};
+      if (!cosineWithGradientsNoThrow(double3::cross(u, v), w, cd)) [[unlikely]]
       {
-        eImpBlk += coeff.kKcalMol * dChi * dChi;
+        this->evalErrorCode.store(2, std::memory_order_relaxed);
+        return;
       }
-      const double g = (2.0 * coeff.kKcalMol * dChi) / std::max(sAbs, 1.0e-12);
-      if (computeVirial)
+      const double sAbs = std::sqrt(std::max(0.0, 1.0 - cd.cosAngle * cd.cosAngle));
+      if (coeff.style == FLImproperStyle::HarmonicAngle)
       {
-        accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s1, u,
-                                        g * double3::cross(v, cd.gradU));
-        accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s2, v,
-                                        g * double3::cross(cd.gradU, u));
-        accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s3, w, g * cd.gradV);
-      }
-      else
-      {
-        accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s1, g * double3::cross(v, cd.gradU));
-        accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s2, g * double3::cross(cd.gradU, u));
-        accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s3, g * cd.gradV);
-      }
-    }
-    else
-    {
-      const double3 uHat = u / u.length();
-      const double3 vHat = v / v.length();
-      const double signS = (double3::dot(w, uHat + vHat) > 0.0) ? -1.0 : 1.0;
-      const double s = signS * sAbs;
-      if (computeEnergy)
-      {
-        eImpBlk += coeff.kKcalMol * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
-      }
-      if (sAbs > 1.0e-12)
-      {
-        const double g = -coeff.kKcalMol * (coeff.c1 + 4.0 * coeff.c2 * s) * (cd.cosAngle / s);
+        const double chi = std::asin(cd.cosAngle);
+        const double dChi = chi - coeff.c0;
+        if (computeEnergy)
+        {
+          eImpBlk += coeff.kKcalMol * dChi * dChi;
+        }
+        const double g = (2.0 * coeff.kKcalMol * dChi) / std::max(sAbs, 1.0e-12);
         if (computeVirial)
         {
           accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s1, u,
@@ -4708,12 +5183,158 @@ void FLForceFieldEvaluator::executeBondedTask(std::size_t taskIdx, std::size_t t
           accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s3, g * cd.gradV);
         }
       }
+      else
+      {
+        const double3 uHat = u / u.length();
+        const double3 vHat = v / v.length();
+        const double signS = (double3::dot(w, uHat + vHat) > 0.0) ? -1.0 : 1.0;
+        const double s = signS * sAbs;
+        if (computeEnergy)
+        {
+          eImpBlk += coeff.kKcalMol * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
+        }
+        if (sAbs > 1.0e-12)
+        {
+          const double g = -coeff.kKcalMol * (coeff.c1 + 4.0 * coeff.c2 * s) * (cd.cosAngle / s);
+          if (computeVirial)
+          {
+            accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s1, u,
+                                            g * double3::cross(v, cd.gradU));
+            accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s2, v,
+                                            g * double3::cross(cd.gradU, u));
+            accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s3, w, g * cd.gradV);
+          }
+          else
+          {
+            accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s1, g * double3::cross(v, cd.gradU));
+            accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s2, g * double3::cross(cd.gradU, u));
+            accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s3, g * cd.gradV);
+          }
+        }
+      }
     }
+    if (computeEnergy)
+    {
+      if (eImpBlk != 0.0) eImpAcc.add(eImpBlk);
+      scratch.eimp += eImpAcc.total();
+    }
+    return;
+  }
+
+  // desc.kind == 5u: scaled 1-2 / 1-3 / 1-4 LJ & intramolecular Coulomb exclusion/scaling pairs
+  const std::size_t stride = this->maxAtomType + 1uz;
+  const std::uint16_t* __restrict types = this->typeBySlot.data();
+  const double* __restrict qSlot = this->chargeBySlot.data();
+  const double ljRcSq = cw.ljRcSq;
+  const double coulRcSq = cw.coulRcSq;
+  const bool activeCoul = this->hasActiveCoulomb;
+  const bool isCutCoul = (cw.coulStyle == FLCoulombStyle::Cut);
+
+  ExactAccumulator eVdwAcc{};
+  ExactAccumulator eCoulAcc{};
+  double vxx = 0.0, vyy = 0.0, vzz = 0.0, vxy = 0.0, vxz = 0.0, vyz = 0.0;
+
+  for (std::size_t idx = beg; idx < end; ++idx)
+  {
+    const ClusterWorkspace::FastSpecialPairTerm& sp = cw.fastSpecialPairs[idx];
+    const double dx = (px[sp.s1] - px[sp.s0]) + bshX[sp.shift1From0];
+    const double dy = (py[sp.s1] - py[sp.s0]) + bshY[sp.shift1From0];
+    const double dz = (pz[sp.s1] - pz[sp.s0]) + bshZ[sp.shift1From0];
+    const double rSq = dx * dx + dy * dy + dz * dz;
+    if (!(rSq > 1.0e-16)) [[unlikely]]
+    {
+      this->evalErrorCode.store(3, std::memory_order_relaxed);
+      return;
+    }
+    const double r2inv = 1.0 / rSq;
+    double fpair = 0.0;
+
+    if (sp.scaleLJ != 0.0 && rSq < ljRcSq)
+    {
+      const FLLJPairPrecomp& p = this->ljPrecompTable[static_cast<std::size_t>(types[sp.s0]) * stride +
+                                                      static_cast<std::size_t>(types[sp.s1])];
+      if (p.lj3 != 0.0)
+      {
+        const double r6inv = r2inv * r2inv * r2inv;
+        if (computeEnergy)
+        {
+          eVdwAcc.add(sp.scaleLJ * (r6inv * (p.lj3 * r6inv - p.lj4) - p.offset));
+        }
+        fpair += sp.scaleLJ * r2inv * r6inv * (p.lj1 * r6inv - p.lj2);
+      }
+    }
+
+    if (activeCoul && rSq < coulRcSq)
+    {
+      const double qq = qSlot[sp.s0] * qSlot[sp.s1];
+      if (qq != 0.0)
+      {
+        const double r = std::sqrt(rSq);
+        const double rinv = 1.0 / r;
+        const double cqq = cw.qqrd2eEff * qq;
+        if (isCutCoul)
+        {
+          if (sp.scaleCoul != 0.0)
+          {
+            if (computeEnergy) eCoulAcc.add(sp.scaleCoul * cqq * (rinv - cw.coulShiftB));
+            fpair += sp.scaleCoul * cqq * rinv * r2inv;
+          }
+        }
+        else
+        {
+          const double ar = cw.coulAlpha * r;
+          const double erfcVal = std::erfc(ar);
+          const double expVal = std::exp(-ar * ar);
+          const double exclOneMinusW = 1.0 - sp.scaleCoul;
+          if (computeEnergy)
+          {
+            eCoulAcc.add(cqq * ((erfcVal - exclOneMinusW) * rinv - cw.coulShiftB + cw.coulShiftA * r));
+          }
+          const double fScalar =
+              cqq * ((erfcVal - exclOneMinusW) * r2inv + cw.twoAlphaInvSqrtPi * expVal * rinv - cw.coulShiftA);
+          fpair += fScalar * rinv;
+        }
+      }
+    }
+
+    if (fpair != 0.0)
+    {
+      const double gx = fpair * dx;
+      const double gy = fpair * dy;
+      const double gz = fpair * dz;
+      bfx[sp.s0] -= gx;
+      bfy[sp.s0] -= gy;
+      bfz[sp.s0] -= gz;
+      bfx[sp.s1] += gx;
+      bfy[sp.s1] += gy;
+      bfz[sp.s1] += gz;
+      if (computeVirial)
+      {
+        vxx += dx * gx;
+        vyy += dy * gy;
+        vzz += dz * gz;
+        vxy += dx * gy;
+        vxz += dx * gz;
+        vyz += dy * gz;
+      }
+    }
+  }
+  if (computeVirial)
+  {
+    scratch.virial.m11 += vxx;
+    scratch.virial.m22 += vyy;
+    scratch.virial.m33 += vzz;
+    scratch.virial.m12 += vxy;
+    scratch.virial.m21 += vxy;
+    scratch.virial.m13 += vxz;
+    scratch.virial.m31 += vxz;
+    scratch.virial.m23 += vyz;
+    scratch.virial.m32 += vyz;
   }
   if (computeEnergy)
   {
-    if (eImpBlk != 0.0) eImpAcc.add(eImpBlk);
-    scratch.eimp += eImpAcc.total();
+    scratch.evdwl += eVdwAcc.total();
+    scratch.ecoul += eCoulAcc.total();
   }
 }
 
@@ -4737,9 +5358,16 @@ void FLForceFieldEvaluator::executeFallbackNonbondedRange(std::size_t atomBegin,
   const double* __restrict shX = this->evalShiftX.data();
   const double* __restrict shY = this->evalShiftY.data();
   const double* __restrict shZ = this->evalShiftZ.data();
-  const double rcSq = this->params.cutoffA * this->params.cutoffA;
+  const double* __restrict qSlot = this->chargeBySlot.data();
+  const ClusterWorkspace& cw = *this->clusterWorkspace;
+  const double ljRcSq = cw.ljRcSq;
+  const double coulRcSq = cw.coulRcSq;
+  const double maxPairRcSq = this->hasActiveCoulomb ? std::max(ljRcSq, coulRcSq) : ljRcSq;
+  const bool activeCoul = this->hasActiveCoulomb;
+  const bool isCutCoul = (cw.coulStyle == FLCoulombStyle::Cut);
 
   ExactAccumulator eVdwAcc{};
+  ExactAccumulator eCoulAcc{};
   double vxx = 0.0;
   double vyy = 0.0;
   double vzz = 0.0;
@@ -4752,11 +5380,13 @@ void FLForceFieldEvaluator::executeFallbackNonbondedRange(std::size_t atomBegin,
     const double xi = px[slotI];
     const double yi = py[slotI];
     const double zi = pz[slotI];
+    const double qi = qSlot[slotI];
     const FLLJPairPrecomp* __restrict rowLJ = &this->ljPrecompTable[static_cast<std::size_t>(types[slotI]) * stride];
     double fxi = 0.0;
     double fyi = 0.0;
     double fzi = 0.0;
     double eVdwAtomC = 0.0;
+    double eCoulAtomC = 0.0;
 
     for (std::uint32_t idx = cOffsets[slotI]; idx < cOffsets[slotI + 1uz]; ++idx)
     {
@@ -4765,42 +5395,79 @@ void FLForceFieldEvaluator::executeFallbackNonbondedRange(std::size_t atomBegin,
       const double dy = py[slotJ] - yi;
       const double dz = pz[slotJ] - zi;
       const double rSq = dx * dx + dy * dy + dz * dz;
-      if (rSq < rcSq)
+      if (rSq < maxPairRcSq)
       {
         if (!(rSq > 1.0e-16)) [[unlikely]]
         {
           this->evalErrorCode.store(3, std::memory_order_relaxed);
           return;
         }
-        const FLLJPairPrecomp& p = rowLJ[types[slotJ]];
-        if (p.lj3 == 0.0) continue;
         const double r2inv = 1.0 / rSq;
-        const double r6inv = r2inv * r2inv * r2inv;
-        if (computeEnergy) eVdwAtomC += r6inv * (p.lj3 * r6inv - p.lj4) - p.offset;
-        const double fpair = r2inv * r6inv * (p.lj1 * r6inv - p.lj2);
-        const double gx = fpair * dx;
-        const double gy = fpair * dy;
-        const double gz = fpair * dz;
-        fxi -= gx;
-        fyi -= gy;
-        fzi -= gz;
-        fx[slotJ] += gx;
-        fy[slotJ] += gy;
-        fz[slotJ] += gz;
-        if (computeVirial)
+        double fpair = 0.0;
+        if (rSq < ljRcSq)
         {
-          vxx += dx * gx;
-          vyy += dy * gy;
-          vzz += dz * gz;
-          vxy += dx * gy;
-          vxz += dx * gz;
-          vyz += dy * gz;
+          const FLLJPairPrecomp& p = rowLJ[types[slotJ]];
+          if (p.lj3 != 0.0)
+          {
+            const double r6inv = r2inv * r2inv * r2inv;
+            if (computeEnergy) eVdwAtomC += r6inv * (p.lj3 * r6inv - p.lj4) - p.offset;
+            fpair += r2inv * r6inv * (p.lj1 * r6inv - p.lj2);
+          }
+        }
+        if (activeCoul && rSq < coulRcSq)
+        {
+          const double qq = qi * qSlot[slotJ];
+          if (qq != 0.0)
+          {
+            const double r = std::sqrt(rSq);
+            const double rinv = 1.0 / r;
+            const double cqq = cw.qqrd2eEff * qq;
+            if (isCutCoul)
+            {
+              if (computeEnergy) eCoulAtomC += cqq * (rinv - cw.coulShiftB);
+              fpair += cqq * rinv * r2inv;
+            }
+            else
+            {
+              const double ar = cw.coulAlpha * r;
+              const double erfcVal = std::erfc(ar);
+              const double expVal = std::exp(-ar * ar);
+              if (computeEnergy) eCoulAtomC += cqq * (erfcVal * rinv - cw.coulShiftB + cw.coulShiftA * r);
+              fpair += cqq * (erfcVal * r2inv + cw.twoAlphaInvSqrtPi * expVal * rinv - cw.coulShiftA) * rinv;
+            }
+          }
+        }
+        if (fpair != 0.0)
+        {
+          const double gx = fpair * dx;
+          const double gy = fpair * dy;
+          const double gz = fpair * dz;
+          fxi -= gx;
+          fyi -= gy;
+          fzi -= gz;
+          fx[slotJ] += gx;
+          fy[slotJ] += gy;
+          fz[slotJ] += gz;
+          if (computeVirial)
+          {
+            vxx += dx * gx;
+            vyy += dy * gy;
+            vzz += dz * gz;
+            vxy += dx * gy;
+            vxz += dx * gz;
+            vyz += dy * gz;
+          }
         }
       }
     }
-    if (computeEnergy && eVdwAtomC != 0.0) eVdwAcc.add(eVdwAtomC);
+    if (computeEnergy)
+    {
+      if (eVdwAtomC != 0.0) eVdwAcc.add(eVdwAtomC);
+      if (eCoulAtomC != 0.0) eCoulAcc.add(eCoulAtomC);
+    }
 
     double eVdwAtomS = 0.0;
+    double eCoulAtomS = 0.0;
     for (std::uint32_t idx = sOffsets[slotI]; idx < sOffsets[slotI + 1uz]; ++idx)
     {
       const FLShiftedNeighbor nb = sTargets[idx];
@@ -4810,40 +5477,76 @@ void FLForceFieldEvaluator::executeFallbackNonbondedRange(std::size_t atomBegin,
       const double dy = (py[slotJ] + shY[sIdx]) - yi;
       const double dz = (pz[slotJ] + shZ[sIdx]) - zi;
       const double rSq = dx * dx + dy * dy + dz * dz;
-      if (rSq < rcSq)
+      if (rSq < maxPairRcSq)
       {
         if (!(rSq > 1.0e-16)) [[unlikely]]
         {
           this->evalErrorCode.store(3, std::memory_order_relaxed);
           return;
         }
-        const FLLJPairPrecomp& p = rowLJ[types[slotJ]];
-        if (p.lj3 == 0.0) continue;
         const double r2inv = 1.0 / rSq;
-        const double r6inv = r2inv * r2inv * r2inv;
-        if (computeEnergy) eVdwAtomS += r6inv * (p.lj3 * r6inv - p.lj4) - p.offset;
-        const double fpair = r2inv * r6inv * (p.lj1 * r6inv - p.lj2);
-        const double gx = fpair * dx;
-        const double gy = fpair * dy;
-        const double gz = fpair * dz;
-        fxi -= gx;
-        fyi -= gy;
-        fzi -= gz;
-        fx[slotJ] += gx;
-        fy[slotJ] += gy;
-        fz[slotJ] += gz;
-        if (computeVirial)
+        double fpair = 0.0;
+        if (rSq < ljRcSq)
         {
-          vxx += dx * gx;
-          vyy += dy * gy;
-          vzz += dz * gz;
-          vxy += dx * gy;
-          vxz += dx * gz;
-          vyz += dy * gz;
+          const FLLJPairPrecomp& p = rowLJ[types[slotJ]];
+          if (p.lj3 != 0.0)
+          {
+            const double r6inv = r2inv * r2inv * r2inv;
+            if (computeEnergy) eVdwAtomS += r6inv * (p.lj3 * r6inv - p.lj4) - p.offset;
+            fpair += r2inv * r6inv * (p.lj1 * r6inv - p.lj2);
+          }
+        }
+        if (activeCoul && rSq < coulRcSq)
+        {
+          const double qq = qi * qSlot[slotJ];
+          if (qq != 0.0)
+          {
+            const double r = std::sqrt(rSq);
+            const double rinv = 1.0 / r;
+            const double cqq = cw.qqrd2eEff * qq;
+            if (isCutCoul)
+            {
+              if (computeEnergy) eCoulAtomS += cqq * (rinv - cw.coulShiftB);
+              fpair += cqq * rinv * r2inv;
+            }
+            else
+            {
+              const double ar = cw.coulAlpha * r;
+              const double erfcVal = std::erfc(ar);
+              const double expVal = std::exp(-ar * ar);
+              if (computeEnergy) eCoulAtomS += cqq * (erfcVal * rinv - cw.coulShiftB + cw.coulShiftA * r);
+              fpair += cqq * (erfcVal * r2inv + cw.twoAlphaInvSqrtPi * expVal * rinv - cw.coulShiftA) * rinv;
+            }
+          }
+        }
+        if (fpair != 0.0)
+        {
+          const double gx = fpair * dx;
+          const double gy = fpair * dy;
+          const double gz = fpair * dz;
+          fxi -= gx;
+          fyi -= gy;
+          fzi -= gz;
+          fx[slotJ] += gx;
+          fy[slotJ] += gy;
+          fz[slotJ] += gz;
+          if (computeVirial)
+          {
+            vxx += dx * gx;
+            vyy += dy * gy;
+            vzz += dz * gz;
+            vxy += dx * gy;
+            vxz += dx * gz;
+            vyz += dy * gz;
+          }
         }
       }
     }
-    if (computeEnergy && eVdwAtomS != 0.0) eVdwAcc.add(eVdwAtomS);
+    if (computeEnergy)
+    {
+      if (eVdwAtomS != 0.0) eVdwAcc.add(eVdwAtomS);
+      if (eCoulAtomS != 0.0) eCoulAcc.add(eCoulAtomS);
+    }
 
     fx[slotI] += fxi;
     fy[slotI] += fyi;
@@ -4861,7 +5564,11 @@ void FLForceFieldEvaluator::executeFallbackNonbondedRange(std::size_t atomBegin,
     scratch.virial.m23 += vyz;
     scratch.virial.m32 += vyz;
   }
-  if (computeEnergy) scratch.evdwl += eVdwAcc.total();
+  if (computeEnergy)
+  {
+    scratch.evdwl += eVdwAcc.total();
+    scratch.ecoul += eCoulAcc.total();
+  }
 }
 
 void FLForceFieldEvaluator::executeWorkerEvaluate(std::size_t tid)
@@ -4880,6 +5587,7 @@ void FLForceFieldEvaluator::executeWorkerEvaluate(std::size_t tid)
   scratch.edihed = 0.0;
   scratch.eimp = 0.0;
   scratch.evdwl = 0.0;
+  scratch.ecoul = 0.0;
   scratch.virial = double3x3{};
 
   if (pool.needUnwrapFlag || pool.needSkinCheckFlag)
@@ -5092,10 +5800,11 @@ void FLForceFieldEvaluator::executeWorkerEvaluate(std::size_t tid)
 
   if (cw.clusterActive)
   {
-    const double rcSq = this->params.cutoffA * this->params.cutoffA;
+    const double rcSq = this->ljCutoffA * this->ljCutoffA;
     const bool usePruned = (cw.pruneSkinA > 0.0) && (doPrune || cw.prunedValid);
     const std::size_t nTiles = cw.clusterTiles.size();
     ExactAccumulator evdwAcc{};
+    ExactAccumulator ecoulAcc{};
 
     for (;;)
     {
@@ -5112,22 +5821,40 @@ void FLForceFieldEvaluator::executeWorkerEvaluate(std::size_t tid)
 #endif
           pruneClusterTilePortable(cw, tile);
       }
-      double eTile = 0.0;
-#if RASPA_FL_X86_AVX2_DISPATCH
-      if (cw.hasAvx2)
+      if (!this->hasActiveCoulomb)
       {
-        eTile = computeEnergy ? evalClusterTileAvx2<true>(cw, tile, td, usePruned, rcSq, this->evalErrorCode)
-                              : evalClusterTileAvx2<false>(cw, tile, td, usePruned, rcSq, this->evalErrorCode);
+        double eTile = 0.0;
+#if RASPA_FL_X86_AVX2_DISPATCH
+        if (cw.hasAvx2)
+        {
+          eTile = computeEnergy ? evalClusterTileAvx2<true>(cw, tile, td, usePruned, rcSq, this->evalErrorCode)
+                                : evalClusterTileAvx2<false>(cw, tile, td, usePruned, rcSq, this->evalErrorCode);
+        }
+        else
+#endif
+        {
+          eTile = computeEnergy ? evalClusterTilePortable<true>(cw, tile, td, usePruned, rcSq, this->evalErrorCode)
+                                : evalClusterTilePortable<false>(cw, tile, td, usePruned, rcSq, this->evalErrorCode);
+        }
+        if (computeEnergy && eTile != 0.0) evdwAcc.add(eTile);
       }
       else
-#endif
       {
-        eTile = computeEnergy ? evalClusterTilePortable<true>(cw, tile, td, usePruned, rcSq, this->evalErrorCode)
-                              : evalClusterTilePortable<false>(cw, tile, td, usePruned, rcSq, this->evalErrorCode);
+        const auto [eVdwTile, eCoulTile] =
+            computeEnergy ? evalClusterTileLjCoulombPortable<true>(cw, tile, td, usePruned, this->evalErrorCode)
+                          : evalClusterTileLjCoulombPortable<false>(cw, tile, td, usePruned, this->evalErrorCode);
+        if (computeEnergy)
+        {
+          if (eVdwTile != 0.0) evdwAcc.add(eVdwTile);
+          if (eCoulTile != 0.0) ecoulAcc.add(eCoulTile);
+        }
       }
-      if (computeEnergy && eTile != 0.0) evdwAcc.add(eTile);
     }
-    if (computeEnergy) scratch.evdwl = evdwAcc.total();
+    if (computeEnergy)
+    {
+      scratch.evdwl += evdwAcc.total();
+      scratch.ecoul += ecoulAcc.total();
+    }
   }
   else
   {
@@ -5487,6 +6214,7 @@ void FLForceFieldEvaluator::evaluateCore(const FLState* stateOpt, const FLCell& 
     scratch0.edihed = 0.0;
     scratch0.eimp = 0.0;
     scratch0.evdwl = 0.0;
+    scratch0.ecoul = 0.0;
     scratch0.virial = double3x3{};
 
     bool doPrune = false;
@@ -5576,9 +6304,10 @@ void FLForceFieldEvaluator::evaluateCore(const FLState* stateOpt, const FLCell& 
         }
       }
 
-      const double rcSq = this->params.cutoffA * this->params.cutoffA;
+      const double rcSq = this->ljCutoffA * this->ljCutoffA;
       const bool usePruned = (cw.pruneSkinA > 0.0) && cw.prunedValid;
       ExactAccumulator evdwAcc{};
+      ExactAccumulator ecoulAcc{};
       for (auto& tile : cw.clusterTiles)
       {
         if (doPrune)
@@ -5590,23 +6319,42 @@ void FLForceFieldEvaluator::evaluateCore(const FLState* stateOpt, const FLCell& 
 #endif
             pruneClusterTilePortable(cw, tile);
         }
-        double eTile = 0.0;
-#if RASPA_FL_X86_AVX2_DISPATCH
-        if (cw.hasAvx2)
+        if (!this->hasActiveCoulomb)
         {
-          eTile = computeEnergy ? evalClusterTileAvx2<true>(cw, tile, td0, usePruned, rcSq, this->evalErrorCode)
-                                : evalClusterTileAvx2<false>(cw, tile, td0, usePruned, rcSq, this->evalErrorCode);
+          double eTile = 0.0;
+#if RASPA_FL_X86_AVX2_DISPATCH
+          if (cw.hasAvx2)
+          {
+            eTile = computeEnergy ? evalClusterTileAvx2<true>(cw, tile, td0, usePruned, rcSq, this->evalErrorCode)
+                                  : evalClusterTileAvx2<false>(cw, tile, td0, usePruned, rcSq, this->evalErrorCode);
+          }
+          else
+#endif
+          {
+            eTile = computeEnergy ? evalClusterTilePortable<true>(cw, tile, td0, usePruned, rcSq, this->evalErrorCode)
+                                  : evalClusterTilePortable<false>(cw, tile, td0, usePruned, rcSq, this->evalErrorCode);
+          }
+          if (this->evalErrorCode.load(std::memory_order_relaxed) != 0) break;
+          if (computeEnergy && eTile != 0.0) evdwAcc.add(eTile);
         }
         else
-#endif
         {
-          eTile = computeEnergy ? evalClusterTilePortable<true>(cw, tile, td0, usePruned, rcSq, this->evalErrorCode)
-                                : evalClusterTilePortable<false>(cw, tile, td0, usePruned, rcSq, this->evalErrorCode);
+          const auto [eVdwTile, eCoulTile] =
+              computeEnergy ? evalClusterTileLjCoulombPortable<true>(cw, tile, td0, usePruned, this->evalErrorCode)
+                            : evalClusterTileLjCoulombPortable<false>(cw, tile, td0, usePruned, this->evalErrorCode);
+          if (this->evalErrorCode.load(std::memory_order_relaxed) != 0) break;
+          if (computeEnergy)
+          {
+            if (eVdwTile != 0.0) evdwAcc.add(eVdwTile);
+            if (eCoulTile != 0.0) ecoulAcc.add(eCoulTile);
+          }
         }
-        if (this->evalErrorCode.load(std::memory_order_relaxed) != 0) break;
-        if (computeEnergy && eTile != 0.0) evdwAcc.add(eTile);
       }
-      if (computeEnergy) scratch0.evdwl = evdwAcc.total();
+      if (computeEnergy)
+      {
+        scratch0.evdwl += evdwAcc.total();
+        scratch0.ecoul += ecoulAcc.total();
+      }
     }
     else
     {
@@ -5720,6 +6468,7 @@ void FLForceFieldEvaluator::evaluateCore(const FLState* stateOpt, const FLCell& 
         out.energy.edihed += ts.edihed;
         out.energy.eimp += ts.eimp;
         out.energy.evdwl += ts.evdwl;
+        out.energy.ecoul += ts.ecoul;
       }
       if (computeVirial)
       {
@@ -5728,9 +6477,13 @@ void FLForceFieldEvaluator::evaluateCore(const FLState* stateOpt, const FLCell& 
     }
     if (computeEnergy)
     {
-      out.energy.ecoul = 0.0;
+      if (this->hasActiveCoulomb)
+      {
+        out.energy.ecoul += this->selfCoulombEnergyKcalMol;
+      }
       out.energy.etail = 0.0;
-      out.energy.pe = out.energy.ebond + out.energy.eangle + out.energy.edihed + out.energy.eimp + out.energy.evdwl;
+      out.energy.pe = out.energy.ebond + out.energy.eangle + out.energy.edihed + out.energy.eimp + out.energy.evdwl +
+                      out.energy.ecoul;
     }
     if (computeVirial)
     {

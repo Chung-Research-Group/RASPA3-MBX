@@ -197,6 +197,14 @@ struct FLImproperCoeff
   }
 };
 
+enum class FLCoulombStyle : std::uint8_t
+{
+  None = 0,
+  Cut = 1,  // E = w_c * C * q_i * q_j * (1/r - shift/r_c)
+  Dsf = 2,  // Fennell-Gezelter damped shifted force (LAMMPS lj/cut/coul/dsf)
+  Wolf = 3  // Conservative shifted-potential Wolf (erfc(alpha*r)/r - erfc(alpha*r_c)/r_c)
+};
+
 struct FLPairSelfCoeff
 {
   double epsilonKcalMol{};
@@ -209,6 +217,10 @@ struct FLForceFieldParameters
   bool geometricMixing{true};
   bool shiftPotential{true};
   bool tailCorrection{false};
+  FLCoulombStyle coulombStyle{FLCoulombStyle::None};
+  double coulombCutoffA{0.0};  // 0.0 => defaults to cutoffA
+  double coulombAlpha{0.20};   // [1/A] damping parameter for Dsf / Wolf
+  double dielectric{1.0};
   std::array<double, 3> specialLJ{0.0, 0.0, 1.0};
   std::array<double, 3> specialCoulomb{0.0, 0.0, 1.0};
   std::map<std::size_t, double> masses{};
@@ -281,6 +293,15 @@ struct FLResolvedQuadTerm
   std::array<int3, 4> unwrappedOffsets{};
 };
 
+struct FLSpecialPairTerm
+{
+  std::size_t slotA{};
+  std::size_t slotB{};
+  int3 unwrappedOffsetBFromA{};
+  double scaleLJ{0.0};
+  double scaleCoul{0.0};
+};
+
 struct FLNeighborPair
 {
   std::size_t slotI{};
@@ -332,6 +353,17 @@ struct FLForceFieldEvaluator
   std::vector<double> mixedSigma{};
   std::vector<FLLJPairPrecomp> ljPrecompTable{};
   std::vector<std::uint16_t> typeBySlot{};
+  std::vector<double> chargeBySlot{};
+
+  bool hasActiveCoulomb{false};
+  double ljCutoffA{12.5};
+  double coulCutoffA{0.0};
+  double maxCutoffA{12.5};
+  double qqrd2eEff{332.06371};
+  double coulAlpha{0.20};
+  double coulShiftA{0.0};  // force-shift constant A_c [1/A^2] (Dsf > 0, Wolf/Cut == 0)
+  double coulShiftB{0.0};  // potential-shift constant B_c [1/A]
+  double selfCoulombEnergyKcalMol{0.0};
 
   std::vector<FLBondCoeff> bondCoeffsFlat{};
   std::vector<FLAngleCoeff> angleCoeffsFlat{};
@@ -342,6 +374,7 @@ struct FLForceFieldEvaluator
   std::vector<FLResolvedAngleTerm> angles{};
   std::vector<FLResolvedQuadTerm> dihedrals{};
   std::vector<FLResolvedQuadTerm> impropers{};
+  std::vector<FLSpecialPairTerm> specialPairs{};
 
   // Sorted list of excluded (1-2 and 1-3) covalently connected pairs: (slotMin, slotMax, offsetMaxFromMin)
   struct ExcludedPairKey
@@ -390,6 +423,7 @@ struct FLForceFieldEvaluator
     double edihed{0.0};
     double eimp{0.0};
     double evdwl{0.0};
+    double ecoul{0.0};
     double3x3 virial{};
   };
   struct FLDeviceBackend

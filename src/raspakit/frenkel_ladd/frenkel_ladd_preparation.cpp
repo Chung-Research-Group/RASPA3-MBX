@@ -14,6 +14,7 @@ import frenkel_ladd_md;
 import int3;
 import json;
 import randomnumbers;
+import skelement;
 
 namespace FrenkelLadd
 {
@@ -428,10 +429,35 @@ nlohmann::json FLReplicationPlan::toJson() const
           {"aspect", this->aspectRatio}};
 }
 
-FLReplicationPlan chooseSupercellReplicas(const FLCell& cell, std::size_t sourceAtomCount, std::size_t minimumAtoms,
-                                          double minimumHeightA, double maxAspectRatio)
+FLReplicationPlan makeExplicitSupercellPlan(const FLCell& cell, std::size_t sourceAtomCount, const int3& factors)
 {
-  if (sourceAtomCount == 0 || !(minimumHeightA > 0.0) || !(maxAspectRatio >= 1.0))
+  if (sourceAtomCount == 0 || factors.x < 1 || factors.y < 1 || factors.z < 1)
+  {
+    throw std::invalid_argument("[FrenkelLadd]: explicit supercell replication factors must be >= 1");
+  }
+  const std::size_t nrep =
+      static_cast<std::size_t>(factors.x) * static_cast<std::size_t>(factors.y) * static_cast<std::size_t>(factors.z);
+  const FLCell sup(cell.origin, static_cast<double>(factors.x) * cell.lx, static_cast<double>(factors.y) * cell.ly,
+                   static_cast<double>(factors.z) * cell.lz, static_cast<double>(factors.y) * cell.xy,
+                   static_cast<double>(factors.z) * cell.xz, static_cast<double>(factors.z) * cell.yz);
+  FLReplicationPlan plan{};
+  plan.factors = factors;
+  plan.nrep = nrep;
+  plan.sourceAtomCount = sourceAtomCount;
+  plan.expectedAtomCount = nrep * sourceAtomCount;
+  plan.supercell = sup;
+  plan.volumeA3 = sup.volume();
+  plan.vectorLengthsA = sup.vectorLengths();
+  plan.perpendicularHeightsA = sup.perpendicularHeights();
+  plan.minimumHeightA = sup.minimumPerpendicularHeight();
+  plan.aspectRatio = sup.aspectRatio();
+  return plan;
+}
+
+FLReplicationPlan chooseSupercellReplicas(const FLCell& cell, std::size_t sourceAtomCount, std::size_t minimumAtoms,
+                                          double minimumHeightA, double maxAspectRatio, int maxFactor)
+{
+  if (sourceAtomCount == 0 || !(minimumHeightA > 0.0) || !(maxAspectRatio >= 1.0) || maxFactor < 1)
   {
     throw std::invalid_argument("[FrenkelLadd]: invalid supercell selection constraints");
   }
@@ -448,11 +474,11 @@ FLReplicationPlan chooseSupercellReplicas(const FLCell& cell, std::size_t source
   };
 
   std::optional<std::pair<CandidateKey, FLReplicationPlan>> best{};
-  for (int nx = 1; nx <= 12; ++nx)
+  for (int nx = 1; nx <= maxFactor; ++nx)
   {
-    for (int ny = 1; ny <= 12; ++ny)
+    for (int ny = 1; ny <= maxFactor; ++ny)
     {
-      for (int nz = 1; nz <= 12; ++nz)
+      for (int nz = 1; nz <= maxFactor; ++nz)
       {
         const std::size_t nrep =
             static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny) * static_cast<std::size_t>(nz);
@@ -488,7 +514,10 @@ FLReplicationPlan chooseSupercellReplicas(const FLCell& cell, std::size_t source
 
   if (!best.has_value())
   {
-    throw std::runtime_error("[FrenkelLadd]: no valid supercell replication found in range 1..12 each");
+    throw std::runtime_error(
+        std::format("[FrenkelLadd]: no valid supercell replication found in range 1..{} each (minAtoms={}, "
+                    "minHeightA={:.4g}, maxAspect={:.4g})",
+                    maxFactor, minimumAtoms, minimumHeightA, maxAspectRatio));
   }
   return best->second;
 }
@@ -1014,11 +1043,21 @@ nlohmann::json FLThermalPreparationOutput::toJson() const
          {"mean_MSD_A2", e.msdA2},
          {"floor_applied", i < this->springFloorApplied.size() ? this->springFloorApplied[i] : false}});
   }
+  const char* baroStr = (this->barostatMode == FLBarostatMode::FixedCell)
+                            ? "fixed_cell"
+                            : (this->barostatMode == FLBarostatMode::Isotropic
+                                   ? "isotropic"
+                                   : (this->barostatMode == FLBarostatMode::Anisotropic ? "anisotropic" : "triclinic"));
+  const char* msdThermStr =
+      (this->msdThermostat == FLThermostatKind::ProjectedLangevin) ? "projected_langevin_baoab" : "global_csvr";
   return {{"mean_cell_A",
            {{this->meanCell.lx, 0.0, 0.0},
             {this->meanCell.xy, this->meanCell.ly, 0.0},
             {this->meanCell.xz, this->meanCell.yz, this->meanCell.lz}}},
           {"volume_det_mean_H_A3", this->meanCellDeterminantVolumeA3},
+          {"external_pressure_atm", this->externalPressureAtm},
+          {"barostat_mode", baroStr},
+          {"msd_thermostat", msdThermStr},
           {"mean_npt_volume_A3", this->meanNptVolumeA3},
           {"mean_npt_PE_kJ_mol_atom", this->meanNptPEKJMolAtom},
           {"mean_npt_T_K", this->meanNptTemperatureK},
@@ -1028,7 +1067,8 @@ nlohmann::json FLThermalPreparationOutput::toJson() const
           {"mean_cell_quench", this->meanCellFireSummary.toJson()},
           {"anchor_restore_max_abs_delta_A", this->anchorRestoreMaxAbsDiffA},
           {"springs", springsArr},
-          {"barostat_backend", "raspa3_mtk_triclinic_nph_with_global_csvr"},
+          {"barostat_backend", (this->barostatMode == FLBarostatMode::FixedCell) ? "fixed_cell_skip_npt"
+                                                                                 : "raspa3_mtk_nph_with_global_csvr"},
           {"exact_lammps_fix_nh_step_equivalence", false}};
 }
 
@@ -1037,9 +1077,11 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
                                                         const FLThermalPreparationSettings& settings,
                                                         const std::optional<std::filesystem::path>& outputDir)
 {
-  if (settings.sampleIntervalSteps == 0 || (settings.nptAveragingSteps % settings.sampleIntervalSteps) != 0 ||
-      (settings.msdAveragingSteps % settings.sampleIntervalSteps) != 0 || settings.nptAveragingSteps == 0 ||
-      settings.msdAveragingSteps == 0)
+  const bool runBarostat = (settings.barostatMode != FLBarostatMode::FixedCell);
+  if (settings.sampleIntervalSteps == 0 || (settings.msdAveragingSteps % settings.sampleIntervalSteps) != 0 ||
+      settings.msdAveragingSteps == 0 ||
+      (runBarostat &&
+       (settings.nptAveragingSteps == 0 || (settings.nptAveragingSteps % settings.sampleIntervalSteps) != 0)))
   {
     throw std::invalid_argument(
         "[FrenkelLadd]: NPT and MSD averaging steps must be positive multiples of sampleIntervalSteps");
@@ -1064,7 +1106,8 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
   ExactAccumulator sumYz{};
   std::size_t cellSamples = 0;
 
-  const std::size_t blockSpan = std::max<std::size_t>(1, std::min(settings.nptBlockSteps, settings.nptAveragingSteps));
+  const std::size_t blockSpan =
+      runBarostat ? std::max<std::size_t>(1, std::min(settings.nptBlockSteps, settings.nptAveragingSteps)) : 1uz;
   ExactAccumulator blkPE{};
   ExactAccumulator blkT{};
   ExactAccumulator blkV{};
@@ -1085,8 +1128,11 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
   if (outputDir.has_value())
   {
     std::filesystem::create_directories(*outputDir);
-    nptBlocksOut.open(*outputDir / "npt_blocks.dat");
-    std::print(nptBlocksOut, "# Time-averaged data for fix paNPT\n");
+    if (runBarostat)
+    {
+      nptBlocksOut.open(*outputDir / "npt_blocks.dat");
+      std::print(nptBlocksOut, "# Time-averaged data for fix paNPT\n");
+    }
   }
 
   auto recordNptAveragingStep =
@@ -1143,14 +1189,25 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
     }
   };
 
-  // Stage 1-2: Triclinic NPH (P_ext = 0 atm, tau_P = 1000 fs) + global CSVR (tau_T = 100 fs) (Sec. 5.2).
-  const std::size_t totalNptSteps = settings.nptEquilibrationSteps + settings.nptAveragingSteps;
+  // Stage 1-2: MTK NPH (Triclinic, Anisotropic, or Isotropic) + global CSVR, or FixedCell bypass (Sec. 5.2).
+  const std::size_t totalNptSteps = runBarostat ? (settings.nptEquilibrationSteps + settings.nptAveragingSteps) : 0uz;
   const auto tNpt0 = std::chrono::steady_clock::now();
-  if (evaluator.deviceBackend != nullptr)
+  if (!runBarostat)
   {
-    const std::vector<FLGpuNphStepSample> gpuSamples = runTriclinicNPHGpuResident(
-        state, evaluator, settings.nptEquilibrationSteps, settings.nptAveragingSteps, settings.temperatureK,
-        settings.externalPressureAtm, settings.tauThermostatFs, settings.tauBarostatFs, settings.dtFs, settings.seed);
+    sumLx.add(state.cell.lx);
+    sumLy.add(state.cell.ly);
+    sumLz.add(state.cell.lz);
+    sumXy.add(state.cell.xy);
+    sumXz.add(state.cell.xz);
+    sumYz.add(state.cell.yz);
+    cellSamples = 1uz;
+  }
+  else if (evaluator.deviceBackend != nullptr)
+  {
+    const std::vector<FLGpuNphStepSample> gpuSamples =
+        runTriclinicNPHGpuResident(state, evaluator, settings.nptEquilibrationSteps, settings.nptAveragingSteps,
+                                   settings.temperatureK, settings.externalPressureAtm, settings.tauThermostatFs,
+                                   settings.tauBarostatFs, settings.dtFs, settings.seed, settings.barostatMode);
     for (std::size_t idx = 0; idx < gpuSamples.size(); ++idx)
     {
       const FLGpuNphStepSample& smp = gpuSamples[idx];
@@ -1205,12 +1262,24 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
       const double mtkMeasure = (2.0 * traceKE) / nu;  // MTK volume measure term (averages to R_MD * T)
       const double pv = pExtKcalA3 * st.cell.volume();
 
-      return {(ev.virialKcalMol.m11 + kxx - pv) + mtkMeasure,
-              (ev.virialKcalMol.m22 + kyy - pv) + mtkMeasure,
-              (ev.virialKcalMol.m33 + kzz - pv) + mtkMeasure,
-              0.5 * (ev.virialKcalMol.m12 + ev.virialKcalMol.m21) + kxy,
-              0.5 * (ev.virialKcalMol.m13 + ev.virialKcalMol.m31) + kxz,
-              0.5 * (ev.virialKcalMol.m23 + ev.virialKcalMol.m32) + kyz};
+      std::array<double, 6> bf = {(ev.virialKcalMol.m11 + kxx - pv) + mtkMeasure,
+                                  (ev.virialKcalMol.m22 + kyy - pv) + mtkMeasure,
+                                  (ev.virialKcalMol.m33 + kzz - pv) + mtkMeasure,
+                                  0.5 * (ev.virialKcalMol.m12 + ev.virialKcalMol.m21) + kxy,
+                                  0.5 * (ev.virialKcalMol.m13 + ev.virialKcalMol.m31) + kxz,
+                                  0.5 * (ev.virialKcalMol.m23 + ev.virialKcalMol.m32) + kyz};
+      if (settings.barostatMode == FLBarostatMode::Isotropic)
+      {
+        const double fIso = (bf[0] + bf[1] + bf[2]) / 3.0;
+        bf = {fIso, fIso, fIso, 0.0, 0.0, 0.0};
+      }
+      else if (settings.barostatMode == FLBarostatMode::Anisotropic)
+      {
+        bf[3] = 0.0;
+        bf[4] = 0.0;
+        bf[5] = 0.0;
+      }
+      return bf;
     };
 
     FLEvaluationResult eval{};
@@ -1221,7 +1290,16 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
       const std::array<double, 6> baroF1 = computeBarostatForces(eval, state);
       for (std::size_t k = 0; k < 6; ++k)
       {
-        eta[k] += (halfDt / barostatMassW) * baroF1[k];
+        eta[k] = (settings.barostatMode != FLBarostatMode::Triclinic && k >= 3)
+                     ? 0.0
+                     : (eta[k] + (halfDt / barostatMassW) * baroF1[k]);
+      }
+      if (settings.barostatMode == FLBarostatMode::Isotropic)
+      {
+        const double eIso = (eta[0] + eta[1] + eta[2]) / 3.0;
+        eta[0] = eIso;
+        eta[1] = eIso;
+        eta[2] = eIso;
       }
 
       const double traceEta = (eta[0] + eta[1] + eta[2]) / nu;
@@ -1243,9 +1321,21 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
       const double newLx = oldCell.lx * expX;
       const double newLy = oldCell.ly * expY;
       const double newLz = oldCell.lz * expZ;
-      const double newXy = oldCell.xy * expX + settings.dtFs * oldCell.ly * eta[3];
-      const double newXz = oldCell.xz * expX + settings.dtFs * (oldCell.yz * eta[3] + oldCell.lz * eta[4]);
-      const double newYz = oldCell.yz * expY + settings.dtFs * oldCell.lz * eta[5];
+      double newXy = 0.0;
+      double newXz = 0.0;
+      double newYz = 0.0;
+      if (settings.barostatMode == FLBarostatMode::Triclinic)
+      {
+        newXy = oldCell.xy * expX + settings.dtFs * oldCell.ly * eta[3];
+        newXz = oldCell.xz * expX + settings.dtFs * (oldCell.yz * eta[3] + oldCell.lz * eta[4]);
+        newYz = oldCell.yz * expY + settings.dtFs * oldCell.lz * eta[5];
+      }
+      else
+      {
+        newXy = oldCell.xy * expY;
+        newXz = oldCell.xz * expZ;
+        newYz = oldCell.yz * expZ;
+      }
       state.cell = FLCell(oldCell.origin, newLx, newLy, newLz, newXy, newXz, newYz);
 
       for (std::size_t s = 0; s < n; ++s)
@@ -1276,7 +1366,16 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
       const std::array<double, 6> baroF2 = computeBarostatForces(eval, state);
       for (std::size_t k = 0; k < 6; ++k)
       {
-        eta[k] += (halfDt / barostatMassW) * baroF2[k];
+        eta[k] = (settings.barostatMode != FLBarostatMode::Triclinic && k >= 3)
+                     ? 0.0
+                     : (eta[k] + (halfDt / barostatMassW) * baroF2[k]);
+      }
+      if (settings.barostatMode == FLBarostatMode::Isotropic)
+      {
+        const double eIso = (eta[0] + eta[1] + eta[2]) / 3.0;
+        eta[0] = eIso;
+        eta[1] = eIso;
+        eta[2] = eIso;
       }
 
       removeLinearMomentumRescale(state);
@@ -1313,8 +1412,16 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
   FLThermalPreparationOutput out{};
   out.meanCell = meanCell;
   out.meanCellDeterminantVolumeA3 = meanCell.volume();
-  out.nptWallSeconds = nptWallSec;
-  if (totalBlocksRecorded > 0)
+  out.externalPressureAtm = settings.externalPressureAtm;
+  out.barostatMode = settings.barostatMode;
+  out.msdThermostat = settings.msdThermostat;
+  out.nptWallSeconds = runBarostat ? nptWallSec : 0.0;
+  if (!runBarostat)
+  {
+    out.meanNptVolumeA3 = out.meanCellDeterminantVolumeA3;
+    out.meanNptTemperatureK = settings.temperatureK;
+  }
+  else if (totalBlocksRecorded > 0)
   {
     const double invBlocks = 1.0 / static_cast<double>(totalBlocksRecorded);
     out.meanNptPEKJMolAtom = (allBlockPE.total() * invBlocks * Constants::SI::kcalToKJ) / static_cast<double>(n);
@@ -1381,7 +1488,7 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
     meanMsdByType =
         runFixedCellMSDGpuResident(state, evaluator, anchorUnwrappedBySlot, sortedTypes, settings.msdEquilibrationSteps,
                                    settings.msdAveragingSteps, settings.sampleIntervalSteps, settings.temperatureK,
-                                   settings.tauThermostatFs, settings.dtFs, settings.seed);
+                                   settings.tauThermostatFs, settings.dtFs, settings.seed, settings.msdThermostat);
   }
   else
   {
@@ -1394,24 +1501,61 @@ FLThermalPreparationOutput prepareThermalCellAndSprings(const FLLammpsDataFile& 
     FLEvaluationResult msdEval{};
     evaluator.evaluateInto(state, msdEval, false);
 
+    const bool useProjLangMsd = (settings.msdThermostat == FLThermostatKind::ProjectedLangevin);
+    std::vector<double3> msdForces =
+        useProjLangMsd ? projectForcesMassWeighted(msdEval.forcesBySlot, state.massesBySlot) : msdEval.forcesBySlot;
+
     const std::size_t totalMsdSteps = settings.msdEquilibrationSteps + settings.msdAveragingSteps;
     for (std::size_t step = 1; step <= totalMsdSteps; ++step)
     {
-      for (std::size_t s = 0; s < n; ++s)
+      if (useProjLangMsd)
       {
-        const double invM = 1.0 / state.massesBySlot[s];
-        state.atoms[s].velocity += (halfDtAccel * invM) * msdEval.forcesBySlot[s];
-        state.atoms[s].position += settings.dtFs * state.atoms[s].velocity;
+        for (std::size_t s = 0; s < n; ++s)
+        {
+          const double invM = 1.0 / state.massesBySlot[s];
+          state.atoms[s].velocity += (halfDtAccel * invM) * msdForces[s];
+          state.atoms[s].position += halfDt * state.atoms[s].velocity;
+        }
+        applyProjectedLangevinOU(state, settings.temperatureK, settings.tauThermostatFs, settings.dtFs, settings.seed,
+                                 step);
+        for (std::size_t s = 0; s < n; ++s)
+        {
+          state.atoms[s].position += halfDt * state.atoms[s].velocity;
+        }
+        state.wrapAllPositions();
+        evaluator.evaluateInto(state, msdEval, false);
+        msdForces = projectForcesMassWeighted(msdEval.forcesBySlot, state.massesBySlot);
+        double3 pSum{0.0, 0.0, 0.0};
+        for (std::size_t s = 0; s < n; ++s)
+        {
+          const double m = state.massesBySlot[s];
+          state.atoms[s].velocity += (halfDtAccel / m) * msdForces[s];
+          pSum += m * state.atoms[s].velocity;
+        }
+        const double3 vComEps = pSum / state.totalMassU;
+        for (std::size_t s = 0; s < n; ++s)
+        {
+          state.atoms[s].velocity -= vComEps;
+        }
       }
-      state.wrapAllPositions();
-      evaluator.evaluateInto(state, msdEval, false);
-      for (std::size_t s = 0; s < n; ++s)
+      else
       {
-        const double invM = 1.0 / state.massesBySlot[s];
-        state.atoms[s].velocity += (halfDtAccel * invM) * msdEval.forcesBySlot[s];
+        for (std::size_t s = 0; s < n; ++s)
+        {
+          const double invM = 1.0 / state.massesBySlot[s];
+          state.atoms[s].velocity += (halfDtAccel * invM) * msdEval.forcesBySlot[s];
+          state.atoms[s].position += settings.dtFs * state.atoms[s].velocity;
+        }
+        state.wrapAllPositions();
+        evaluator.evaluateInto(state, msdEval, false);
+        for (std::size_t s = 0; s < n; ++s)
+        {
+          const double invM = 1.0 / state.massesBySlot[s];
+          state.atoms[s].velocity += (halfDtAccel * invM) * msdEval.forcesBySlot[s];
+        }
+        removeLinearMomentumRescale(state);
+        (void)applyGlobalCSVR(state, settings.temperatureK, settings.tauThermostatFs, settings.dtFs, msdCsvrRng);
       }
-      removeLinearMomentumRescale(state);
-      (void)applyGlobalCSVR(state, settings.temperatureK, settings.tauThermostatFs, settings.dtFs, msdCsvrRng);
 
       if (step > settings.msdEquilibrationSteps &&
           ((step - settings.msdEquilibrationSteps) % settings.sampleIntervalSteps) == 0)
@@ -1521,89 +1665,250 @@ nlohmann::json FLContactDiagnostics::toJson() const
                       {"min_heavy_A", this->minHeavyHeavyA},
                       {"missing_trimer_COO", this->missingTrimerCarboxylate},
                       {"max_bond_A", this->maxBondLengthA},
+                      {"max_bond_stretch_ratio", this->maxBondStretchRatio},
+                      {"broken_bonds", this->brokenBonds},
                       {"metal_pairs_lost", this->metalPairsLost},
                       {"metal_pairs_gained", this->metalPairsGained},
                       {"contact_flag", this->contactFlag}};
-  if (this->minHydrogenAnyA.has_value())
-    j["min_H_any_A"] = *this->minHydrogenAnyA;
-  else
-    j["min_H_any_A"] = nullptr;
-  if (this->minMetalCarbonA.has_value())
-    j["min_metal_C_A"] = *this->minMetalCarbonA;
-  else
-    j["min_metal_C_A"] = nullptr;
+  j["min_H_any_A"] =
+      this->minHydrogenAnyA.has_value() ? nlohmann::json(*this->minHydrogenAnyA) : nlohmann::json(nullptr);
+  j["min_metal_C_A"] =
+      this->minMetalCarbonA.has_value() ? nlohmann::json(*this->minMetalCarbonA) : nlohmann::json(nullptr);
+  j["min_unbonded_metal_C_A"] = this->minUnbondedMetalCarbonA.has_value()
+                                    ? nlohmann::json(*this->minUnbondedMetalCarbonA)
+                                    : nlohmann::json(nullptr);
+  j["min_nonbonded_A"] =
+      this->minNonbondedA.has_value() ? nlohmann::json(*this->minNonbondedA) : nlohmann::json(nullptr);
   return j;
+}
+
+std::pair<double, double> computeMinimumImageRmsdAndMaxDisp(const FLLammpsDataFile& referenceData,
+                                                            const FLLammpsDataFile& targetData)
+{
+  const std::size_t n = referenceData.atoms.size();
+  if (n == 0 || targetData.atoms.size() != n)
+  {
+    return {0.0, 0.0};
+  }
+  std::vector<double3> refFracById(n + 1);
+  for (const FLAtomRecord& a : referenceData.atoms)
+  {
+    if (a.id >= 1 && a.id <= n)
+    {
+      refFracById[a.id] = referenceData.cell.toFractional(a.position);
+    }
+  }
+  std::vector<double3> deltaFrac(n);
+  double3 meanDeltaS{0.0, 0.0, 0.0};
+  std::size_t validCount = 0;
+  for (const FLAtomRecord& b : targetData.atoms)
+  {
+    if (b.id < 1 || b.id > n) continue;
+    double3 ds = targetData.cell.toFractional(b.position) - refFracById[b.id];
+    ds.x -= std::rint(ds.x);
+    ds.y -= std::rint(ds.y);
+    ds.z -= std::rint(ds.z);
+    deltaFrac[b.id - 1] = ds;
+    meanDeltaS += ds;
+    ++validCount;
+  }
+  if (validCount == 0) return {0.0, 0.0};
+  meanDeltaS = meanDeltaS / static_cast<double>(validCount);
+
+  double sumSq = 0.0;
+  double maxDisp = 0.0;
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    double3 ds = deltaFrac[i] - meanDeltaS;
+    ds.x -= std::rint(ds.x);
+    ds.y -= std::rint(ds.y);
+    ds.z -= std::rint(ds.z);
+    const double d = targetData.cell.rowMultiply(ds).length();
+    sumSq += d * d;
+    maxDisp = std::max(maxDisp, d);
+  }
+  return {std::sqrt(sumSq / static_cast<double>(n)), maxDisp};
 }
 
 FLContactDiagnostics assessStructureContacts(const FLLammpsDataFile& data, std::span<const std::string> siteTypeNames)
 {
   const std::size_t n = data.atoms.size();
+  if (n == 0) return FLContactDiagnostics{};
+
   std::vector<FLAtomRecord> atoms = data.atoms;
   std::ranges::sort(atoms, [](const FLAtomRecord& a, const FLAtomRecord& b) { return a.id < b.id; });
 
+  auto isNonMetalOrMetalloidZ = [](std::size_t z) noexcept -> bool
+  {
+    switch (z)
+    {
+      case 1:
+      case 2:
+      case 5:
+      case 6:
+      case 7:
+      case 8:
+      case 9:
+      case 10:
+      case 14:
+      case 15:
+      case 16:
+      case 17:
+      case 18:
+      case 32:
+      case 33:
+      case 34:
+      case 35:
+      case 36:
+      case 51:
+      case 52:
+      case 53:
+      case 54:
+      case 85:
+      case 86:
+        return true;
+      default:
+        return false;
+    }
+  };
+  auto isMetalZ = [&](std::size_t z) noexcept -> bool { return z > 0 && !isNonMetalOrMetalloidZ(z); };
+  auto isDonorElementZ = [](std::size_t z) noexcept -> bool
+  {
+    return z == 7 || z == 8 || z == 9 || z == 15 || z == 16 || z == 17 || z == 33 || z == 34 || z == 35 || z == 52 ||
+           z == 53;
+  };
+
+  auto inferZFromLabel = [](std::string_view label) -> std::size_t
+  {
+    if (label.empty() || label == "Du") return 0uz;
+    std::string alpha;
+    for (char ch : label)
+    {
+      if (std::isalpha(static_cast<unsigned char>(ch)))
+      {
+        alpha.push_back(ch);
+        if (alpha.size() == 2uz) break;
+      }
+      else if (!alpha.empty())
+      {
+        break;
+      }
+    }
+    if (alpha.empty()) return 0uz;
+    alpha[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(alpha[0])));
+    if (alpha.size() == 2uz)
+    {
+      alpha[1] = static_cast<char>(std::tolower(static_cast<unsigned char>(alpha[1])));
+      if (alpha == "Lw") alpha = "Lr";
+      const auto it2 = PredefinedElements::atomicNumberData.find(alpha);
+      if (it2 != PredefinedElements::atomicNumberData.end() && it2->second > 0) return it2->second;
+    }
+    const std::string one(1, alpha[0]);
+    const auto it1 = PredefinedElements::atomicNumberData.find(one);
+    if (it1 != PredefinedElements::atomicNumberData.end() && it1->second > 0) return it1->second;
+    return 0uz;
+  };
+
+  auto inferZFromMass = [](double massU) -> std::size_t
+  {
+    if (!(massU > 0.0)) return 0uz;
+    // Disambiguate close isobaric pairs common in frameworks (Co 58.933 vs Ni 58.693; Ca 40.078 vs Ar 39.948).
+    if (std::abs(massU - 58.933) < 0.12) return 27uz;
+    if (std::abs(massU - 58.693) < 0.12) return 28uz;
+    if (std::abs(massU - 40.078) < 0.18) return 20uz;
+
+    std::size_t bestZ = 0uz;
+    double bestDiff = 1.5;
+    const std::size_t maxZ = std::min<std::size_t>(103uz, PredefinedElements::predefinedElements.size() - 1uz);
+    for (std::size_t z = 1uz; z <= maxZ; ++z)
+    {
+      if (z == 2 || z == 10 || z == 18 || z == 36 || z == 54 || z == 86) continue;
+      const double diff = std::abs(PredefinedElements::predefinedElements[z]._mass - massU);
+      if (diff < bestDiff)
+      {
+        bestDiff = diff;
+        bestZ = z;
+      }
+    }
+    return bestZ;
+  };
+
+  const bool namesAreOneBasedTypes =
+      (siteTypeNames.size() == data.atomTypes + 1uz && !siteTypeNames.empty() && siteTypeNames[0].empty());
+  const bool namesAreZeroBasedTypes = (!namesAreOneBasedTypes && siteTypeNames.size() == data.atomTypes);
+  const bool namesArePerAtom = (!namesAreOneBasedTypes && !namesAreZeroBasedTypes && siteTypeNames.size() == n);
+
   std::vector<double3> sf(n);
   std::vector<std::string> symbol(n);
-  bool anyMissingSymbol = false;
+  std::vector<std::size_t> atomicNum(n, 0uz);
+  bool anyMissingLabel = false;
+
   for (std::size_t i = 0; i < n; ++i)
   {
     const double3 rawS = data.cell.toFractional(atoms[i].position);
     sf[i] = double3(wrapUnitInterval(rawS.x), wrapUnitInterval(rawS.y), wrapUnitInterval(rawS.z));
     const std::size_t t = atoms[i].type;
-    if (t >= 1 && t <= siteTypeNames.size())
+    if (namesAreOneBasedTypes && t >= 1uz && t < siteTypeNames.size())
     {
-      symbol[i] = siteTypeNames[t - 1];
+      symbol[i] = siteTypeNames[t];
     }
-    else if (const auto it = data.typeLabels.find(t); it != data.typeLabels.end())
+    else if (namesAreZeroBasedTypes && t >= 1uz && t <= siteTypeNames.size())
+    {
+      symbol[i] = siteTypeNames[t - 1uz];
+    }
+    else if (namesArePerAtom)
+    {
+      symbol[i] = siteTypeNames[i];
+    }
+    else if (const auto it = data.typeLabels.find(t); it != data.typeLabels.end() && !it->second.empty())
     {
       symbol[i] = it->second;
     }
     else
     {
-      anyMissingSymbol = true;
+      anyMissingLabel = true;
+    }
+
+    if (!symbol[i].empty())
+    {
+      atomicNum[i] = inferZFromLabel(symbol[i]);
+    }
+    if (atomicNum[i] == 0uz)
+    {
+      if (const auto mit = data.masses.find(t); mit != data.masses.end())
+      {
+        atomicNum[i] = inferZFromMass(mit->second);
+        if (symbol[i].empty() && atomicNum[i] > 0uz)
+        {
+          symbol[i] = PredefinedElements::predefinedElements[atomicNum[i]]._chemicalSymbol;
+        }
+      }
     }
   }
 
-  if (anyMissingSymbol && !data.masses.empty())
+  std::vector<std::set<std::size_t>> adj(n);
+  for (const FLBondedRecord& bond : data.bonds)
   {
+    if (bond.atomIds.size() < 2uz) continue;
+    const std::size_t x = bond.atomIds[0] - 1uz;
+    const std::size_t y = bond.atomIds[1] - 1uz;
+    if (x >= n || y >= n || x == y) continue;
+    adj[x].insert(y);
+    adj[y].insert(x);
+  }
+
+  if (anyMissingLabel)
+  {
+    // Distinguish mu3-oxo trimer oxygens ("O_2_z": oxygen bonded to 3 metals and 0 non-metals) when labels were absent.
     for (std::size_t i = 0; i < n; ++i)
     {
-      if (!symbol[i].empty()) continue;
-      const auto mit = data.masses.find(atoms[i].type);
-      if (mit == data.masses.end()) continue;
-      const double m = mit->second;
-      if (m > 0.5 && m < 2.5)
-        symbol[i] = "H_";
-      else if (m >= 11.5 && m <= 12.6)
-        symbol[i] = "C_R";
-      else if (m >= 15.5 && m <= 16.5)
-        symbol[i] = "O_2";
-      else if (m >= 23.8 && m <= 24.8)
-        symbol[i] = "Mg";
-      else if (m >= 47.0 && m <= 48.8)
-        symbol[i] = "Ti6+4";
-      else if (m >= 58.0 && m <= 59.5)
-        symbol[i] = (std::abs(m - 58.933) < 0.15) ? "Co4+2" : "Ni";
-      else if (m >= 64.5 && m <= 66.5)
-        symbol[i] = "Zn4+2";
-    }
-    // Distinguish mu3-oxo trimer oxygens ("O_2_z": oxygen bonded to 3 metals and 0 carbons) when labels were absent.
-    std::vector<std::size_t> metalBonds(n, 0);
-    std::vector<std::size_t> carbonBonds(n, 0);
-    auto isMetalSym = [](const std::string& sy)
-    { return sy.starts_with("Co") || sy.starts_with("Ti") || sy.starts_with("Ni") || sy.starts_with("Mg"); };
-    for (const FLBondedRecord& bond : data.bonds)
-    {
-      const std::size_t x = bond.atomIds[0] - 1;
-      const std::size_t y = bond.atomIds[1] - 1;
-      if (x >= n || y >= n) continue;
-      if (isMetalSym(symbol[y])) ++metalBonds[x];
-      if (isMetalSym(symbol[x])) ++metalBonds[y];
-      if (symbol[y] == "C_R") ++carbonBonds[x];
-      if (symbol[x] == "C_R") ++carbonBonds[y];
-    }
-    for (std::size_t i = 0; i < n; ++i)
-    {
-      if (symbol[i] == "O_2" && metalBonds[i] == 3 && carbonBonds[i] == 0)
+      if (atomicNum[i] != 8uz || adj[i].size() != 3uz) continue;
+      bool all3Metals = true;
+      for (std::size_t nb : adj[i])
+      {
+        if (!isMetalZ(atomicNum[nb])) all3Metals = false;
+      }
+      if (all3Metals)
       {
         symbol[i] = "O_2_z";
       }
@@ -1613,26 +1918,91 @@ FLContactDiagnostics assessStructureContacts(const FLLammpsDataFile& data, std::
   std::vector<bool> isMetal(n, false);
   std::vector<bool> isCarbon(n, false);
   std::vector<bool> isHydrogen(n, false);
-  std::vector<bool> isOxygenLike(n, false);
+  std::vector<bool> isDonor(n, false);
+  std::vector<double> rCov(n, 1.20);
+
   for (std::size_t i = 0; i < n; ++i)
   {
-    const std::string& sy = symbol[i];
-    isMetal[i] = sy.starts_with("Co") || sy.starts_with("Ti") || sy.starts_with("Ni") || sy.starts_with("Mg");
-    isCarbon[i] = (sy == "C_R" || sy == "C_1" || sy == "C_2" || sy == "C_3");
-    isHydrogen[i] = (sy == "H_");
-    isOxygenLike[i] = !(isCarbon[i] || isHydrogen[i] || isMetal[i] || sy == "Zn4+2");
+    const std::size_t z = atomicNum[i];
+    isMetal[i] = isMetalZ(z);
+    isCarbon[i] = (z == 6uz);
+    isHydrogen[i] = (z == 1uz);
+    isDonor[i] = isDonorElementZ(z);
+    if (!isDonor[i] && !isMetal[i])
+    {
+      for (std::size_t nb : adj[i])
+      {
+        if (isMetalZ(atomicNum[nb]))
+        {
+          isDonor[i] = true;
+          break;
+        }
+      }
+    }
+    if (z > 0uz && z < PredefinedElements::predefinedElements.size() &&
+        PredefinedElements::predefinedElements[z]._covalentRadius > 0.1)
+    {
+      rCov[i] = PredefinedElements::predefinedElements[z]._covalentRadius;
+    }
   }
 
+  double maxBondA = 0.0;
+  double maxStretchRatio = 0.0;
+  std::size_t brokenBonds = 0uz;
+  std::map<std::pair<std::size_t, std::size_t>, double> specifiedMetalLigandDist;
+
+  for (const FLBondedRecord& bond : data.bonds)
+  {
+    if (bond.atomIds.size() < 2uz) continue;
+    const std::size_t x = bond.atomIds[0] - 1uz;
+    const std::size_t y = bond.atomIds[1] - 1uz;
+    if (x >= n || y >= n || x == y) continue;
+    double3 bd = sf[y] - sf[x];
+    bd.x -= std::rint(bd.x);
+    bd.y -= std::rint(bd.y);
+    bd.z -= std::rint(bd.z);
+    const double len = data.cell.rowMultiply(bd).length();
+    maxBondA = std::max(maxBondA, len);
+    const double covSum = std::max(0.5, rCov[x] + rCov[y]);
+    maxStretchRatio = std::max(maxStretchRatio, len / covSum);
+    const double breakThresh = std::max(3.10, 1.60 * covSum);
+    if (len > breakThresh)
+    {
+      ++brokenBonds;
+    }
+    if ((isMetal[x] && isDonor[y]) || (isMetal[y] && isDonor[x]))
+    {
+      const std::size_t mIdx = isMetal[x] ? x : y;
+      const std::size_t lIdx = isMetal[x] ? y : x;
+      specifiedMetalLigandDist[{mIdx, lIdx}] = len;
+    }
+  }
+
+  auto are12Or13Connected = [&](std::size_t i, std::size_t j) -> bool
+  {
+    if (adj[i].contains(j)) return true;
+    for (std::size_t nb : adj[i])
+    {
+      if (adj[nb].contains(j)) return true;
+    }
+    return false;
+  };
+
+  constexpr double kBinSearchRadiusA = 3.25;
   const double3 widths = data.cell.perpendicularHeights();
-  const int bxCount = std::max(1, static_cast<int>(std::floor(widths.x / 2.6)));
-  const int byCount = std::max(1, static_cast<int>(std::floor(widths.y / 2.6)));
-  const int bzCount = std::max(1, static_cast<int>(std::floor(widths.z / 2.6)));
+  const int bxCount = std::max(1, static_cast<int>(std::floor(widths.x / kBinSearchRadiusA)));
+  const int byCount = std::max(1, static_cast<int>(std::floor(widths.y / kBinSearchRadiusA)));
+  const int bzCount = std::max(1, static_cast<int>(std::floor(widths.z / kBinSearchRadiusA)));
 
   std::optional<double> minHAny{};
   double minHeavy = std::numeric_limits<double>::max();
   std::optional<double> minMetalC{};
-  std::vector<std::size_t> metalCoord(n, 0);
-  std::set<std::pair<std::size_t, std::size_t>> measuredMetalOx;
+  std::optional<double> minUnbondedMetalC{};
+  std::optional<double> minNonbonded{};
+  std::vector<std::size_t> metalCoord(n, 0uz);
+  std::set<std::pair<std::size_t, std::size_t>> measuredMetalLigand;
+
+  const bool hasBondedTopology = !data.bonds.empty();
 
   auto inspectPair = [&](std::size_t i, std::size_t j)
   {
@@ -1649,16 +2019,35 @@ FLContactDiagnostics assessStructureContacts(const FLLammpsDataFile& data, std::
     {
       minHeavy = std::min(minHeavy, d);
     }
+
+    const bool directlyBonded = adj[i].contains(j);
+    if (!directlyBonded && !are12Or13Connected(i, j))
+    {
+      minNonbonded = minNonbonded.has_value() ? std::min(*minNonbonded, d) : d;
+    }
+
     if ((isMetal[i] && isCarbon[j]) || (isMetal[j] && isCarbon[i]))
     {
       minMetalC = minMetalC.has_value() ? std::min(*minMetalC, d) : d;
+      if (!directlyBonded)
+      {
+        minUnbondedMetalC = minUnbondedMetalC.has_value() ? std::min(*minUnbondedMetalC, d) : d;
+      }
     }
-    if (d < 2.6 && ((isMetal[i] && isOxygenLike[j]) || (isMetal[j] && isOxygenLike[i])))
+
+    if ((isMetal[i] && isDonor[j]) || (isMetal[j] && isDonor[i]))
     {
       const std::size_t mIdx = isMetal[i] ? i : j;
-      const std::size_t oIdx = isMetal[i] ? j : i;
-      metalCoord[mIdx] += 1;
-      measuredMetalOx.emplace(mIdx, oIdx);
+      const std::size_t lIdx = isMetal[i] ? j : i;
+      const double covSum = rCov[mIdx] + rCov[lIdx];
+      const bool isSpec = specifiedMetalLigandDist.contains({mIdx, lIdx});
+      const double keepCut = std::clamp(1.36 * covSum, 2.60, 3.25);
+      const double gainCut = hasBondedTopology ? std::min(2.40, 1.15 * covSum) : std::clamp(1.25 * covSum, 2.50, 2.90);
+      if ((isSpec && d < keepCut) || (!isSpec && d < gainCut))
+      {
+        metalCoord[mIdx] += 1uz;
+        measuredMetalLigand.emplace(mIdx, lIdx);
+      }
     }
   };
 
@@ -1709,76 +2098,96 @@ FLContactDiagnostics assessStructureContacts(const FLLammpsDataFile& data, std::
     }
   }
 
-  double maxBondA = 0.0;
-  std::vector<std::set<std::size_t>> adj(n);
-  for (const FLBondedRecord& bond : data.bonds)
+  std::vector<std::size_t> specifiedCoord(n, 0uz);
+  for (const auto& [pairKey, _] : specifiedMetalLigandDist)
   {
-    const std::size_t x = bond.atomIds[0] - 1;
-    const std::size_t y = bond.atomIds[1] - 1;
-    double3 bd = sf[y] - sf[x];
-    bd.x -= std::rint(bd.x);
-    bd.y -= std::rint(bd.y);
-    bd.z -= std::rint(bd.z);
-    maxBondA = std::max(maxBondA, data.cell.rowMultiply(bd).length());
-    adj[x].insert(y);
-    adj[y].insert(x);
+    specifiedCoord[pairKey.first] += 1uz;
   }
 
-  std::set<std::pair<std::size_t, std::size_t>> specifiedMetalOx;
-  for (std::size_t i = 0; i < n; ++i)
-  {
-    if (!isMetal[i]) continue;
-    for (std::size_t p : adj[i])
-    {
-      if (isOxygenLike[p]) specifiedMetalOx.emplace(i, p);
-    }
-  }
-
-  std::size_t missingTrimer = 0;
+  std::size_t missingTrimer = 0uz;
   for (std::size_t ox = 0; ox < n; ++ox)
   {
     if (symbol[ox] != "O_2_z") continue;
     const std::set<std::size_t>& trimer = adj[ox];
-    std::set<std::size_t> carbons;
+    if (trimer.size() != 3uz) continue;
+    std::set<std::size_t> topoCarbons;
+    std::set<std::size_t> intactCarbons;
+    bool allTrimerMetalsAreMetals = true;
     for (std::size_t metal : trimer)
     {
+      if (!isMetal[metal]) allTrimerMetalsAreMetals = false;
       for (std::size_t oNbr : adj[metal])
       {
-        if (!measuredMetalOx.contains({metal, oNbr})) continue;
+        const bool oIntact = measuredMetalLigand.contains({metal, oNbr});
         for (std::size_t ca : adj[oNbr])
         {
-          if (isCarbon[ca]) carbons.insert(ca);
+          if (isCarbon[ca])
+          {
+            topoCarbons.insert(ca);
+            if (oIntact) intactCarbons.insert(ca);
+          }
         }
       }
     }
-    if (trimer.size() != 3 || carbons.size() != 6) ++missingTrimer;
+    if (allTrimerMetalsAreMetals && topoCarbons.size() == 6uz)
+    {
+      bool oxIntact = true;
+      for (std::size_t metal : trimer)
+      {
+        if (!measuredMetalLigand.contains({metal, ox})) oxIntact = false;
+      }
+      if (!oxIntact || intactCarbons.size() != 6uz)
+      {
+        ++missingTrimer;
+      }
+    }
   }
 
   FLContactDiagnostics out{};
   for (std::size_t i = 0; i < n; ++i)
   {
     if (!isMetal[i]) continue;
-    if (metalCoord[i] != 5) ++out.metalCoordinationNotFive;
-    if (metalCoord[i] <= 3 || metalCoord[i] >= 8) ++out.unusualMetalCoordination;
+    if (metalCoord[i] != 5uz) ++out.metalCoordinationNotFive;
+    if (hasBondedTopology && specifiedCoord[i] > 0uz)
+    {
+      if (metalCoord[i] != specifiedCoord[i] || metalCoord[i] == 0uz)
+      {
+        ++out.unusualMetalCoordination;
+      }
+    }
+    else if (!hasBondedTopology)
+    {
+      if (metalCoord[i] <= 1uz || metalCoord[i] >= 13uz)
+      {
+        ++out.unusualMetalCoordination;
+      }
+    }
   }
   out.minHydrogenAnyA = minHAny;
   out.minHeavyHeavyA = (minHeavy == std::numeric_limits<double>::max()) ? 0.0 : minHeavy;
   out.minMetalCarbonA = minMetalC;
+  out.minUnbondedMetalCarbonA = minUnbondedMetalC;
+  out.minNonbondedA = minNonbonded;
   out.missingTrimerCarboxylate = missingTrimer;
   out.maxBondLengthA = maxBondA;
+  out.maxBondStretchRatio = maxStretchRatio;
+  out.brokenBonds = brokenBonds;
 
-  for (const auto& pair : specifiedMetalOx)
+  for (const auto& [pairKey, _] : specifiedMetalLigandDist)
   {
-    if (!measuredMetalOx.contains(pair)) ++out.metalPairsLost;
+    if (!measuredMetalLigand.contains(pairKey)) ++out.metalPairsLost;
   }
-  for (const auto& pair : measuredMetalOx)
+  for (const auto& pairKey : measuredMetalLigand)
   {
-    if (!specifiedMetalOx.contains(pair)) ++out.metalPairsGained;
+    if (!specifiedMetalLigandDist.contains(pairKey)) ++out.metalPairsGained;
   }
 
-  out.contactFlag = ((out.minHydrogenAnyA.has_value() && *out.minHydrogenAnyA < 0.85) || out.minHeavyHeavyA < 1.1 ||
-                     (out.minMetalCarbonA.has_value() && *out.minMetalCarbonA < 2.3) ||
-                     out.unusualMetalCoordination > 0 || out.missingTrimerCarboxylate > 0);
+  out.contactFlag =
+      ((out.minHydrogenAnyA.has_value() && *out.minHydrogenAnyA < 0.85) ||
+       (out.minHeavyHeavyA > 0.0 && out.minHeavyHeavyA < 1.10) ||
+       (out.minNonbondedA.has_value() && *out.minNonbondedA < 1.35) ||
+       (out.minUnbondedMetalCarbonA.has_value() && *out.minUnbondedMetalCarbonA < 2.20) || out.brokenBonds > 0uz ||
+       out.metalPairsLost > 0uz || out.unusualMetalCoordination > 0uz || out.missingTrimerCarboxylate > 0uz);
   return out;
 }
 }  // namespace FrenkelLadd

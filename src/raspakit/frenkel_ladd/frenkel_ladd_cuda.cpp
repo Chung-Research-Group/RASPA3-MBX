@@ -221,6 +221,16 @@ struct GPULJPairPrecompHost
   double offset{};
 };
 
+struct GPUSpecialPairTermHost
+{
+  int s0{};
+  int s1{};
+  int shift1From0{};
+  int pad{};
+  double scaleLJ{};
+  double scaleCoul{};
+};
+
 struct GPUExcludedTargetHost
 {
   unsigned int slotB{};
@@ -775,21 +785,33 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
 
   int nAtoms{0};
   int ljStride{0};
+  double ljCutoffA{12.5};
+  double coulCutoffA{0.0};
   double cutoffA{12.5};
   double skinA{2.0};
   bool useDualList{false};
   double pruneSkinA{0.0};
   double innerCutoffSq{0.0};
 
+  int coulStyle{0};
+  double qqrd2eEff{332.06371};
+  double coulAlpha{0.20};
+  double twoAlphaInvSqrtPi{0.0};
+  double coulShiftA{0.0};
+  double coulShiftB{0.0};
+  double selfCoulEnergy{0.0};
+
   int nBonds{0};
   int nAngles{0};
   int nDihedrals{0};
   int nImpGroups{0};
   int nFallbackImp{0};
+  int nSpecialPairs{0};
   int bEndBonds{0};
   int bEndAngles{0};
   int bEndDiheds{0};
   int bEndImpGroups{0};
+  int bEndFallbackImp{0};
   int bTotalBonded{0};
 
   int maxNeighbors{1024};
@@ -799,6 +821,7 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
   int3 buildMaxAbsShift{2, 2, 2};
 
   ScopedDeviceBuffer d_types{};
+  ScopedDeviceBuffer d_charges{};
   ScopedDeviceBuffer d_ljTable{};
   ScopedDeviceBuffer d_bonds{};
   ScopedDeviceBuffer d_bondCoeffs{};
@@ -809,6 +832,7 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
   ScopedDeviceBuffer d_impGroups{};
   ScopedDeviceBuffer d_fallbackImpropers{};
   ScopedDeviceBuffer d_improperCoeffs{};
+  ScopedDeviceBuffer d_specialPairs{};
   ScopedDeviceBuffer d_exclOffsets{};
   ScopedDeviceBuffer d_exclTargets{};
 
@@ -867,12 +891,21 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
 
     this->nAtoms = static_cast<int>(cpu.atomCount);
     this->ljStride = static_cast<int>(cpu.maxAtomType + 1);
-    this->cutoffA = cpu.params.cutoffA;
+    this->ljCutoffA = cpu.ljCutoffA;
+    this->coulCutoffA = cpu.coulCutoffA;
+    this->cutoffA = cpu.maxCutoffA;
     this->skinA = cpu.neighborSkinA;
     this->useDualList = (this->skinA >= 1.2);
     this->pruneSkinA = this->useDualList ? (0.30 * this->skinA) : 0.0;
     const double innerCut = this->cutoffA + this->pruneSkinA + 1.0e-4;
     this->innerCutoffSq = innerCut * innerCut;
+    this->coulStyle = cpu.hasActiveCoulomb ? static_cast<int>(cpu.params.coulombStyle) : 0;
+    this->qqrd2eEff = cpu.qqrd2eEff;
+    this->coulAlpha = cpu.coulAlpha;
+    this->twoAlphaInvSqrtPi = (2.0 * cpu.coulAlpha) / std::sqrt(std::numbers::pi);
+    this->coulShiftA = cpu.coulShiftA;
+    this->coulShiftB = cpu.coulShiftB;
+    this->selfCoulEnergy = cpu.hasActiveCoulomb ? cpu.selfCoulombEnergyKcalMol : 0.0;
 
     const std::size_t n = cpu.atomCount;
     this->h_rx.resize(n);
@@ -894,6 +927,7 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
     };
 
     uploadVec(this->d_types, cpu.typeBySlot);
+    uploadVec(this->d_charges, cpu.chargeBySlot);
 
     std::vector<GPULJPairPrecompHost> ljHost(cpu.ljPrecompTable.size());
     for (std::size_t k = 0; k < cpu.ljPrecompTable.size(); ++k)
@@ -1064,16 +1098,32 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
     uploadVec(this->d_fallbackImpropers, fallbackImpHost);
     uploadVec(this->d_improperCoeffs, improperCoeffsHost);
 
+    this->nSpecialPairs = static_cast<int>(cpu.specialPairs.size());
+    std::vector<GPUSpecialPairTermHost> specialPairsHost(cpu.specialPairs.size());
+    for (std::size_t k = 0; k < cpu.specialPairs.size(); ++k)
+    {
+      const FLSpecialPairTerm& sp = cpu.specialPairs[k];
+      specialPairsHost[k] = GPUSpecialPairTermHost{static_cast<int>(sp.slotA),
+                                                   static_cast<int>(sp.slotB),
+                                                   encodeBondedRelativeShift(sp.unwrappedOffsetBFromA),
+                                                   0,
+                                                   sp.scaleLJ,
+                                                   sp.scaleCoul};
+    }
+    uploadVec(this->d_specialPairs, specialPairsHost);
+
     const int bBonds = (this->nBonds + 127) / 128;
     const int bAngles = (this->nAngles + 127) / 128;
     const int bDiheds = (this->nDihedrals + 127) / 128;
     const int bImpG = (this->nImpGroups + 127) / 128;
     const int bImpF = (this->nFallbackImp + 127) / 128;
+    const int bSpec = (this->nSpecialPairs + 127) / 128;
     this->bEndBonds = bBonds;
     this->bEndAngles = this->bEndBonds + bAngles;
     this->bEndDiheds = this->bEndAngles + bDiheds;
     this->bEndImpGroups = this->bEndDiheds + bImpG;
-    this->bTotalBonded = this->bEndImpGroups + bImpF;
+    this->bEndFallbackImp = this->bEndImpGroups + bImpF;
+    this->bTotalBonded = this->bEndFallbackImp + bSpec;
 
     // Bidirectional 1-2 & 1-3 exclusion CSR for full neighbor list
     std::vector<std::vector<GPUExcludedTargetHost>> adjExcl(n);
@@ -1131,7 +1181,7 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
     this->d_fx.allocate(this->rt, n * sizeof(double));
     this->d_fy.allocate(this->rt, n * sizeof(double));
     this->d_fz.allocate(this->rt, n * sizeof(double));
-    this->d_energyTerms.allocate(this->rt, 5 * sizeof(double));
+    this->d_energyTerms.allocate(this->rt, 6 * sizeof(double));
     this->d_virial9.allocate(this->rt, 9 * sizeof(double));
     this->d_needsRebuild.allocate(this->rt, sizeof(int));
     this->d_needsPrune.allocate(this->rt, sizeof(int));
@@ -1293,17 +1343,27 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
 
   void enqueueForceEvaluation(int virialFlag, int energyFlag = 1) const
   {
-    double rcSq = this->cutoffA * this->cutoffA;
+    double ljRcSq = this->ljCutoffA * this->ljCutoffA;
+    double coulRcSq = this->coulCutoffA * this->coulCutoffA;
     void* pLJ[] = {const_cast<int*>(&this->nAtoms),
                    const_cast<int*>(&this->ljStride),
                    const_cast<int*>(&this->maxNeighbors),
-                   &rcSq,
+                   &ljRcSq,
                    const_cast<CUdeviceptr*>(&this->d_cell.ptr),
                    const_cast<CUdeviceptr*>(&this->d_atomsPacked.ptr),
                    const_cast<CUdeviceptr*>(&this->d_ljTable.ptr),
                    const_cast<CUdeviceptr*>(&this->d_neighCounts.ptr),
                    const_cast<CUdeviceptr*>(&this->d_neighSlots.ptr),
                    const_cast<CUdeviceptr*>(&this->d_neighShifts.ptr),
+                   const_cast<int*>(&this->coulStyle),
+                   &coulRcSq,
+                   const_cast<double*>(&this->qqrd2eEff),
+                   const_cast<double*>(&this->coulAlpha),
+                   const_cast<double*>(&this->twoAlphaInvSqrtPi),
+                   const_cast<double*>(&this->coulShiftA),
+                   const_cast<double*>(&this->coulShiftB),
+                   const_cast<double*>(&this->selfCoulEnergy),
+                   const_cast<CUdeviceptr*>(&this->d_charges.ptr),
                    &energyFlag,
                    &virialFlag,
                    const_cast<CUdeviceptr*>(&this->d_fx.ptr),
@@ -1332,8 +1392,23 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
                          const_cast<int*>(&this->bEndImpGroups),
                          const_cast<CUdeviceptr*>(&this->d_impGroups.ptr),
                          const_cast<int*>(&this->nFallbackImp),
+                         const_cast<int*>(&this->bEndFallbackImp),
                          const_cast<CUdeviceptr*>(&this->d_fallbackImpropers.ptr),
                          const_cast<CUdeviceptr*>(&this->d_improperCoeffs.ptr),
+                         const_cast<int*>(&this->nSpecialPairs),
+                         const_cast<CUdeviceptr*>(&this->d_specialPairs.ptr),
+                         const_cast<int*>(&this->ljStride),
+                         &ljRcSq,
+                         const_cast<CUdeviceptr*>(&this->d_types.ptr),
+                         const_cast<CUdeviceptr*>(&this->d_ljTable.ptr),
+                         const_cast<int*>(&this->coulStyle),
+                         &coulRcSq,
+                         const_cast<double*>(&this->qqrd2eEff),
+                         const_cast<double*>(&this->coulAlpha),
+                         const_cast<double*>(&this->twoAlphaInvSqrtPi),
+                         const_cast<double*>(&this->coulShiftA),
+                         const_cast<double*>(&this->coulShiftB),
+                         const_cast<CUdeviceptr*>(&this->d_charges.ptr),
                          const_cast<CUdeviceptr*>(&this->d_cell.ptr),
                          const_cast<CUdeviceptr*>(&this->d_rx.ptr),
                          const_cast<CUdeviceptr*>(&this->d_ry.ptr),
@@ -1462,7 +1537,7 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
       this->enqueueNeighborRebuildIfFlagged(binCfg);
       this->enqueueForceEvaluation(computeVirial ? 1 : 0, 1);
 
-      std::array<double, 5> eTerms{};
+      std::array<double, 6> eTerms{};
       std::array<double, 9> vir9{};
       int errHost = 0;
       this->rt.check(this->rt.cuMemcpyDtoHAsync(this->h_fx.data(), this->d_fx.ptr, n * sizeof(double), this->stream),
@@ -1505,9 +1580,9 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
       out.energy.edihed = eTerms[2];
       out.energy.eimp = eTerms[3];
       out.energy.evdwl = eTerms[4];
-      out.energy.ecoul = 0.0;
+      out.energy.ecoul = eTerms[5];
       out.energy.etail = 0.0;
-      out.energy.pe = eTerms[0] + eTerms[1] + eTerms[2] + eTerms[3] + eTerms[4];
+      out.energy.pe = eTerms[0] + eTerms[1] + eTerms[2] + eTerms[3] + eTerms[4] + eTerms[5];
 
       out.forcesBySlot.resize(n);
       for (std::size_t s = 0; s < n; ++s)
@@ -2379,7 +2454,7 @@ FLPureNVEBenchmarkResult runPureNVEFixedCellGpuResident(FLState& state, FLForceF
     backend->enqueueNeighborRebuildIfFlagged(binCfg);
     backend->enqueueForceEvaluation(0, 1);
 
-    std::array<double, 5> eTerms0{};
+    std::array<double, 6> eTerms0{};
     int err0 = 0;
     rt.check(rt.cuMemcpyDtoHAsync(eTerms0.data(), backend->d_energyTerms.ptr, sizeof(eTerms0), backend->stream),
              "DtoH(eTerms0)");
@@ -2391,7 +2466,7 @@ FLPureNVEBenchmarkResult runPureNVEFixedCellGpuResident(FLState& state, FLForceF
       continue;
     }
     if (err0 != 0) throwFromGpuErrorCode(err0);
-    res.initialPEKcalMol = eTerms0[0] + eTerms0[1] + eTerms0[2] + eTerms0[3] + eTerms0[4];
+    res.initialPEKcalMol = eTerms0[0] + eTerms0[1] + eTerms0[2] + eTerms0[3] + eTerms0[4] + eTerms0[5];
     break;
   }
 
@@ -2570,7 +2645,7 @@ FLPureNVEBenchmarkResult runPureNVEFixedCellGpuResident(FLState& state, FLForceF
 
   res.loopWallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - loopStart).count();
 
-  std::array<double, 5> eTermsEnd{};
+  std::array<double, 6> eTermsEnd{};
   rt.check(rt.cuMemcpyDtoHAsync(eTermsEnd.data(), backend->d_energyTerms.ptr, sizeof(eTermsEnd), backend->stream),
            "DtoH(eTermsEnd)");
   rt.check(rt.cuMemcpyDtoHAsync(h_posX.data(), d_posX.ptr, n * sizeof(double), backend->stream), "DtoH(posX)");
@@ -2592,7 +2667,7 @@ FLPureNVEBenchmarkResult runPureNVEFixedCellGpuResident(FLState& state, FLForceF
   }
   backend->neighborListValid = false;
 
-  res.finalPEKcalMol = eTermsEnd[0] + eTermsEnd[1] + eTermsEnd[2] + eTermsEnd[3] + eTermsEnd[4];
+  res.finalPEKcalMol = eTermsEnd[0] + eTermsEnd[1] + eTermsEnd[2] + eTermsEnd[3] + eTermsEnd[4] + eTermsEnd[5];
   res.finalKEKcalMol = computeKE();
   return res;
 }
@@ -2672,7 +2747,7 @@ FLMinimizationSummary runFixedCellFIREGpuResident(FLState& state, FLForceFieldEv
   ScopedDeviceBuffer d_chkFx(rt, n * sizeof(double));
   ScopedDeviceBuffer d_chkFy(rt, n * sizeof(double));
   ScopedDeviceBuffer d_chkFz(rt, n * sizeof(double));
-  ScopedDeviceBuffer d_chkEnergyTerms(rt, 5 * sizeof(double));
+  ScopedDeviceBuffer d_chkEnergyTerms(rt, 6 * sizeof(double));
   ScopedDeviceBuffer d_chkCtrl(rt, sizeof(GPUFireControlHost));
 
   auto uploadAsync = [&](CUdeviceptr dst, const void* src, std::size_t bytes)
@@ -2842,7 +2917,7 @@ FLMinimizationSummary runFixedCellFIREGpuResident(FLState& state, FLForceFieldEv
     copyDtoDAsync(d_chkFx.ptr, backend->d_fx.ptr, n * sizeof(double));
     copyDtoDAsync(d_chkFy.ptr, backend->d_fy.ptr, n * sizeof(double));
     copyDtoDAsync(d_chkFz.ptr, backend->d_fz.ptr, n * sizeof(double));
-    copyDtoDAsync(d_chkEnergyTerms.ptr, backend->d_energyTerms.ptr, 5 * sizeof(double));
+    copyDtoDAsync(d_chkEnergyTerms.ptr, backend->d_energyTerms.ptr, 6 * sizeof(double));
     copyDtoDAsync(d_chkCtrl.ptr, d_ctrl.ptr, sizeof(GPUFireControlHost));
 
     for (;;)
@@ -2906,7 +2981,7 @@ FLMinimizationSummary runFixedCellFIREGpuResident(FLState& state, FLForceFieldEv
         uploadAsync(backend->d_errorCode.ptr, &zeroErr, sizeof(int));
         backend->enqueuePackAtomsAndZeroScalars();
         backend->enqueueNeighborRebuildIfFlagged(binCfg, true);
-        copyDtoDAsync(backend->d_energyTerms.ptr, d_chkEnergyTerms.ptr, 5 * sizeof(double));
+        copyDtoDAsync(backend->d_energyTerms.ptr, d_chkEnergyTerms.ptr, 6 * sizeof(double));
         continue;
       }
       if (errBatch != 0) throwFromGpuErrorCode(errBatch);
@@ -2966,7 +3041,8 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
                                                std::span<const std::size_t> sortedTypeIds,
                                                std::size_t equilibrationSteps, std::size_t averagingSteps,
                                                std::size_t sampleIntervalSteps, double temperatureK,
-                                               double tauThermostatFs, double dtFs, std::uint64_t seed)
+                                               double tauThermostatFs, double dtFs, std::uint64_t seed,
+                                               FLThermostatKind thermostat)
 {
   const std::size_t n = state.atoms.size();
   const std::size_t nTypes = sortedTypeIds.size();
@@ -2984,6 +3060,11 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
   const CudaDriverRuntime& rt = backend->rt;
   rt.ensureCurrentContext();
 
+  const bool useProjectedLangevin = (thermostat == FLThermostatKind::ProjectedLangevin);
+  const double langC1 = std::exp(-dtFs / tauThermostatFs);
+  const double langC2 =
+      std::sqrt(std::max(0.0, 1.0 - langC1 * langC1) * (Constants::MD::boltz * temperatureK) / Constants::MD::mvv2e);
+
   RandomNumber msdVelRng(static_cast<std::size_t>(seed));
   RandomNumber msdCsvrRng(static_cast<std::size_t>(seed));
   initializeGaussianVelocities(state, temperatureK, msdVelRng);
@@ -2997,6 +3078,8 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
   std::vector<double> h_velX(n), h_velY(n), h_velZ(n);
   std::vector<double> h_x0X(n), h_x0Y(n), h_x0Z(n);
   std::vector<double> h_twoSpring(n, 2.0);  // 0.5 * 2.0 * |r^u - r0^u|^2 == |r^u - r0^u|^2 with lambda == 0.0
+  std::vector<double> h_langNoiseScale(n);
+  std::vector<unsigned int> h_atomIds(n);
   std::vector<int> h_typeIdx(n, 0);
 
   for (std::size_t s = 0; s < n; ++s)
@@ -3018,6 +3101,8 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
     h_x0X[s] = anchorUnwrappedBySlot[s].x;
     h_x0Y[s] = anchorUnwrappedBySlot[s].y;
     h_x0Z[s] = anchorUnwrappedBySlot[s].z;
+    h_langNoiseScale[s] = langC2 / std::sqrt(state.massesBySlot[s]);
+    h_atomIds[s] = static_cast<unsigned int>(atom.id);
     const int ti = typeToIdx.at(atom.type);
     h_typeIdx[s] = ti;
     countsByType[static_cast<std::size_t>(ti)] += 1uz;
@@ -3042,6 +3127,9 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
   ScopedDeviceBuffer d_x0Z(rt, n * sizeof(double));
   ScopedDeviceBuffer d_mass(rt, n * sizeof(double));
   ScopedDeviceBuffer d_springBySlot(rt, n * sizeof(double));
+  ScopedDeviceBuffer d_langNoiseScale(rt, n * sizeof(double));
+  ScopedDeviceBuffer d_atomIds(rt, n * sizeof(unsigned int));
+  ScopedDeviceBuffer d_langBlockMom(rt, static_cast<std::size_t>(numPostBlocks) * 3uz * sizeof(double));
   ScopedDeviceBuffer d_typeIdxBySlot(rt, n * sizeof(int));
   ScopedDeviceBuffer d_fUsedX(rt, n * sizeof(double));
   ScopedDeviceBuffer d_fUsedY(rt, n * sizeof(double));
@@ -3097,6 +3185,8 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
   uploadAsync(d_x0Z.ptr, h_x0Z.data(), n * sizeof(double));
   uploadAsync(d_mass.ptr, state.massesBySlot.data(), n * sizeof(double));
   uploadAsync(d_springBySlot.ptr, h_twoSpring.data(), n * sizeof(double));
+  uploadAsync(d_langNoiseScale.ptr, h_langNoiseScale.data(), n * sizeof(double));
+  uploadAsync(d_atomIds.ptr, h_atomIds.data(), n * sizeof(unsigned int));
   uploadAsync(d_typeIdxBySlot.ptr, h_typeIdx.data(), n * sizeof(int));
 
   const GridBinConfig binCfg = computeGridBinConfig(state.cell, backend->cutoffA, backend->skinA);
@@ -3106,7 +3196,10 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
   double maxOuterDispSq = halfOuterSkin * halfOuterSkin;
   double maxPruneDispSq = halfPruneSkin * halfPruneSkin;
   double dtArg = dtFs;
+  double halfDtFs = 0.5 * dtFs;
   double halfDtAccel = 0.5 * dtFs * Constants::MD::ftm2v;
+  double langC1Arg = langC1;
+  unsigned long long seedArg = static_cast<unsigned long long>(seed);
   double totalMassU = state.totalMassU;
   double mvv2e = Constants::MD::mvv2e;
   const std::size_t nu = 3 * n - 3;
@@ -3149,31 +3242,43 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
                    &d_monitorTypeEnergies.ptr};
     backend->launch1D(rt.fnSwitchingPostStage2, numPostBlocks * 128, 128, pS2);
 
-    if (doVel != 0)
+    if (useProjectedLangevin)
     {
-      void* pS2b[] = {&backend->nAtoms, &numBlocksArg, &totalMassU, &d_postPartials2.ptr, &d_mass.ptr,
-                      &d_velX.ptr,      &d_velY.ptr,   &d_velZ.ptr, &d_postMv2After.ptr};
-      backend->launch1D(rt.fnSwitchingCsvrStage2b, numPostBlocks * 128, 128, pS2b);
+      void* pLS3[] = {&backend->nAtoms,     &numBlocksArg,        &doVel,
+                      &totalMassU,          &d_latchedStep.ptr,   &d_stepCursor.ptr,
+                      &d_postPartials1.ptr, &d_postPartials2.ptr, &backend->d_energyTerms.ptr,
+                      &d_velX.ptr,          &d_velY.ptr,          &d_velZ.ptr,
+                      &d_stepRecords.ptr};
+      backend->launch1D(rt.fnLangevinPostStage3, doVel != 0 ? numPostBlocks * 128 : 128, 128, pLS3);
     }
-    void* pS3[] = {&backend->nAtoms,
-                   &numBlocksArg,
-                   &doVel,
-                   &totalMassU,
-                   &mvv2e,
-                   &csvrA,
-                   &csvrTargetK,
-                   &d_latchedStep.ptr,
-                   &d_stepCursor.ptr,
-                   &d_postPartials1.ptr,
-                   &d_postPartials2.ptr,
-                   &d_postMv2After.ptr,
-                   &backend->d_energyTerms.ptr,
-                   &d_velX.ptr,
-                   &d_velY.ptr,
-                   &d_velZ.ptr,
-                   &d_stepRecords.ptr,
-                   &backend->d_errorCode.ptr};
-    backend->launch1D(rt.fnSwitchingCsvrStage3, doVel != 0 ? numPostBlocks * 128 : 128, 128, pS3);
+    else
+    {
+      if (doVel != 0)
+      {
+        void* pS2b[] = {&backend->nAtoms, &numBlocksArg, &totalMassU, &d_postPartials2.ptr, &d_mass.ptr,
+                        &d_velX.ptr,      &d_velY.ptr,   &d_velZ.ptr, &d_postMv2After.ptr};
+        backend->launch1D(rt.fnSwitchingCsvrStage2b, numPostBlocks * 128, 128, pS2b);
+      }
+      void* pS3[] = {&backend->nAtoms,
+                     &numBlocksArg,
+                     &doVel,
+                     &totalMassU,
+                     &mvv2e,
+                     &csvrA,
+                     &csvrTargetK,
+                     &d_latchedStep.ptr,
+                     &d_stepCursor.ptr,
+                     &d_postPartials1.ptr,
+                     &d_postPartials2.ptr,
+                     &d_postMv2After.ptr,
+                     &backend->d_energyTerms.ptr,
+                     &d_velX.ptr,
+                     &d_velY.ptr,
+                     &d_velZ.ptr,
+                     &d_stepRecords.ptr,
+                     &backend->d_errorCode.ptr};
+      backend->launch1D(rt.fnSwitchingCsvrStage3, doVel != 0 ? numPostBlocks * 128 : 128, 128, pS3);
+    }
   };
 
   // Initial force evaluation at step 0
@@ -3205,21 +3310,24 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
 
   auto enqueueOneMsdStep = [&]()
   {
-    int singleKickArg = 0;
-    const int verletThreads = std::max(backend->nAtoms, 16);
-    void* pVerlet[] = {&backend->nAtoms,
-                       &singleKickArg,
+    if (useProjectedLangevin)
+    {
+      void* pHalf1[] = {&backend->nAtoms, &seedArg,      &d_stepInputs.ptr, &d_stepCursor.ptr,     &halfDtFs,
+                        &halfDtAccel,     &langC1Arg,    &d_mass.ptr,       &d_langNoiseScale.ptr, &d_atomIds.ptr,
+                        &d_fUsedX.ptr,    &d_fUsedY.ptr, &d_fUsedZ.ptr,     &d_posX.ptr,           &d_posY.ptr,
+                        &d_posZ.ptr,      &d_velX.ptr,   &d_velY.ptr,       &d_velZ.ptr,           &d_langBlockMom.ptr};
+      backend->launch1D(rt.fnLangevinBaoabHalf1AndO, numPostBlocks * 128, 128, pHalf1);
+
+      void* pWrap[] = {&backend->nAtoms,
+                       &numBlocksArg,
                        &useDualArg,
-                       &dtArg,
-                       &halfDtAccel,
+                       &halfDtFs,
+                       &totalMassU,
                        &maxOuterDispSq,
                        &maxPruneDispSq,
                        &backend->d_cell.ptr,
-                       &d_mass.ptr,
                        &backend->d_types.ptr,
-                       &d_fUsedX.ptr,
-                       &d_fUsedY.ptr,
-                       &d_fUsedZ.ptr,
+                       &d_langBlockMom.ptr,
                        &d_posX.ptr,
                        &d_posY.ptr,
                        &d_posZ.ptr,
@@ -3242,7 +3350,49 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
                        &backend->d_pruneRz.ptr,
                        &backend->d_needsRebuild.ptr,
                        &backend->d_needsPrune.ptr};
-    backend->launch1D(rt.fnVerletHalfKickDriftWrapAndSkin, verletThreads, verletBlockSize, pVerlet);
+      backend->launch1D(rt.fnLangevinBaoabProjectAndWrap, numPostBlocks * 128, 128, pWrap);
+    }
+    else
+    {
+      int singleKickArg = 0;
+      const int verletThreads = std::max(backend->nAtoms, 16);
+      void* pVerlet[] = {&backend->nAtoms,
+                         &singleKickArg,
+                         &useDualArg,
+                         &dtArg,
+                         &halfDtAccel,
+                         &maxOuterDispSq,
+                         &maxPruneDispSq,
+                         &backend->d_cell.ptr,
+                         &d_mass.ptr,
+                         &backend->d_types.ptr,
+                         &d_fUsedX.ptr,
+                         &d_fUsedY.ptr,
+                         &d_fUsedZ.ptr,
+                         &d_posX.ptr,
+                         &d_posY.ptr,
+                         &d_posZ.ptr,
+                         &d_imgX.ptr,
+                         &d_imgY.ptr,
+                         &d_imgZ.ptr,
+                         &d_velX.ptr,
+                         &d_velY.ptr,
+                         &d_velZ.ptr,
+                         &backend->d_rx.ptr,
+                         &backend->d_ry.ptr,
+                         &backend->d_rz.ptr,
+                         &backend->d_atomsPacked.ptr,
+                         &backend->d_energyTerms.ptr,
+                         &backend->d_buildRx.ptr,
+                         &backend->d_buildRy.ptr,
+                         &backend->d_buildRz.ptr,
+                         &backend->d_pruneRx.ptr,
+                         &backend->d_pruneRy.ptr,
+                         &backend->d_pruneRz.ptr,
+                         &backend->d_needsRebuild.ptr,
+                         &backend->d_needsPrune.ptr};
+      backend->launch1D(rt.fnVerletHalfKickDriftWrapAndSkin, verletThreads, verletBlockSize, pVerlet);
+    }
     backend->enqueueNeighborRebuildIfFlagged(binCfg, true);
     backend->enqueueForceEvaluation(0, 0);
     enqueuePostStages(1);
@@ -3286,8 +3436,11 @@ std::vector<double> runFixedCellMSDGpuResident(FLState& state, FLForceFieldEvalu
             (step > equilibrationSteps) && (((step - equilibrationSteps) % sampleIntervalSteps) == 0);
         GPUStepInputHost in{};
         in.lambdaVal = 0.0;
-        in.csvrZ = msdCsvrRng.Gaussian();
-        in.csvrY = sampleChiSquared(msdCsvrRng, nu - 1);
+        if (!useProjectedLangevin)
+        {
+          in.csvrZ = msdCsvrRng.Gaussian();
+          in.csvrY = sampleChiSquared(msdCsvrRng, nu - 1);
+        }
         in.stepIndex = static_cast<unsigned long long>(step);
         in.recordIdx = static_cast<int>(offset);
         in.monitorRecordIdx = sampleHere ? monitorCount++ : -1;
@@ -3391,7 +3544,7 @@ std::vector<FLGpuNphStepSample> runTriclinicNPHGpuResident(FLState& state, FLFor
                                                            std::size_t equilibrationSteps, std::size_t averagingSteps,
                                                            double temperatureK, double externalPressureAtm,
                                                            double tauThermostatFs, double tauBarostatFs, double dtFs,
-                                                           std::uint64_t seed)
+                                                           std::uint64_t seed, FLBarostatMode barostatMode)
 {
   const std::size_t n = state.atoms.size();
   if (n != evaluator.atomCount || averagingSteps == 0 || !(dtFs > 0.0) || !(temperatureK > 0.0))
@@ -3565,6 +3718,7 @@ std::vector<FLGpuNphStepSample> runTriclinicNPHGpuResident(FLState& state, FLFor
   int numBlocksArg = numPostBlocks;
   int useDualArg = backend->useDualList ? 1 : 0;
   int maxShiftBoundArg = std::max({binCfg.sxMax, binCfg.syMax, binCfg.szMax}) + 2 * maxAbsImg + 2;
+  int baroModeArg = static_cast<int>(barostatMode);
 
   auto enqueueOneNphStep = [&]()
   {
@@ -3575,6 +3729,7 @@ std::vector<FLGpuNphStepSample> runTriclinicNPHGpuResident(FLState& state, FLFor
                    &numBlocksArg,
                    &useDualArg,
                    &maxShiftBoundArg,
+                   &baroModeArg,
                    &dtArg,
                    &halfDtFs,
                    &halfDtAccel,
@@ -3639,26 +3794,13 @@ std::vector<FLGpuNphStepSample> runTriclinicNPHGpuResident(FLState& state, FLFor
                    &d_velZ.ptr,        &d_nphPartials9.ptr};
     backend->launch1D(rt.fnNphStage2HalfKickAndReduce, numPostBlocks * 128, 128, pS2);
 
-    void* pS3[] = {&backend->nAtoms,
-                   &numBlocksArg,
-                   &halfDtFs,
-                   &nuReal,
-                   &barostatMassW,
-                   &pExtKcalA3,
-                   &totalMassU,
-                   &backend->d_cell.ptr,
-                   &d_eta.ptr,
-                   &d_nextEta.ptr,
-                   &backend->d_virial9.ptr,
-                   &d_nphPartials9.ptr,
-                   &d_mass.ptr,
-                   &d_velX.ptr,
-                   &d_velY.ptr,
-                   &d_velZ.ptr,
-                   &d_postMv2After.ptr,
-                   &d_stepInputs.ptr,
-                   &d_stepCursor.ptr,
-                   &d_latchedStep.ptr};
+    void* pS3[] = {&backend->nAtoms,    &numBlocksArg,     &baroModeArg,
+                   &halfDtFs,           &nuReal,           &barostatMassW,
+                   &pExtKcalA3,         &totalMassU,       &backend->d_cell.ptr,
+                   &d_eta.ptr,          &d_nextEta.ptr,    &backend->d_virial9.ptr,
+                   &d_nphPartials9.ptr, &d_mass.ptr,       &d_velX.ptr,
+                   &d_velY.ptr,         &d_velZ.ptr,       &d_postMv2After.ptr,
+                   &d_stepInputs.ptr,   &d_stepCursor.ptr, &d_latchedStep.ptr};
     backend->launch1D(rt.fnNphStage3Baro2AndRemoveVcm, numPostBlocks * 128, 128, pS3);
 
     void* pS4[] = {&backend->nAtoms,

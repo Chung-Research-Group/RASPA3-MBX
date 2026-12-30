@@ -29,11 +29,15 @@ struct FLReplicationPlan
   [[nodiscard]] nlohmann::json toJson() const;
 };
 
-/// Selects supercell integer replication factors (1..12)^3 satisfying N >= minAtoms, minHeight >= 25 A, aspect <= 2
-/// ordered lexicographically by (nrep, aspectRatio, nx + ny + nz, nx, ny, nz) (Sec. 4.2).
+/// Selects supercell integer replication factors (1..maxFactor)^3 satisfying N >= minAtoms, minHeight >= minHeightA,
+/// aspect <= maxAspect ordered lexicographically by (nrep, aspectRatio, nx + ny + nz, nx, ny, nz) (Sec. 4.2).
 [[nodiscard]] FLReplicationPlan chooseSupercellReplicas(const FLCell& cell, std::size_t sourceAtomCount,
                                                         std::size_t minimumAtoms = 5000, double minimumHeightA = 25.0,
-                                                        double maxAspectRatio = 2.0);
+                                                        double maxAspectRatio = 2.0, int maxFactor = 16);
+
+/// Builds a replication plan directly from explicit integer factors (nx, ny, nz >= 1).
+[[nodiscard]] FLReplicationPlan makeExplicitSupercellPlan(const FLCell& cell, std::size_t sourceAtomCount,
+                                                          const int3& factors);
 
 struct FLReplicationEquivalence
 {
@@ -100,6 +104,8 @@ struct FLThermalPreparationSettings
   std::size_t numThreads{1};
   bool useGPU{false};
   FLOptimizerKind optimizer{FLOptimizerKind::FIRE};
+  FLBarostatMode barostatMode{FLBarostatMode::Triclinic};
+  FLThermostatKind msdThermostat{FLThermostatKind::GlobalCSVR};
 };
 
 struct FLThermalPreparationOutput
@@ -109,6 +115,9 @@ struct FLThermalPreparationOutput
   double meanNptVolumeA3{0.0};              // <det(H)> during 2nd NPT segment
   double meanNptPEKJMolAtom{0.0};
   double meanNptTemperatureK{0.0};
+  double externalPressureAtm{0.0};
+  FLBarostatMode barostatMode{FLBarostatMode::Triclinic};
+  FLThermostatKind msdThermostat{FLThermostatKind::GlobalCSVR};
   double nptWallSeconds{0.0};
   double quenchWallSeconds{0.0};
   double msdWallSeconds{0.0};
@@ -137,8 +146,12 @@ struct FLContactDiagnostics
   std::optional<double> minHydrogenAnyA{};
   double minHeavyHeavyA{0.0};
   std::optional<double> minMetalCarbonA{};
+  std::optional<double> minUnbondedMetalCarbonA{};
+  std::optional<double> minNonbondedA{};
   std::size_t missingTrimerCarboxylate{0};
   double maxBondLengthA{0.0};
+  double maxBondStretchRatio{0.0};
+  std::size_t brokenBonds{0};
   std::size_t metalPairsLost{0};
   std::size_t metalPairsGained{0};
   bool contactFlag{false};
@@ -146,7 +159,13 @@ struct FLContactDiagnostics
   [[nodiscard]] nlohmann::json toJson() const;
 };
 
-/// Real-space structural sanity screen matching Sec. 12.1 (`contact99.py`).
+/// Real-space and topology-aware structural sanity screen for general periodic MOFs (backward-compatible with Sec.
+/// 12.1 `contact99.py`).
 [[nodiscard]] FLContactDiagnostics assessStructureContacts(const FLLammpsDataFile& data,
                                                            std::span<const std::string> siteTypeNames = {});
+
+/// Computes minimum-image Cartesian RMSD [A] and maximum single-atom displacement [A] between two structures sharing
+/// immutable atom IDs 1..N (after removing uniform fractional COM drift).
+[[nodiscard]] std::pair<double, double> computeMinimumImageRmsdAndMaxDisp(const FLLammpsDataFile& referenceData,
+                                                                          const FLLammpsDataFile& targetData);
 }  // namespace FrenkelLadd

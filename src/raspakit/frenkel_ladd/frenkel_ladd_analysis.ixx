@@ -14,14 +14,15 @@ namespace Constants
 /// CODATA 2018 exact SI constants for analytical Einstein crystal and COM free-energy corrections (Sec. 10).
 namespace SI
 {
-inline constexpr double kB = 1.380649e-23;                 // J / K
-inline constexpr double NA = 6.02214076e23;                // 1 / mol
-inline constexpr double amu = 1.66053906660e-27;           // kg
-inline constexpr double hbar = 1.054571817e-34;            // J * s
-inline constexpr double kcalToKJ = 4.184;                  // kJ / kcal
-inline constexpr double joulePerCal = 4.184;               // J / cal
-inline constexpr double R_kcal = (kB * NA) / 4184.0;       // kcal / (mol * K)
-inline constexpr double angstromPerMeterSquared = 1.0e20;  // A^2 / m^2
+inline constexpr double kB = 1.380649e-23;                                  // J / K
+inline constexpr double NA = 6.02214076e23;                                 // 1 / mol
+inline constexpr double amu = 1.66053906660e-27;                            // kg
+inline constexpr double hbar = 1.054571817e-34;                             // J * s
+inline constexpr double kcalToKJ = 4.184;                                   // kJ / kcal
+inline constexpr double joulePerCal = 4.184;                                // J / cal
+inline constexpr double R_kcal = (kB * NA) / 4184.0;                        // kcal / (mol * K)
+inline constexpr double angstromPerMeterSquared = 1.0e20;                   // A^2 / m^2
+inline constexpr double atmA3ToKJMol = (101325.0 * 1.0e-30 * NA) / 1000.0;  // kJ/mol per (atm * A^3)
 }  // namespace SI
 
 /// Input script gas constant used exclusively to convert per-type MSD into Einstein spring constants (Sec. 6).
@@ -161,6 +162,7 @@ struct PairAnalysisResult
   std::vector<double> omegaRadPerSec{};
   std::vector<double> endpointTargetKcalMol{};
   double temperatureK{};
+  double externalPressureAtm{0.0};
   double volumeA3{};
   double fECTotalKcalMol{};
   double fCOMTotalKcalMol{};
@@ -172,6 +174,8 @@ struct PairAnalysisResult
   double fRawKJMolAtom{};
   double fCOMKJMolAtom{};
   double fCorrectedKJMolAtom{};
+  double pvKJMolAtom{0.0};
+  double gCorrectedKJMolAtom{0.0};
   double absDissipationKJMolAtom{};
   std::optional<std::size_t> inputNodeCount{};
   std::optional<double> fCorrectedKJMolNode{};
@@ -194,6 +198,13 @@ struct MultiPairSummary
   double meanFCorrectedKJMolAtom{};
   std::optional<double> standardErrorKJMolAtom{};  // nullopt when pairCount < 2 (Sec. 12.3)
   std::vector<double> pairValuesKJMolAtom{};
+  double meanGCorrectedKJMolAtom{};
+  std::optional<double> standardErrorGKJMolAtom{};
+  std::vector<double> pairGValuesKJMolAtom{};
+  double meanAbsDissipationKJMolAtom{0.0};
+  double maxAbsDissipationKJMolAtom{0.0};
+  std::vector<double> pairAbsDissipationKJMolAtom{};
+  std::vector<std::uint64_t> pairSeeds{};
   bool sharesCellAndSprings{true};
   bool validatedF{false};
 
@@ -207,7 +218,8 @@ struct MultiPairSummary
                                                     std::span<const EinsteinTypeEntry> types, double volumeA3,
                                                     double temperatureK, std::size_t nrep,
                                                     std::optional<std::size_t> expectedSwitchSteps = std::nullopt,
-                                                    std::optional<std::size_t> inputNodeCount = std::nullopt);
+                                                    std::optional<std::size_t> inputNodeCount = std::nullopt,
+                                                    double externalPressureAtm = 0.0);
 
 /// Re-integrates a pair directory directly from forward.dat, backward.dat, force_k.dat, volume.dat, and
 /// conditions.json. Never reads numerical.json to substitute any computed quantity.
