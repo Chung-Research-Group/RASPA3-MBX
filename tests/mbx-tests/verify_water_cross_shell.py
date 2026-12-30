@@ -115,6 +115,19 @@ int main(int argc, char**) {
   const double t=16*std::numbers::pi*141*(std::pow(3.58,12)/(9*std::pow(14.,9))-
                  std::pow(3.58,6)/(3*std::pow(14.,3)))/s.simulationBox.volume;
   assert(std::abs(shell.tailPerWater()-t)<1.e-13);
+  // A production sample already contains the 10 A tail. Check that the shell
+  // replaces that tail and agrees with the MC endpoint, which starts without it.
+  const double t10=16*std::numbers::pi*141*(std::pow(3.58,12)/(9*std::pow(10.,9))-
+                   std::pow(3.58,6)/(3*std::pow(10.,3)))/s.simulationBox.volume;
+  double emptyCore=0., emptyTail=t10;
+  shell.applyToCore({},emptyCore,emptyTail);
+  assert(emptyCore==0. && emptyTail==0.);
+  water[0].position={11.,0.,0.};
+  double noTailCore=5., noTail=t10;
+  ff.tailCorrections[2]=false;
+  shell.applyToCore(water,noTailCore,noTail);
+  assert(noTail==0. && std::abs(noTailCore-5.-reference(s,water[0].position))<1.e-11);
+  ff.tailCorrections[2]=true;
   std::mt19937 rng(1301);
   std::uniform_real_distribution<double> dist(-48.,48.);
   for(int i=0;i<1000;++i) {
@@ -127,6 +140,11 @@ int main(int argc, char**) {
     std::vector<Atom> both(water.begin(),water.end());
     both.insert(both.end(),other.begin(),other.end());
     assert(std::abs(shell.energy(both)-shell.energy(water)-ref)<1.e-11);
+    double endpoint=5., sample=5., endpointTail=0., sampleTail=2*t10;
+    shell.applyToCore(both,endpoint,endpointTail);
+    shell.applyToCore(both,sample,sampleTail);
+    assert(sample==endpoint && sampleTail==endpointTail);
+    assert(std::abs(sample-5.-2*ref)<1.e-11 && std::abs(sampleTail-2*t)<1.e-13);
   }
   ff.pairs[1][2].parameters.x=1.;
   mustReject([&]{shell.validatePairs();});

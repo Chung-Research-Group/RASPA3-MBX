@@ -75,6 +75,15 @@ struct WaterCrossShell
     return (16. * std::numbers::pi / 3.) * sum / box.volume;
   }
 
+  // Both the MC endpoint and the production averages start with the 10 A core.
+  // The latter already contain its tail, which must be replaced even for zero occupancy.
+  void applyToCore(std::span<const Atom> water, double& vdw, double& tail) const
+  {
+    validatePairs();
+    vdw += energy(water);
+    tail = tailPerWater() * double(water.size() / 3);
+  }
+
   double energy(std::span<const Atom> water) const
   {
     if (water.size() % 3 != 0) throw std::invalid_argument("Incomplete water molecule in LJ shell");

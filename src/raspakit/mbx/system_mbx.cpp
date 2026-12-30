@@ -1557,6 +1557,14 @@ void System::addMBXMolecularPressure(std::pair<EnergyStatus, double3x3>& pressur
         EnergyDuDlambda(frameworkOrientation(forceField, simulationBox, spanOfFrameworkAtoms(), spanOfMoleculeAtoms(),
                                              pressureDynamics, &pressureInfo.second),
                         0.0);
+  if (useWaterCrossShell())
+  {
+    // The single-component fixed-N window has no fractional sites. Only its
+    // scalar energies are sampled here, as MBX reports no framework pressure.
+    auto& pair = status.frameworkComponentEnergy(0, 0);
+    WaterCrossShell(*this).applyToCore(spanOfMoleculeAtoms(), pair.VanDerWaals.energy,
+                                       pair.VanDerWaalsTailCorrection.energy);
+  }
   // (the gradients take part in the atomic-to-molecular correction of the rigid molecules by the caller)
   // With a rigid framework no pressure is reported: the gradients and virial of MBX (an evaluation of all its
   // terms with the framework as explicit charges, on the CPU) would be made for nothing at every sample. The
@@ -2130,10 +2138,7 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
   if (overlap && hitHG) *overlap = true;
   if (useWaterCrossShell())
   {
-    const WaterCrossShell shell(*this);
-    shell.validatePairs();
-    result.frameworkMoleculeVDW += shell.energy(guests);
-    result.tail = shell.tailPerWater() * double(guests.size() / 3);
+    WaterCrossShell(*this).applyToCore(guests, result.frameworkMoleculeVDW, result.tail);
   }
   else
   {
