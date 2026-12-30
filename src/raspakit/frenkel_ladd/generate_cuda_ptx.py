@@ -9,6 +9,10 @@ Usage:
 
 With --ptx an already compiled PTX file is embedded (e.g. compiled in a CUDA container); otherwise nvcc is run with
 the flags below. compute_70 PTX is JIT-compiled by the driver for any GPU of compute capability >= 7.0.
+
+The generated file records the SHA-256 of the kernel source, and a unit test compares it with the source in the
+tree, so that a PTX older than the source is found in a build without CUDA. The hash is taken with LF line endings:
+a Windows checkout with CRLF and a Linux checkout then give the same value.
 """
 
 import argparse
@@ -38,7 +42,7 @@ def main() -> int:
     args = parser.parse_args()
 
     ptx = args.ptx.read_bytes() if args.ptx is not None else compile_ptx(args.nvcc)
-    source_sha = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
+    source_sha = hashlib.sha256(SOURCE.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     blob = ptx + b"\x00"
 
     lines = [

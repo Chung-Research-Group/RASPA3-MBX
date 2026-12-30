@@ -1,6 +1,6 @@
 // GENERATED FILE - do not edit. Regenerate with generate_cuda_ptx.py from frenkel_ladd_kernels.cu.
 // nvcc flags: -ptx -arch=compute_70 -O3 --fmad=false
-// frenkel_ladd_kernels.cu sha256: dfcae5615be52f29aa8ce401112a2bd309e59ebce893e18114ddcaee8efe3559
+// frenkel_ladd_kernels.cu sha256: fe53ea9cd94d884f2f66d5b5dc8f0c235cefdc053eaf938557fd5e808aba60b5
 extern "C" const char* raspa_get_frenkel_ladd_cuda_ptx() noexcept;
 extern "C" const char* raspa_get_frenkel_ladd_cuda_ptx() noexcept
 {

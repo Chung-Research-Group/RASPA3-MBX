@@ -3189,3 +3189,163 @@ C4z  C   2.55  2.55  0.60
     EXPECT_FALSE(assessStructureContacts(cat.data, cat.siteTypeNames).contactFlag);
   }
 }
+
+TEST(FrenkelLadd, driver_options_ignore_case_and_unknown_ones_are_refused)
+{
+  const std::filesystem::path base = std::filesystem::temp_directory_path();
+  const auto parse = [&](const nlohmann::json& block) { return FrenkelLaddDriver::parseSettingsJson(block, base); };
+
+  // A misspelled option ran with the default: 'Temperatue' left the run at 300 K without a word.
+  EXPECT_THROW((void)parse({{"Mode", "Replay"}, {"Temperatue", 400.0}}), std::invalid_argument);
+  EXPECT_THROW((void)parse({{"Mode", "FullPipeline"}, {"SwitchDurationPs", 2.0}}), std::invalid_argument);
+
+  // Option names are matched without regard to case, as everywhere in the RASPA3 input.
+  const FrenkelLaddDriverSettings cfg = parse(
+      {{"mode", "FullPipeline"}, {"temperature", 400.0}, {"SWITCHDURATIONPSEACH", 2.0}, {"pressureBar", 1.01325}});
+  EXPECT_EQ(cfg.mode, FrenkelLaddDriverSettings::Mode::FullPipeline);
+  EXPECT_DOUBLE_EQ(cfg.temperatureK, 400.0);
+  EXPECT_TRUE(cfg.temperatureExplicitlySet);
+  EXPECT_DOUBLE_EQ(cfg.switchPsEach, 2.0);
+  EXPECT_NEAR(cfg.externalPressureAtm, 1.0, 1.0e-12);
+  EXPECT_TRUE(cfg.externalPressureExplicitlySet);
+
+  EXPECT_FALSE(parse({{"Mode", "Replay"}}).temperatureExplicitlySet);
+
+  // One option in two spellings has no single value.
+  EXPECT_THROW((void)parse({{"Temperature", 300.0}, {"temperature", 400.0}}), std::invalid_argument);
+}
+
+TEST(FrenkelLadd, fixed_cell_from_reference_keeps_the_reference_state_and_records_are_never_overwritten)
+{
+  using namespace FrenkelLadd;
+
+  const std::filesystem::path repoRoot = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+  const std::filesystem::path calf20Cif = repoRoot / "examples" / "advanced" / "2d_nvt_w_calf20" / "CALF-20.cif";
+  ASSERT_TRUE(std::filesystem::exists(calf20Cif));
+
+  const std::filesystem::path tmpRoot = std::filesystem::temp_directory_path() / "raspa3_fl_reference_state_ut";
+  std::filesystem::remove_all(tmpRoot);
+  const std::filesystem::path refRun = tmpRoot / "reference";
+  const std::filesystem::path refPair = refRun / "pair1";
+
+  // A reference at 350 K and 500 atm: neither is the default of the input (300 K and 0 atm).
+  const nlohmann::json refCfg = {{"Mode", "FullPipeline"},
+                                 {"CIFFile", calf20Cif.string()},
+                                 {"OutputDirectory", refRun.string()},
+                                 {"Cutoff", 4.0},
+                                 {"RunZeroKelvinRelaxation", false},
+                                 {"SupercellFactors", {1, 1, 1}},
+                                 {"RunPostSwitchQuench", false},
+                                 {"Device", "CPU"},
+                                 {"Threads", 2},
+                                 {"BarostatMode", "Isotropic"},
+                                 {"Temperature", 350.0},
+                                 {"ExternalPressureAtm", 500.0},
+                                 {"NPTDurationPsEach", 0.01},
+                                 {"MSDDurationPsEach", 0.01},
+                                 {"EndpointEquilibrationPs", 0.01},
+                                 {"SwitchDurationPsEach", 0.02},
+                                 {"Seed", 271828}};
+  FrenkelLaddDriver refDrv(FrenkelLaddDriver::parseSettingsJson(refCfg, tmpRoot));
+  refDrv.run();
+  ASSERT_TRUE(std::filesystem::exists(refPair / "conditions.json"));
+
+  const auto switchingCfg = [&](const std::filesystem::path& outputDirectory) -> nlohmann::json
+  {
+    return {{"Mode", "FixedCellFromReference"},
+            {"ReferencePairDirectory", refPair.string()},
+            {"OutputDirectory", outputDirectory.string()},
+            {"RunPostSwitchQuench", false},
+            {"Device", "CPU"},
+            {"Threads", 2},
+            {"EndpointEquilibrationPs", 0.01},
+            {"SwitchDurationPsEach", 0.02},
+            {"Seed", 161803}};
+  };
+  const auto runDriver = [&](const nlohmann::json& block) -> nlohmann::json
+  {
+    FrenkelLaddDriver driver(FrenkelLaddDriver::parseSettingsJson(block, tmpRoot));
+    driver.run();
+    return driver.resultJson;
+  };
+
+  // 1. Without 'Temperature' and without a pressure, one pair and several pairs both run at the state of the
+  //    reference. One pair ran at 300 K, and several pairs ran at 300 K and 0 atm, so that G depended on the
+  //    number of pairs.
+  const nlohmann::json one = runDriver(switchingCfg(tmpRoot / "one"));
+  EXPECT_DOUBLE_EQ(one.at("T_K").get<double>(), 350.0);
+  EXPECT_DOUBLE_EQ(one.at("P_ext_atm").get<double>(), 500.0);
+
+  nlohmann::json twoCfg = switchingCfg(tmpRoot / "two");
+  twoCfg["NumIndependentPairs"] = 2;
+  const nlohmann::json two = runDriver(twoCfg);
+  ASSERT_EQ(two.at("pairs").size(), 2uz);
+  for (const nlohmann::json& pair : two.at("pairs"))
+  {
+    EXPECT_DOUBLE_EQ(pair.at("T_K").get<double>(), 350.0);
+    EXPECT_DOUBLE_EQ(pair.at("P_ext_atm").get<double>(), 500.0);
+    EXPECT_GT(pair.at("PV_kJ_mol_atom").get<double>(), 0.0);
+  }
+  // (the first of the two pairs has the seed of the single pair: the same run, so the same free energy)
+  EXPECT_NEAR(two.at("pairs")[0].at("G_COM_corrected_kJ_mol_atom").get<double>(),
+              one.at("G_COM_corrected_kJ_mol_atom").get<double>(), 1.0e-8);
+
+  // 2. A value in the input still has priority over the reference.
+  nlohmann::json explicitCfg = switchingCfg(tmpRoot / "explicit");
+  explicitCfg["Temperature"] = 300.0;
+  explicitCfg["PressureAtm"] = 0.0;
+  const nlohmann::json explicitState = runDriver(explicitCfg);
+  EXPECT_DOUBLE_EQ(explicitState.at("T_K").get<double>(), 300.0);
+  EXPECT_DOUBLE_EQ(explicitState.at("P_ext_atm").get<double>(), 0.0);
+
+  // 3. A directory that holds switching records is refused before anything is run or written. The second run
+  //    replaced conditions.json (and a FullPipeline replaced the cell and the springs) and only then stopped,
+  //    which left the old switching records next to files of another run.
+  const std::string conditionsBefore = sha256HexFile(tmpRoot / "one" / "conditions.json");
+  nlohmann::json againCfg = switchingCfg(tmpRoot / "one");
+  againCfg["Seed"] = 99;
+  EXPECT_THROW((void)runDriver(againCfg), std::runtime_error);
+  EXPECT_EQ(sha256HexFile(tmpRoot / "one" / "conditions.json"), conditionsBefore);
+
+  const std::string volumeBefore = sha256HexFile(refPair / "volume.dat");
+  const std::string springsBefore = sha256HexFile(refPair / "force_k.dat");
+  nlohmann::json refAgainCfg = refCfg;
+  refAgainCfg["Temperature"] = 400.0;
+  EXPECT_THROW((void)runDriver(refAgainCfg), std::runtime_error);
+  EXPECT_EQ(sha256HexFile(refPair / "volume.dat"), volumeBefore);
+  EXPECT_EQ(sha256HexFile(refPair / "force_k.dat"), springsBefore);
+
+  std::filesystem::remove_all(tmpRoot);
+}
+
+TEST(FrenkelLadd, embedded_cuda_ptx_was_generated_from_the_kernel_source)
+{
+  // The GPU backend runs the PTX embedded in frenkel_ladd_cuda_ptx.cpp, not frenkel_ladd_kernels.cu. A build
+  // without CUDA cannot see that the two differ, so the generator records the hash of the source (with LF line
+  // endings, which do not depend on the checkout) and this test compares it.
+  const std::filesystem::path sourceDir =
+      std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "src" / "raspakit" / "frenkel_ladd";
+  std::ifstream kernelFile(sourceDir / "frenkel_ladd_kernels.cu", std::ios::binary);
+  ASSERT_TRUE(kernelFile.good());
+  std::string kernelSource((std::istreambuf_iterator<char>(kernelFile)), std::istreambuf_iterator<char>());
+  for (std::size_t pos = kernelSource.find("\r\n"); pos != std::string::npos; pos = kernelSource.find("\r\n", pos))
+  {
+    kernelSource.erase(pos, 1uz);
+  }
+
+  std::ifstream ptxFile(sourceDir / "frenkel_ladd_cuda_ptx.cpp");
+  ASSERT_TRUE(ptxFile.good());
+  const std::string tag = "frenkel_ladd_kernels.cu sha256: ";
+  std::string recorded{};
+  std::string line{};
+  for (int lineNumber = 0; lineNumber < 8 && std::getline(ptxFile, line); ++lineNumber)
+  {
+    if (const std::size_t pos = line.find(tag); pos != std::string::npos)
+    {
+      recorded = line.substr(pos + tag.size(), 64uz);
+      break;
+    }
+  }
+  EXPECT_EQ(recorded, FrenkelLadd::sha256HexString(kernelSource))
+      << "frenkel_ladd_kernels.cu changed after the PTX was generated: run generate_cuda_ptx.py";
+}

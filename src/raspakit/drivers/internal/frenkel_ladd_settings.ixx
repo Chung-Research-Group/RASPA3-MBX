@@ -40,6 +40,7 @@ export struct FrenkelLaddDriverSettings
   std::filesystem::path outputDirectory{"frenkel_ladd_output"};
 
   double temperatureK{300.0};
+  bool temperatureExplicitlySet{false};
   double externalPressureAtm{0.0};
   bool externalPressureExplicitlySet{false};
   double dtFs{1.0};

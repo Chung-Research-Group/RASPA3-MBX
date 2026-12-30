@@ -2042,6 +2042,13 @@ FLSwitchingRunOutput runFixedCellSwitchingFromStoredReference(const std::filesys
   {
     throw std::invalid_argument("[FrenkelLadd]: outputDir must be distinct from referencePairDir");
   }
+  // (refused here, before conditions.json of this run is written: the session refuses the records of an earlier run
+  // only afterwards, which left the old records next to the conditions of the new run)
+  if (std::filesystem::exists(outputDir / "forward.dat") || std::filesystem::exists(outputDir / "numerical.json"))
+  {
+    throw std::runtime_error(
+        std::format("[FrenkelLadd]: refusing to overwrite existing switching records in '{}'", outputDir.string()));
+  }
 
   const std::filesystem::path dataPath = referencePairDir / "switching_reference.data";
   const std::filesystem::path dumpPath = referencePairDir / "spring_reference.dump";
