@@ -58,7 +58,7 @@ __device__ inline void bondedForce(const Host& h, int t, Vec* f) {
     return;
   }
   const double z=b.dot(d)/sqrt(b.dot(b)*d.dot(d));
-  const double prefactor=(kind==3)?2.*K*(z-q):3.*K*(1.-4.*z*z);
+  const double prefactor=kind==6 ? K : (kind==3)?2.*K*(z-q):3.*K*(1.-4.*z*z);
   Vec gb,gd;
   cosineGrad(b,d,z,prefactor,gb,gd);
   f[0]=timesV(gb,-1.);
@@ -171,8 +171,8 @@ struct ForceScratch: Scratch {
     std::vector<int> starts(n+1,0);
     for(int t=0;t<nt;t++){
       const int* row=id+size_t(t)*5;
-      if(row[0]<1 || row[0]>5)return false;
-      const int count=row[0]==1?2:(row[0]<=3?3:4);
+      if(row[0]<1 || row[0]>6)return false;
+      const int count=row[0]==1?2:((row[0]<=3||row[0]==6)?3:4);
       for(int k=1;k<=count;k++){
         if(row[k]<0||row[k]>=n)return false;
         ++starts[row[k]+1];

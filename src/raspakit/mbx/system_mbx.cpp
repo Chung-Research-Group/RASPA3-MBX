@@ -46,6 +46,7 @@ import mbx_state;
 #include "mbx/host_guest_log.inc"
 #include "mbx/host_orientation.inc"
 #include "mbx/uff_host.inc"
+#include "mbx/water_cross_shell.inc"
 #ifdef RASPA_UFF_CUDA
 extern "C" int raspa_uff_hg_endpoint(int, int, const double*, const int*, const double*, int, double, const double*,
                                      double*, int*) noexcept;
@@ -506,6 +507,7 @@ void System::validateMBXMonteCarloConfiguration(bool transitionMatrixDriver) con
         "to sample both O-H lengths and the H-O-H angle.");
   if (tmmc.doTMMC != transitionMatrixDriver)
     throw std::runtime_error("MBX TMMC requires the MonteCarloTransitionMatrix driver");
+  if (useWaterCrossShell()) WaterCrossShell(*this).validatePairs();
 }
 
 namespace
@@ -667,8 +669,16 @@ RunningEnergy System::mbxTrialDifference(std::size_t component, std::optional<st
       if (!(err < 1.e-8)) throw std::runtime_error("Inconsistent orientation trial energy");
     }
   }
+  if (useWaterCrossShell())
+  {
+    const WaterCrossShell shell(*this);
+    const auto old = replacedMolecule ? spanOfMolecule(component, *replacedMolecule) : std::span<const Atom>{};
+    result.frameworkMoleculeVDW += shell.energy(trial) - shell.energy(old);
+    if (trial.size() != old.size())
+      result.tail = (double(trial.size()) - double(old.size())) / 3. * shell.tailPerWater();
+  }
   // Translation, rotation and regrowth preserve the number and type of sites in the box.
-  if (!replacedMolecule || trial.empty())
+  else if (!replacedMolecule || trial.empty())
   {
     auto old = replacedMolecule ? spanOfMolecule(component, *replacedMolecule) : std::span<const Atom>{};
     result.tail = Interactions::computeFrameworkMoleculeTailEnergyDifference(forceField, simulationBox,
@@ -1548,6 +1558,14 @@ void System::addMBXMolecularPressure(std::pair<EnergyStatus, double3x3>& pressur
         EnergyDuDlambda(frameworkOrientation(forceField, simulationBox, spanOfFrameworkAtoms(), spanOfMoleculeAtoms(),
                                              pressureDynamics, &pressureInfo.second),
                         0.0);
+  if (useWaterCrossShell())
+  {
+    // The single-component fixed-N window has no fractional sites. Only its
+    // scalar energies are sampled here, as MBX reports no framework pressure.
+    auto& pair = status.frameworkComponentEnergy(0, 0);
+    WaterCrossShell(*this).applyToCore(spanOfMoleculeAtoms(), pair.VanDerWaals.energy,
+                                       pair.VanDerWaalsTailCorrection.energy);
+  }
   // (the gradients take part in the atomic-to-molecular correction of the rigid molecules by the caller)
   // With a rigid framework no pressure is reported: the gradients and virial of MBX (an evaluation of all its
   // terms with the framework as explicit charges, on the CPU) would be made for nothing at every sample. The
@@ -2119,7 +2137,14 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
     }
   }
   if (overlap && hitHG) *overlap = true;
-  result.tail = Interactions::computeFrameworkMoleculeTailEnergy(forceField, simulationBox, host, guests).tail;
+  if (useWaterCrossShell())
+  {
+    WaterCrossShell(*this).applyToCore(guests, result.frameworkMoleculeVDW, result.tail);
+  }
+  else
+  {
+    result.tail = Interactions::computeFrameworkMoleculeTailEnergy(forceField, simulationBox, host, guests).tail;
+  }
   // The classical overlap between the molecules is no part of the sampled energy, but it is the support of the
   // chain: every move of a molecule refuses a trial with a pair above the overlap criterion, which keeps the
   // configurations out of the short distances the polynomials of MBX were not fitted for. A move that asks for the

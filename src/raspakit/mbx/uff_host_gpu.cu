@@ -71,6 +71,7 @@ struct Host {
       return K*(1.+p*(2.*z*z-1.));
     }
     double z=b.dot(d)/sqrt(b.dot(b)*d.dot(d));
+    if(kind==6)return K*(1.+z);
     return kind==3 ? K*(z-p)*(z-p) : K*(1.-z*(4.*z*z-3.));
   }
 
@@ -199,8 +200,8 @@ extern "C" int raspa_uff_gpu_energy(std::uint64_t topology_id,int n,const double
     if (topology_id==0 || s.topologyId!=topology_id || s.cachedN!=N || s.cachedT!=T) {
       for (size_t t=0;t<T;t++) {
         const int *id=ids+5*t;
-        if (id[0]<1 || id[0]>5) return cudaErrorInvalidValue;
-        int arity=id[0]==1 ? 2 : id[0]<=3 ? 3 : 4;
+        if (id[0]<1 || id[0]>6) return cudaErrorInvalidValue;
+        int arity=id[0]==1 ? 2 : (id[0]<=3 || id[0]==6) ? 3 : 4;
         for (int k=1;k<=arity;k++) if (id[k]<0 || id[k]>=n) return cudaErrorInvalidValue;
         for (int k=arity+1;k<=4;k++) if (id[k]!=-1) return cudaErrorInvalidValue;
       }
@@ -253,9 +254,9 @@ namespace {
 // Keep this separate from the four-column endpoint table below.
 constexpr int guidePairStride = 6;
 __global__ void rigidKickKernel(Host h,int nh,int ns,int n,const int* t,const double* q,
-                               const double* pair,int nt,double el,double* out) {
+                               const double* pair,int nt,double el,double* out,int rows) {
   const int w=threadIdx.x/32,b=(blockDim.x/32)*blockIdx.x+w;
-  if(b>=n)return;
+  if(b>=rows)return;
   double x=0.,y=0.,z=0.;
   for(int j=(b<nh?nh:0)+threadIdx.x%32;j<n;j+=32) {
     if(b>=nh && j>=nh && (b-nh)/ns==(j-nh)/ns)continue;
@@ -289,7 +290,7 @@ __global__ void rigidKickKernel(Host h,int nh,int ns,int n,const int* t,const do
   if(threadIdx.x%32==0){out[3*b]=x;out[3*b+1]=y;out[3*b+2]=z;}
 }
 }
-extern "C" int raspa_guest_kick_radial6(int nh,int ns,int n,const double* xyz,const int* t,const double* q,
+static int kickRows(int rows,int nh,int ns,int n,const double* xyz,const int* t,const double* q,
  const double* pair,int nt,double el,const double* box,double* out) noexcept {
  if(n<nh||nh<=0||ns<1||ns>32||(n-nh)%ns!=0||nt<=0||nt>256||!validBox6(box))return cudaErrorInvalidValue;
  thread_local std::unique_ptr<Scratch> joint;
@@ -299,12 +300,21 @@ extern "C" int raspa_guest_kick_radial6(int nh,int ns,int n,const double* xyz,co
    auto& s=*joint;s.xyz.upload(xyz,3ull*n);s.sig.update(q,n);s.coeff.update(pair,guidePairStride*nt*nt);
    s.ids.update(t,n);s.partials.reserve(3ull*n);
    Host h{s.xyz.ptr,nullptr,nullptr,nullptr,nullptr,nullptr,box[0],box[1],box[2],box[3],box[4],box[5],n,-1};
-   rigidKickKernel<<<(n+3)/4,128>>>(h,nh,ns,n,s.ids.ptr,s.sig.ptr,s.coeff.ptr,nt,el,s.partials.ptr);
+   rigidKickKernel<<<(rows+3)/4,128>>>(h,nh,ns,n,s.ids.ptr,s.sig.ptr,s.coeff.ptr,nt,el,s.partials.ptr,rows);
    check(cudaGetLastError());
-   check(cudaMemcpy(out,s.partials.ptr,3ull*n*sizeof(double),cudaMemcpyDeviceToHost));
-   for(int i=0;i<3*n;i++)if(!std::isfinite(out[i]))return cudaErrorInvalidValue;
+   check(cudaMemcpy(out,s.partials.ptr,3ull*rows*sizeof(double),cudaMemcpyDeviceToHost));
+   for(int i=0;i<3*rows;i++)if(!std::isfinite(out[i]))return cudaErrorInvalidValue;
    return cudaSuccess;
  }catch(cudaError_t e){return e;}catch(...){return cudaErrorMemoryAllocation;}
+}
+
+extern "C" int raspa_guest_kick_radial6(int nh,int ns,int n,const double* xyz,const int* t,const double* q,
+ const double* pair,int nt,double el,const double* box,double* out) noexcept {
+ return kickRows(n,nh,ns,n,xyz,t,q,pair,nt,el,box,out);
+}
+extern "C" int raspa_host_kick_radial6(int nh,int ns,int n,const double* xyz,const int* t,const double* q,
+ const double* pair,int nt,double el,const double* box,double* out) noexcept {
+ return kickRows(nh,nh,ns,n,xyz,t,q,pair,nt,el,box,out);
 }
 
 #ifndef UFF_FORCE_HOST_CHECK
@@ -441,7 +451,7 @@ extern "C" int raspa_uff_joint_verlet_radial6(
           host,u.endpoint.ptr,u.offset.ptr,u.incidence.ptr,
           u.verletActive?u.nDirty.ptr:nullptr,u.nCount.ptr,u.nList.ptr,u.force.ptr);
       check(cudaGetLastError());
-      rigidKickKernel<<<(n+per-1)/per,threads>>>(all,nh,ns,n,g.ids.ptr,g.sig.ptr,g.coeff.ptr,nt,el,g.partials.ptr);
+      rigidKickKernel<<<(n+per-1)/per,threads>>>(all,nh,ns,n,g.ids.ptr,g.sig.ptr,g.coeff.ptr,nt,el,g.partials.ptr,n);
       check(cudaGetLastError());
       joint_vv::advance<<<(nh+ng+threads-1)/threads,threads>>>(
           u.xyz.ptr,nh,ns,ng,u.partials.ptr,mg,inertia,conv,dt,u.force.ptr,g.partials.ptr,g.eps.ptr,

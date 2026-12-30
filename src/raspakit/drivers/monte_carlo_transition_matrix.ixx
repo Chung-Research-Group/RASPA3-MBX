@@ -99,6 +99,17 @@ export struct MonteCarloTransitionMatrix
   std::vector<std::string> outputJsonFileNames;  ///< Filenames for output JSON files.
   std::vector<nlohmann::json> outputJsons;       ///< Output data in JSON format.
 
+  // The optional water-window files and retention list belong to this process segment only.
+  struct WaterWindow
+  {
+    std::ofstream samples, blocks, exchanges;
+    nlohmann::json model;
+    std::vector<std::string> checkpoints;
+    std::optional<std::size_t> stopAfter;
+    std::optional<std::time_t> deadline;
+  };
+  std::optional<WaterWindow> waterWindow{};
+
   BlockErrorEstimation estimation;  ///< Block error estimation object.
 
   std::chrono::duration<double> totalPreInitializationSimulationTime{0};  ///< Total time for pre-initialization stage.

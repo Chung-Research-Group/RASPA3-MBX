@@ -48,7 +48,7 @@ MBXUseGPUPME|device|m:if (mbx.useGPUPME) MBXEngine|CUDA availability test. Does 
 MBXCacheFrameworkField|cache|m:return system.mbx.cacheFrameworkField|Framework plus cache policy. Dedicated guest CUDA needs rigid host and cached site field.
 MBXReuseStateEnergy|cache|e:options.reuseEnergies && facts|Cache policy. MBX memo checks model and finite coordinates before reuse.
 MBXReuseFrameworkSiteFields|cache|m:.reuseSiteFields =|Framework, cache and host field. Only identical site positions can reuse host values.
-MBXFrameworkTopology|model|mbx/uff_host.inc:System::configureUFFHost|Optional fixed-cell UFF topology for ordinary single-box MBX Monte Carlo. Requires one rigid species, mutual induction and a reduced X-aligned cell with perpendicular widths above 20 angstrom. No binary restart or AutoTune.
+MBXFrameworkTopology|model|mbx/uff_host.inc:System::configureUFFHost|UFF topology for ordinary single-box MBX MC or fixed-N water TMMC with conditional HMC. Requires one rigid species, mutual induction and a reduced X-aligned cell with perpendicular widths above 20 angstrom. Only the water window driver supports its own checkpoints. No AutoTune.
 MBXFrameworkAttempts|sampling|mbx/uff_host.inc:const std::size_t repeats|Default 1. Number of production HMC proposals per cycle or local UFF moves per host update.
 MBXFrameworkEquilibrationAttempts|sampling|mbx/uff_host.inc:u.equilibrationSteps|Optional equilibration host attempts per cycle (0 freezes the host during equilibration). Defaults to 1 in HMC mode and MBXFrameworkAttempts in local host MC.
 MBXFrameworkTrace|report|mbx/uff_host.inc:if(u.trace)|Default true. Keep persistent buffered uff-hmc.csv or uff-host.csv proposal logs; false disables per-attempt CSV output.
@@ -212,6 +212,8 @@ RASPA_MBX_CBMC_TRIAL_BATCH|CBMC|Parallel CBMC batch fallback.
 RASPA_MBX_CO2_PAIR_TENSOR_PROFILE|report|CO2 tensor cache hit counters.
 RASPA_MBX_GPU_DEVICE|device|Portable device backend selection. Separate from the CUDA solver switch.
 RASPA_MBX_HOST_CACHE|cache|Host field cache fallback.
+RASPA_MBX_HOST_THOLE_CD|model|Opt in to framework donor charge-dipole damping for rigid MB-pol (0 or 1).
+RASPA_MBX_HOST_THOLE_SITES|model|THOLE_CD_V1 table of framework donor indices and charges.
 RASPA_MBX_OLD_CACHE|cache|State energy memo fallback.
 RASPA_MBX_PCG_GRAPH_REUSE|solver|Device graph reuse fallback.
 RASPA_MBX_PCG_GRAPH|solver|Device iteration graph fallback.

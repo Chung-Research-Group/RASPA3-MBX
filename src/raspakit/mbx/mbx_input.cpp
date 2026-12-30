@@ -564,14 +564,25 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   }
   if (value.contains("MBXFrameworkTopology"))
   {
-    if (!ordinaryMC || run.numberOfSystems != 1 || !current.framework || !current.framework->rigid ||
+    // The fixed-population water driver owns its checkpoints.
+    const char* saveWindow = std::getenv("RASPA_WT_SAVE");
+    if (mbxTMMC && (!saveWindow || std::string_view(saveWindow) != "1" || !run.writeBinaryRestartEvery ||
+                    current.components.size() != 1 || current.components.front().name != "h2o" ||
+                    current.components.front().atoms.size() != 3 || !value.contains("MBXFrameworkMDSteps") ||
+                    !value.contains("MacroStateMinimumNumberOfMolecules") ||
+                    !value.contains("MacroStateMaximumNumberOfMolecules") ||
+                    value.at("MacroStateMinimumNumberOfMolecules") != value.at("MacroStateMaximumNumberOfMolecules")))
+      throw std::invalid_argument(
+          "TMMC with MBXFrameworkTopology requires one fixed loading of rigid water, host HMC, "
+          "RASPA_WT_SAVE=1 and a positive WriteBinaryRestartEvery");
+    if ((!ordinaryMC && !mbxTMMC) || run.numberOfSystems != 1 || !current.framework || !current.framework->rigid ||
         current.components.size() != 1 || !current.components.front().rigid || effectiveBlockLength ||
-        hasExternalField || run.restartFromBinary || run.writeBinaryRestartEvery || plan->tune ||
+        hasExternalField || run.restartFromBinary || (!mbxTMMC && run.writeBinaryRestartEvery) || plan->tune ||
         !value.at("MBXFrameworkTopology").is_string() || !polarization.value_or(true) ||
         !mutualInduction.value_or(true))
       throw std::invalid_argument(
-          "MBXFrameworkTopology needs one fresh fixed-cell MC system, CIF, one rigid "
-          "species, mutual induction and WriteBinaryRestartEvery=0. No blocks or AutoTune.");
+          "MBXFrameworkTopology needs one fresh MC or fixed-N water TMMC system, CIF, one rigid "
+          "species and mutual induction. For ordinary MC, set WriteBinaryRestartEvery=0. No blocks or AutoTune.");
     for (std::size_t m = 0; m < std::to_underlying(Move::Types::Count); ++m)
     {
       const auto mv = static_cast<Move::Types>(m);
@@ -598,6 +609,16 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
     const auto writeEveryOpt = integerOption("MBXFrameworkWriteEvery", 0uz);
     const bool traceHost = cacheOption("MBXFrameworkTrace").value_or(true);
     const bool doMD = value.contains("MBXFrameworkMDSteps");
+    // Fixed-N HMC advances the host alone. Keep the Ewald state available for virtual swaps.
+    if (mbxTMMC)
+    {
+      for (const char* key : {"MBXGPUJointIntegration", "MBXHMCDeferEwald", "MBXHMCDeferBareHost"})
+      {
+        if (cacheOption(key).value_or(false))
+          throw std::invalid_argument(std::string("Disable with conditional water HMC: ") + key);
+        value[key] = false;
+      }
+    }
     plan->selectFramework(value, current, doMD);
     current.uffGPUIntegrate = cacheOption("MBXGPUJointIntegration").value_or(false);
     current.uffReuseEnergy = cacheOption("MBXHMCReuseUFFEnergy").value_or(false);

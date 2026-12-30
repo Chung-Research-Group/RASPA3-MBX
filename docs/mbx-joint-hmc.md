@@ -1,5 +1,7 @@
 # Fixed-cell UFF framework sampling with MBX
 
+For fixed-occupancy water TMMC with conditional framework moves, see [Water adsorption with a mobile framework](mbx-water-hmc.md).
+
 This experimental mode updates the host before each guest sweep. It supports one fixed-cell Monte Carlo system with one rigid adsorbate species (1 to 32 sites for Joint HMC), an X-aligned periodic CIF (orthorhombic, monoclinic, hexagonal or triclinic) whose cell is reduced (`|bx| <= ax/2`, `|cx| <= ax/2`, `|cy| <= by/2`) and whose three perpendicular widths exceed 20 Å, with charges, and MBX mutual induction. The initial test used CO₂. The framework is a rigid snapshot only during the guest sweep. The UFF topology remains fixed throughout.
 
 ## Build and input

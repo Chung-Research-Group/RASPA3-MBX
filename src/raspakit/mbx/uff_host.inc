@@ -64,7 +64,9 @@ double evaluateUFF(const System::UffHost& host, const std::vector<double>& p, in
         result+=K*(1+q*(2*w*w-1));
       }else{
         const double w=v.dot(d)/std::sqrt(v.dot(v)*d.dot(d));
-        result+=kind==3?K*(w-q)*(w-q):K*(1-w*(4*w*w-3));
+        // Type 6 is the linear UFF angle, with its minimum at pi.
+        if(kind==6) result+=K*(1.+w);
+        else result+=kind==3?K*(w-q)*(w-q):K*(1-w*(4*w*w-3));
       }
     }
   }
@@ -166,10 +168,10 @@ void System::configureUFFHost(const std::string& file,bool gpu,std::size_t steps
   for(std::size_t t=0;t<m;t++){
     int kind{},a[4]{};double K{},p{};
     in>>kind>>a[0]>>a[1]>>a[2]>>a[3]>>K>>p;
-    require(in&&kind>=1&&kind<=5&&K>0&&isFiniteDouble(p));
+    require(in&&kind>=1&&kind<=6&&K>0&&isFiniteDouble(K)&&isFiniteDouble(p));
     u.ids.push_back(kind);
     for(int j=0;j<4;j++){
-      require(j<(kind==1?2:kind<=3?3:4)?(a[j]>=0&&a[j]<int(n)):a[j]==-1);
+      require(j<(kind==1?2:(kind<=3||kind==6)?3:4)?(a[j]>=0&&a[j]<int(n)):a[j]==-1);
       u.ids.push_back(a[j]);
     }
     u.coeff.insert(u.coeff.end(),{K,p});
@@ -398,4 +400,138 @@ void System::sampleUFFHost(RandomNumber& rng,std::size_t cycle,bool production)
       throw std::runtime_error("UFF coordinates flush failed");
   }
 
+  // The water reservoir fugacity and the applied stress are independent.
+  // Zero applied stress, as in the reference fixed-loading MD. Coordinates are
+  // log(ax,by,cz), bx/ax, cx/ax, cy/by. Use dV dlog(by/ax) dlog(cz/ax)
+  // d(bx/ax) d(cx/ax) d(cy/by). No change in N or in the TMMC bias.
+  if (!tmmc.doTMMC || tmmc.minMacrostate != tmmc.maxMacrostate) return;
+  const char* strain = std::getenv("RASPA_MOF_TMMC_CELL_STRAIN");
+  if (!strain || !*strain) return;
+  std::size_t parsed{};
+  const double h = std::stod(strain, &parsed);
+  if (parsed != std::string_view(strain).size()) throw std::invalid_argument("Invalid water cell strain");
+  if (!(h > 0. && h <= .01) || !framework || !framework->rigid || !u.mdSteps || components.size() != 1 ||
+      components[0].name != "h2o" || components[0].hasFractionalMolecule || framework->numberOfUnitCells.x != 1 ||
+      framework->numberOfUnitCells.y != 1 || framework->numberOfUnitCells.z != 1)
+    throw std::runtime_error("Cell sampling requires one explicit supercell and one rigid water species.");
+  const auto before = simulationBox;
+  const auto oldUnit = framework->simulationBox;
+  const auto oldUff = uffHost;
+  const auto E0 = runningEnergies;
+  const auto n = numberOfIntegerMolecules();
+  if (n != moleculeData.size()) throw std::runtime_error("Fractional or placeholder molecule in water cell");
+  const double cv = Units::EnergyToKCalPerMol;
+  const auto mode = std::min(5, int(rng.uniform() * 6.0));
+  const double dx = h * (2 * rng.uniform() - 1.);
+  auto B = before.cell;
+  switch (mode)
+  {
+    case 0:
+      B.ax *= std::exp(dx);
+      B.bx *= std::exp(dx);
+      B.cx *= std::exp(dx);
+      break;
+    case 1:
+      B.by *= std::exp(dx);
+      B.cy *= std::exp(dx);
+      break;
+    case 2:
+      B.cz *= std::exp(dx);
+      break;
+    case 3:
+      B.bx += dx * B.ax;
+      break;
+    case 4:
+      B.cx += dx * B.ax;
+      break;
+    default:
+      B.cy += dx * B.by;
+  }
+  const SimulationBox trialBox(B);
+  const auto w = trialBox.perpendicularWidths();
+  const auto half = .5 * std::min({w.x, w.y, w.z});
+  const bool fits = half > 10. && half > mbx.engine.largestCutOff(mbx.settings) &&
+                    half > forceField.cutOffFrameworkVDW && half > forceField.cutOffMoleculeVDW &&
+                    half > forceField.cutOffCoulomb && std::abs(B.bx) < .5 * B.ax && std::abs(B.cx) < .5 * B.ax &&
+                    std::abs(B.cy) < .5 * B.by;
+  const double lj = (double(n + u.map.size()) + 1.) * std::log(trialBox.volume / before.volume);
+  double replay = 0., rigidError = 0., du = 0., logp = 0.;
+  bool overlap = false, kept = false;
+  if (fits)
+  {
+    const auto oldAtoms = atomData;
+    const auto oldHost = framework->atoms;
+    const auto oldMol = moleculeData;
+    auto rebuild = [&](bool* collide)
+    {
+      forceField.initializeAutomaticCutOff(simulationBox);
+      forceField.initializeEwaldParameters(simulationBox);
+      invalidateCellList();
+      invalidateFrameworkCellList();
+      mbx.engine.clear();
+      rebuildReference();
+      refreshMBXFrameworkEnergy();
+      return computeMBXEnergies(collide);
+    };
+    auto shifted = scaledCenterOfMassPositions(before, trialBox);
+    auto gas = spanOfMoleculeAtoms();
+    for (std::size_t k = 0; k < gas.size(); ++k)
+    {
+      if (k % 3 == 0) continue;
+      auto e = (gas[k].position - gas[k - k % 3].position) -
+               (shifted.second[k].position - shifted.second[k - k % 3].position);
+      rigidError = std::max(rigidError, std::sqrt(double3::dot(e, e)));
+    }
+    if (!(rigidError < 1.e-10)) throw std::runtime_error("Water distortion on cell move");
+    std::copy(shifted.first.begin(), shifted.first.end(), moleculeData.begin());
+    std::copy(shifted.second.begin(), shifted.second.end(), gas.begin());
+    auto solids = spanOfFrameworkAtoms();
+    for (auto j : u.map)
+    {
+      solids[j].position = B * (before.inverseCell * solids[j].position);
+      framework->atoms[j].position = solids[j].position;
+    }
+    auto candidate = std::make_shared<UffHost>(u);
+    candidate->box = {B.ax, B.by, B.cz, B.bx, B.cx, B.cy};
+    uffHost = candidate;
+    simulationBox = trialBox;
+    framework->simulationBox = trialBox;
+    const auto E1 = rebuild(&overlap);
+    if (!overlap)
+    {
+      du = (E1.potentialEnergy() - E0.potentialEnergy()) * cv;
+      logp = lj - beta * du / cv;
+      if (!isFiniteDouble(logp)) throw std::runtime_error("Nonfinite TMMC cell acceptance");
+      kept = std::log(rng.uniform()) < logp;
+    }
+    if (!kept)
+    {
+      simulationBox = before;
+      framework->simulationBox = oldUnit;
+      uffHost = oldUff;
+      std::copy(oldAtoms.begin(), oldAtoms.end(), atomData.begin());
+      std::copy(oldMol.begin(), oldMol.end(), moleculeData.begin());
+      std::copy(oldHost.begin(), oldHost.end(), framework->atoms.begin());
+      runningEnergies = E0;
+    }
+    else
+      runningEnergies = E1;
+    if (!kept || (u.verify && (cycle <= 4 || cycle % 50 == 0)))
+    {
+      const auto check = rebuild(nullptr);
+      replay = std::abs((check.potentialEnergy() - runningEnergies.potentialEnergy()) * cv);
+      if (!(replay < 1.e-6)) throw std::runtime_error("Cell host/MBX replay failed");
+      runningEnergies = check;
+    }
+  }
+  const auto M = simulationBox.cell;
+  std::ofstream log("uff-cell.csv", std::ios::app);
+  if (log.tellp() == 0)
+    log << "phase,cycle,N,mode,dx,valid,overlap,accepted,V0,Vtrial,logJ,dU_kcal_mol,logp,replay,water_error,V,ax,by,cz,"
+           "bx,cx,cy\n";
+  log << std::setprecision(16) << (production ? "prod" : "eq") << ',' << cycle << ',' << n << ',' << mode << ',' << dx
+      << ',' << fits << ',' << overlap << ',' << kept << ',' << before.volume << ',' << trialBox.volume << ',' << lj
+      << ',' << du << ',' << logp << ',' << replay << ',' << rigidError << ',' << simulationBox.volume << ',' << M.ax
+      << ',' << M.by << ',' << M.cz << ',' << M.bx << ',' << M.cx << ',' << M.cy << '\n';
+  if (!log.flush()) throw std::runtime_error("Cannot write water cell audit");
 }

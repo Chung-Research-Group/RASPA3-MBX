@@ -156,6 +156,12 @@ static constexpr auto espEvaluations = static_cast<unsigned long long (*)() noex
 #endif
 #include "gpu-pme/water_pair_reuse.h"
 #include "potential/electrostatics/guest_pme_cuda.h"
+#if defined(MBX_HAS_RASPA_GPU_FRAMEWORK_FIELD) && !defined(MBX_HAS_RASPA_GPU_FRAMEWORK_THOLE_CD) && defined(__ELF__)
+// A system MBX may include an earlier copy of the companion header.
+extern "C" __attribute__((weak)) void mbx_host_thole_cd_v1(mbx_gpu_framework_field*, double, double,
+                                                           const unsigned char*, std::size_t);
+#define MBX_HAS_RASPA_GPU_FRAMEWORK_THOLE_CD 1
+#endif
 #if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
 extern "C" __attribute__((weak)) int mbx_gpu_co2_set_permanent_only(int) noexcept;
 extern "C" __attribute__((weak)) unsigned long long mbx_gpu_co2_permanent_only_calls() noexcept;
@@ -752,11 +758,70 @@ void buildHostField(MBXEngine& engine)
   engine.hostField = std::move(field);
 }
 
+// Optional charge–dipole damping for a rigid MB-pol guest. This applies the MBX short-range
+// form to selected positive host charges. The host factor is a width, not a host response.
+// THOLE_CD_V1 <number of host atoms> <number of donors> <host factor in A^3>
+// followed by one <zero-based host index> <charge in e> pair per donor. This process-wide
+// setting must be fixed before the first evaluation and identical when resuming a run.
+struct TholeCD
+{
+  bool on{};
+  double kO{}, kH{};
+  std::vector<unsigned char> mask;
+  std::vector<std::pair<std::size_t, double>> sites;
+  TholeCD()
+  {
+    const char* flag = std::getenv("RASPA_MBX_HOST_THOLE_CD");
+    if (!flag || std::string_view(flag) == "0") return;
+    if (std::string_view(flag) != "1") throw std::invalid_argument("Expected 0 or 1 for RASPA_MBX_HOST_THOLE_CD");
+    const char* path = std::getenv("RASPA_MBX_HOST_THOLE_SITES");
+    if (!path || !*path) throw std::invalid_argument("Missing RASPA_MBX_HOST_THOLE_SITES");
+    std::ifstream f(path);
+    std::size_t count{}, n{};
+    double p{};
+    std::string tag;
+    if (!(f >> tag >> count >> n >> p) || tag != "THOLE_CD_V1" || !count || !n || count > 10000000 || n > count ||
+        !(p > 0 && p < 10))
+      throw std::invalid_argument("Invalid Thole CD donor input");
+    kO = 0.4 / std::pow(1.310 * p, 2. / 3.);
+    kH = 0.4 / std::pow(0.294 * p, 2. / 3.);
+    if (!isFiniteDouble(kO) || !isFiniteDouble(kH)) throw std::invalid_argument("Invalid Thole CD host factor");
+    mask.resize(count, 0);
+    for (std::size_t k = 0; k < n; ++k)
+    {
+      std::size_t i{};
+      double q{};
+      if (!(f >> i >> q) || i >= count || mask[i] || !(q > 0 && q < 2))
+        throw std::invalid_argument("Invalid Thole CD donor index or charge");
+      sites.emplace_back(i, q);
+      mask[i] = 1;
+    }
+    if (f.bad() || (f >> tag)) throw std::invalid_argument("Extra Thole CD donor records");
+    on = true;
+    std::cerr << "[MBX water MC] TholeCD=1 aCD=0.4 host_A3=" << p
+              << " O_A3=1.310 H_A3=0.294 CC=unchanged DD=unchanged sites=" << n << '\n';
+  }
+  void check(const MBXEngine::Host& host) const
+  {
+    if (host.charges.size() != mask.size() || host.xyz.size() != 3 * mask.size())
+      throw std::invalid_argument("Wrong donor topology");
+    for (const auto& [j, q] : sites)
+      if (!(std::abs(host.charges[j] - q) < 1.e-10)) throw std::invalid_argument("Wrong donor order or charge");
+  }
+};
+
+const TholeCD& tholeCD()
+{
+  static const TholeCD cfg;
+  return cfg;
+}
+
 /// The potential and the field of the host at 'position': the mesh interpolated with the B-splines of helPME,
 /// and the real-space sum over the host charges within the cut-off.
 std::array<double, 4> sampleHostField(const MBXEngine::HostField& field, const MBXEngine::Host& host,
-                                      const Vec& position)
+                                      const Vec& position, std::size_t site = 3)
 {
+  const auto& cd = tholeCD();
   const int order = field.splineOrder;
   const std::array<int, 3>& dimensions = field.dimensions;
   std::array<int, 3> first;
@@ -810,7 +875,15 @@ std::array<double, 4> sampleHostField(const MBXEngine::HostField& field, const M
     if (r2 == 0.0) throw std::domain_error("MBX host-field probe coincides with a framework charge");
     const double distance = std::sqrt(r2), a = field.alpha * distance;
     const double g = std::erfc(a) / distance;
-    const double coefficient = host.charges[i] * (g + twoOverSqrtPi * field.alpha * std::exp(-a * a)) / r2;
+    double screened = g;
+    if (cd.on && site != 3 && cd.mask.at(i))
+    {
+      // With the mesh left unchanged, subtract exp(-k r^4)/r from the real-space field.
+      // Leave the permanent potential g unchanged, including on the virtual site.
+      const double tau = (site == 0 ? cd.kO : cd.kH) * r2 * r2;
+      screened = (-std::expm1(-tau) - std::erf(a)) / distance;
+    }
+    const double coefficient = host.charges[i] * (screened + twoOverSqrtPi * field.alpha * std::exp(-a * a)) / r2;
     value[0] += host.charges[i] * g;
     for (std::size_t d = 0; d < 3; ++d) value[d + 1] += coefficient * r[d];
   }
@@ -839,6 +912,12 @@ void applyHostField(MBXEngine& engine, bblock::System& mbx, bool reuseSiteFields
   const std::vector<double> xyz = mbx.GetXyz();
   const auto byKey = [](const MBXEngine::SiteField& a, const MBXEngine::SiteField& b) { return a.key < b.key; };
   std::vector<MBXEngine::SiteField> nextSites;
+  // The CPU cache key has only coordinates. Avoid cross-site reuse for distinct widths.
+  if (tholeCD().on)
+  {
+    if (xyz.size() % 12) throw std::runtime_error("Expected four electrostatic sites per water molecule");
+    reuseSiteFields = false;
+  }
   if (reuseSiteFields) nextSites.reserve(xyz.size() / 3);
   std::vector<double> phi(xyz.size() / 3), field(xyz.size());
   for (std::size_t i = 0; i < phi.size(); ++i)
@@ -857,7 +936,7 @@ void applyHostField(MBXEngine& engine, bblock::System& mbx, bool reuseSiteFields
     }
     else
     {
-      values = sampleHostField(engine.hostField, engine.host, position);
+      values = sampleHostField(engine.hostField, engine.host, position, i % 4);
       ++engine.statistics.siteEvaluations;
     }
     if (reuseSiteFields) nextSites.push_back({probe.key, values});
@@ -923,6 +1002,17 @@ bool evaluateWithGPUFramework(MBXEngine& engine, Slot& slot, bool reuseSites, bo
         field.dimensions.data(), engine.host.cell.data(), dual.data(), field.mesh.data(), engine.host.charges.size(),
         engine.host.xyz.data(), engine.host.charges.data(), field.alpha, field.splineOrder, field.cutOffSquared));
     if (!device->handle) return false;
+    const auto& cd = tholeCD();
+    if (cd.on)
+    {
+      // An older companion has no donor mask. Use the CPU field rather than an undamped field.
+#ifdef MBX_HAS_RASPA_GPU_FRAMEWORK_THOLE_CD
+      if (!&mbx_host_thole_cd_v1) return false;
+      mbx_host_thole_cd_v1(device->handle.get(), cd.kO, cd.kH, cd.mask.data(), cd.mask.size());
+#else
+      return false;
+#endif
+    }
     engine.deviceField = std::move(device);
   }
   systemAtFault = true;
@@ -1777,6 +1867,7 @@ MBXEngine::DirectPolarizationProbe MBXEngine::buildDirectPolarizationProbe(
     const std::array<double, 9>& unitInverseCell, const std::string& monomer, const std::vector<std::string>& siteNames,
     std::span<const double> orientedPhysicalOffsets, std::size_t numberOfOrientations, bool includeOneBody)
 {
+  if (tholeCD().on) throw std::invalid_argument("Thole CD does not support direct polarization probes");
   const std::size_t physAtoms = siteNames.size();
   if (numberOfOrientations == 0 || physAtoms == 0 ||
       orientedPhysicalOffsets.size() != numberOfOrientations * physAtoms * 3)
@@ -2395,6 +2486,21 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     throw std::runtime_error("MBXPolarization=false requires built-in framework CO2 CUDA PME.");
   const bool molecularPCG =
       !options.withoutInduction && !options.guestEwaldPermanent && options.gpuInductionMolecularPCG;
+  const bool useField = options.hostField && !host.charges.empty() && facts.builtInDatabase && facts.alpha > 0.0 &&
+                        facts.meshDensity > 0.0 && facts.splineOrder >= 2 &&
+                        hostFieldSupports(this->host.cell, facts.cutOff);
+  const Slot::HostMode hostMode = (host.charges.empty() || options.guestEwaldPermanent)
+                                      ? Slot::HostMode::None
+                                      : (useField ? Slot::HostMode::Field : Slot::HostMode::Charges);
+  const auto& cd = tholeCD();
+  if (cd.on)
+  {
+    if (!pure || pure->monomer != "h2o" || !model.water || options.flexibleWater ||
+        configuration.xyz.size() != 9 * pure->numberOfMolecules || hostMode != Slot::HostMode::Field ||
+        facts.permanentOnly || !(facts.cutOff >= 9.0))
+      throw std::invalid_argument("Thole CD requires rigid MB-pol and a PME host field with cutoff >= 9 A");
+    cd.check(host);
+  }
   const auto localModes = options.localEnergyModes(localWater);
   std::vector<Memo>& remembered = memo[options.guestEwaldPermanent ? 2 : (options.withoutInduction ? 1 : 0)];
   const bool useMemo =
@@ -2426,12 +2532,6 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     }
   }
 
-  const bool useField = options.hostField && !host.charges.empty() && facts.builtInDatabase && facts.alpha > 0.0 &&
-                        facts.meshDensity > 0.0 && facts.splineOrder >= 2 &&
-                        hostFieldSupports(this->host.cell, facts.cutOff);
-  const Slot::HostMode hostMode = (host.charges.empty() || options.guestEwaldPermanent)
-                                      ? Slot::HostMode::None
-                                      : (useField ? Slot::HostMode::Field : Slot::HostMode::Charges);
   double hostContribution{};
   requireCoordinates(configuration);
   Terms terms{};
@@ -2783,6 +2883,7 @@ MBXEngine::Terms MBXEngine::energyAndGradients(const std::string& settings, cons
                                                std::array<double, 9>& virial, bool withoutMutualInduction,
                                                bool withVirial, bool includeOneBody)
 {
+  if (tholeCD().on) throw std::invalid_argument("Thole CD supports energy-only Monte Carlo");
   const EvaluationMeasurement measure(*this);
   if (settings.find("raspa_permanent_only") != std::string::npos)
     throw std::invalid_argument("MBXPolarization=false is for scalar rigid-framework Monte Carlo only.");
@@ -2962,6 +3063,7 @@ double MBXEngine::fullEnergyAndGradients(const std::string& settings, const Host
                                          std::array<double, 9>* virial, bool gpuPeriodicWater, unsigned waterTerms,
                                          std::array<double, 8>* waterStats)
 {
+  if (tholeCD().on) throw std::invalid_argument("Thole CD supports energy-only Monte Carlo");
   const EvaluationMeasurement measure(*this);
   if (gpuPeriodicWater)
   {

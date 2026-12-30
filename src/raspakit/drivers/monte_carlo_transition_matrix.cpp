@@ -14,6 +14,7 @@ import transition_matrix_nd;
 import stringutils;
 import hardware_info;
 import archive;
+import mbx_restart;
 import graceful_shutdown;
 import system;
 import framework;
@@ -105,6 +106,7 @@ void requireIntegerJointState(const System& system)
 }
 
 #include "joint_tmmc_snapshots.inc"
+#include "water_host_window.inc"
 
 void sampleTMMCState(System& system, std::size_t componentId, TransitionMatrix::BiasUpdate update)
 {
@@ -216,6 +218,7 @@ System& MonteCarloTransitionMatrix::randomSystem()
 void MonteCarloTransitionMatrix::run()
 {
   Interactions::ElectrostaticScratchScope scratchScope;
+  prepareWaterWindow(*this);
   for (const System& system : systems)
   {
     requireIntegerJointState(system);
@@ -517,6 +520,11 @@ void MonteCarloTransitionMatrix::checkpointIfDue(std::size_t currentCycle)
       if (completedCycles % system.tmmc.joint->writeTMMCEvery == 0) system.tmmc.writeStatistics();
     }
   }
+  if (waterWindow)
+  {
+    checkpointWaterWindow(*this, currentCycle + 1);
+    return;
+  }
   // periodic binary restart file
   // After every 'writeBinaryRestartEvery' cycles of the stage: the cycle counted here is the one that has just been
   // done, from zero, and the test on it wrote after the first cycle and then one cycle after each interval, and
@@ -716,6 +724,7 @@ void MonteCarloTransitionMatrix::performCycle()
       selectedSecondSystem.reactionLambdaSampleOccupancy();
     }
   }
+  if (waterWindow) sampleWaterWindow(*this);
 }
 
 void MonteCarloTransitionMatrix::preInitialize()
