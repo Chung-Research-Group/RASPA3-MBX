@@ -30,6 +30,7 @@ import nldft;
 import dctst;
 import dctst_free_energy;
 import polymerization;
+import frenkel_ladd_driver;
 
 void applyEnergyBiasRestartOverrides(std::span<System> systems, std::span<const EnergyBiasRestartOverride> overrides,
                                      bool replicasOfOneInput)
@@ -324,6 +325,16 @@ void runSimulation(InputReader& inputReader)
         polymerization.createOutputFiles();
       }
       polymerization.run();
+      break;
+    }
+    case InputReader::SimulationType::FrenkelLadd:
+    {
+      if (inputReader.restartFromBinary)
+      {
+        throw std::runtime_error("[Input reader]: 'FrenkelLadd' does not support 'RestartFromBinary'\n");
+      }
+      FrenkelLaddDriver fl(inputReader);
+      fl.run();
       break;
     }
     default:

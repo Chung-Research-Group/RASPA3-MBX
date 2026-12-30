@@ -13,6 +13,7 @@ import double3;
 import threadpool;
 import stringutils;
 import hdf5;
+import json;
 import input_reader;
 import framework;
 import forcefield;
@@ -48,6 +49,9 @@ import finite_value;
 import interpolation_energy_grid;
 import lammps_reader;
 import amber_prmtop_reader;
+import frenkel_ladd_analysis;
+import frenkel_ladd_driver;
+import frenkel_ladd_settings;
 import pore_size_distribution_ban_vlugt;
 import grid_pore_size;
 import opencl_clearance_grid;
@@ -153,6 +157,8 @@ void CommandLine::run(int argc, char *argv[])
   std::optional<double> prmtop_cutoff{};
   std::optional<std::string> prmtop_truncation{};
   std::optional<double> prmtop_switching_distance{};
+  std::optional<std::string> frenkel_ladd_replay_dir{};
+  std::optional<std::string> frenkel_ladd_config_json{};
 
 
   // Which build this is: the commit it was made from and when it was compiled, so that a result can be
@@ -559,6 +565,13 @@ void CommandLine::run(int argc, char *argv[])
            "Directory for the files written by --from-lammps or --from-prmtop (default 'raspa-from-lammps' / "
            "'raspa-from-prmtop')",
            [&conversion_output](std::string const &arg) { conversion_output = arg; })
+      .reg({"--frenkel-ladd-replay"}, argparser::required_argument,
+           "Re-integrate a Frenkel-Ladd switching pair directory (conditions.json, force_k.dat, volume.dat, "
+           "forward.dat, backward.dat) and print JSON summary",
+           [&frenkel_ladd_replay_dir](std::string const &arg) { frenkel_ladd_replay_dir = arg; })
+      .reg({"--frenkel-ladd"}, argparser::required_argument,
+           "Run a Frenkel-Ladd flexible-framework free-energy calculation from a JSON configuration file",
+           [&frenkel_ladd_config_json](std::string const &arg) { frenkel_ladd_config_json = arg; })
       .reg({"--cpu"}, argparser::no_argument, "Compute on the gpu", [&use_cpu](std::string const &) { use_cpu = true; })
       .reg({"--gpu"}, argparser::no_argument, "Compute on the gpu", [&use_gpu](std::string const &) { use_gpu = true; })
       // register positional arguments
@@ -603,6 +616,60 @@ void CommandLine::run(int argc, char *argv[])
   {
     std::cerr << "\u001b[31;1mERROR: " << e.what() << "\u001b[0m\n";
     std::exit(-3);
+  }
+
+  if (frenkel_ladd_replay_dir)
+  {
+    try
+    {
+      const FrenkelLadd::PairAnalysisResult res =
+          FrenkelLadd::analyzePairDirectory(std::filesystem::path(*frenkel_ladd_replay_dir), true);
+      std::cout << res.toJson().dump(2) << '\n';
+    }
+    catch (std::exception const &e)
+    {
+      std::cerr << "\u001b[31;1mERROR: " << e.what() << "\u001b[0m\n";
+      std::exit(-4);
+    }
+    std::exit(0);
+  }
+
+  if (frenkel_ladd_config_json)
+  {
+    try
+    {
+      std::filesystem::path cfgPath(*frenkel_ladd_config_json);
+      std::ifstream cfgStream(cfgPath);
+      if (!cfgStream)
+      {
+        throw std::runtime_error(std::format("Cannot open Frenkel-Ladd config '{}'", cfgPath.string()));
+      }
+      const nlohmann::json root = nlohmann::json::parse(cfgStream);
+      const nlohmann::json &flBlock = root.contains("FrenkelLadd") ? root.at("FrenkelLadd") : root;
+      FrenkelLaddDriverSettings flSettings = FrenkelLaddDriver::parseSettingsJson(flBlock, cfgPath.parent_path());
+      if (!flSettings.threadsExplicitlySet && num_threads > 1)
+      {
+        flSettings.numThreads = static_cast<std::size_t>(num_threads);
+      }
+      if (use_gpu)
+      {
+        flSettings.useGPU = true;
+        flSettings.deviceExplicitlySet = true;
+      }
+      else if (use_cpu)
+      {
+        flSettings.useGPU = false;
+        flSettings.deviceExplicitlySet = true;
+      }
+      FrenkelLaddDriver driver(flSettings);
+      driver.run();
+    }
+    catch (std::exception const &e)
+    {
+      std::cerr << "\u001b[31;1mERROR: " << e.what() << "\u001b[0m\n";
+      std::exit(-4);
+    }
+    std::exit(0);
   }
 
   if (from_lammps_data)

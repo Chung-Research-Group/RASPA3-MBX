@@ -29,6 +29,7 @@ import spatial_decomposition_settings;
 import dctst_settings;
 import dctst_free_energy_settings;
 import polymerization_settings;
+import frenkel_ladd_settings;
 
 /**
  * \struct InputDataSystem
@@ -128,7 +129,8 @@ export struct InputReader
     DynamicallyCorrectedTST = 13,  ///< dcTST: self/collective transmission functions (and D with an external P(q*)).
     DynamicallyCorrectedTSTFreeEnergy = 14,  ///< dcTST: free-energy profile F(q) and P(q*) by umbrella sampling + WHAM.
     Polymerization = 15,  ///< Stochastic chain-growth polymerization with the spatial-decomposition MD engine.
-    EnergyEvaluation = 16  ///< One-shot, non-mutating potential-energy evaluation.
+    EnergyEvaluation = 16,  ///< One-shot, non-mutating potential-energy evaluation.
+    FrenkelLadd = 17  ///< Flexible-framework classical Helmholtz free energy via bidirectional Frenkel-Ladd switching.
   };
 
   /// Shared by JSON validation and driver setup, including programmatic and restarted systems.
@@ -296,6 +298,7 @@ export struct InputReader
   DcTSTSettings dctstSettings{};  ///< Settings of the dcTST transmission driver ('dcTST' object of the system block).
   DcTSTFreeEnergySettings dctstFreeEnergySettings{};  ///< Settings of the dcTST free-energy driver (same object).
   PolymerizationSettings polymerizationSettings{};  ///< Settings of the 'Polymerization' driver ('Polymerization' object).
+  FrenkelLaddDriverSettings frenkelLaddSettings{};  ///< Settings of the 'FrenkelLadd' driver ('FrenkelLadd' object).
   /// The system whose 'Polymerization' block gave 'polymerizationSettings' (the first one that has a block).
   std::optional<std::size_t> polymerizationSettingsSystem{};
 

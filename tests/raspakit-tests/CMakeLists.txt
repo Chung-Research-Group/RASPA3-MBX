@@ -105,6 +105,7 @@ add_executable(unit_tests_raspakit
   connectivity_table.cpp
   dctst_window.cpp
   dctst_geometry_fixes.cpp
+  frenkel_ladd.cpp
   external_field.cpp
   opencl_device.cpp
   main.cpp)

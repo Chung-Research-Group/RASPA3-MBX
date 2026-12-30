@@ -67,6 +67,7 @@ import phonon_kpath;
 import spatial_decomposition_settings;
 import dctst_moves;
 import spatial_decomposition_device_step;
+import frenkel_ladd_driver;
 
 bool resolveHybridTM(bool automaticWindows, bool automaticEquilibration,
                      std::optional<bool> sharedBias, std::optional<bool> hybridTM)
@@ -1547,6 +1548,15 @@ InputReader::InputReader(const std::string inputFile)
     {
       simulationType = SimulationType::NLDFT;
       parseMolecularSimulations(parsed_data);
+    }
+    else if (caseInSensStringCompare(simulationTypeString, "FrenkelLadd"))
+    {
+      simulationType = SimulationType::FrenkelLadd;
+      if (!parsed_data.contains("FrenkelLadd"))
+      {
+        throw std::runtime_error("[Input reader]: 'SimulationType' \"FrenkelLadd\" requires a 'FrenkelLadd' object\n");
+      }
+      frenkelLaddSettings = FrenkelLaddDriver::parseSettingsJson(parsed_data.at("FrenkelLadd"), inputDirectory);
     }
     else
     {
@@ -8809,6 +8819,7 @@ const std::set<std::string, InputReader::InsensitiveCompare> InputReader::genera
     "WriteTMMCEvery",
     "UseTMMCBias",
     "SimulationType",
+    "FrenkelLadd",
     "Units",
     "ForceField",
     "NumberOfLambdaBins",
