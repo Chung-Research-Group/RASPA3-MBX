@@ -439,6 +439,11 @@ struct MBXPlan
     {
       if (flag(input,"MBXMixtureClusterCache") || flag(input,"MBXGPUGeneratedPIPs")) return;
       enable({"MBXGPUAcceptedDimerCache"});
+      // Only the dispersion delta is selected for new rigid-framework water runs.
+      // Keep archived choices on restart. Tensor and cell-list reuse remain opt-in.
+      if (!strict && !tune && !binaryRestart && !flexible && !input.contains("MBXFrameworkTopology") &&
+          MBXEngine::supportsGPUDispersionBase())
+        enable({"MBXGPULocalRealSpaceDispersion"});
     }
     else
       enable({"MBXLocalMonomerEnergy","MBXGPUAcceptedDimerCache","MBXGPULocalRealSpaceDispersion"});
@@ -480,7 +485,7 @@ struct MBXPlan
     if (flag(input,"MBXGPUWaterTrimers"))
     {
       enable({"MBXWaterTrimerIncidentList","MBXGPUWaterTrimerParallelPIP"});
-      if (flag(input,"MBXGPUFusedDimerRows") && flag(input,"MBXGPULocalRealSpaceDispersion") &&
+      if (!frameworkWater && flag(input,"MBXGPUFusedDimerRows") && flag(input,"MBXGPULocalRealSpaceDispersion") &&
           flag(input,"MBXGPUReciprocalDispersion")) enable({"MBXGPUPackedTermResults"});
     }
     if (!frameworkWater && pcg && flag(input,"MBXGPUFusedDimerRows"))

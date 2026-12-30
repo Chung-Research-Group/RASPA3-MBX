@@ -93,7 +93,7 @@ MBXLocalCO2Clusters|local|e:slot.useCO2Clusters =|Local rigid framework CO2 or c
 MBXAcceptedDimerCache|local|e:slot.usePairCache =|Flexible water local path. Enabling both dimer caches selects GPU work on eligible calls.
 MBXGPUAcceptedDimerCache|local|e:slot.gpuPairCache =|Local dedicated CUDA path. Host-bound water excludes concurrent mixture or generated cluster settings.
 MBXLocalRealSpaceDispersion|dispersion|e:options.localRealDispersion  ?|Flexible water local path. GPU real dispersion takes precedence.
-MBXGPULocalRealSpaceDispersion|dispersion|e:slot.dispersionMode = options|Dedicated local bulk water or framework CO2. Flexible water and rigid water with MBXGPURigidWaterDispersionRebuilds include cold and changed-cell modes.
+MBXGPULocalRealSpaceDispersion|dispersion|e:slot.dispersionMode = options|Bulk water, dedicated CO2 or rigid framework water. Auto selects local GPU deltas for fresh, eligible rigid framework water runs. Flexible water and rigid water with MBXGPURigidWaterDispersionRebuilds include cold and changed-cell modes.
 MBXGPURigidWaterDispersionRebuilds|dispersion|e:options.gpuRigidWaterDispersionRebuilds)|Fixed-N rigid bulk MB-pol water with MBXGPULocalRealSpaceDispersion and full-state GPU dispersion base support (modes 5/6 vs 3/4). Auto for eligible rigid ESP; opt-in and AutoTune candidate for rigid PME.
 MBXProfileRealSpaceDispersion|report|e:slot.profileDispersion =|Explicit profiling.
 MBXVerifyLocalRealSpaceDispersion|report|e:slot.dispersionMode = options|Changing the real-space verification mode can disable packed results.
@@ -125,6 +125,7 @@ MBXGPUWaterPCGFusion|solver|w:w.paths & WaterPCGFusion|Combine PCG vector work. 
 MBXGPUWaterDimerWarps|local|a:paths & WaterDimerWarps|Bulk water preset with fused GPU dimer rows.
 MBXGPUWaterIncrementalField|solver|w:const bool reuseField=|Requires both water pair caches. Reuse only if the local field row is unchanged.
 MBXBlockClassicalReference|sampling|b:mbx.blockClassicalReference.value_or|Explicit classical reference inside a corrected block. Requires a single rigid CO2 or bulk rigid water component and excludes guest Ewald blocks.
+MBXGPUIncrementalCellList|local|w:bank.cells.prepare|Opt-in for rigid water in a rigid framework with cached fields. Enables the real-space cell list. Repeat the option on restart.
 MBXGPURealSpaceCellList|local|e:options.gpuRealSpaceCellList|Explicit periodic cell list on the dedicated water and CO2 CUDA paths.
 MBXGPUOverlapNonElectrostatics|local|e:slot.overlapPolicySpecified|Explicit overlap policy. Omission preserves packed-term scheduling. Enabling requires dedicated CUDA electrostatics and GPU reciprocal dispersion.
 MBXGPUInductionConditionalGraph|solver|e:o.gpuInductionConditionalGraph|Fixed-N rigid or flexible bulk water molecular PCG. Auto for eligible rigid bulk PME. Requires induction graph, interval 0, CUDA 12.4+ and no stream profiling.
@@ -149,14 +150,14 @@ MBXGPUPrelayoutInfluence|solver|e:options.gpuPrelayoutInfluence)|Bulk water mole
 MBXGPUInductionGraphReuse|solver|e:savedGraphReuse =|Framework CO2 graph enabled. No automatic reuse for bulk water.
 MBXWaterTrimerIncidentList|local|e:slot.waterTrimerIncidentList =|GPU water trimers. Restrict work to incident clusters.
 MBXGPUWaterTrimerParallelPIP|local|e:slot.gpuWaterTrimerParallelPIP =|GPU water trimers. Parallel polynomial evaluation.
-MBXGPUPackedTermResults|local|e:slot.gpuPackedTermResults &&|Water and CO2 presets need fused dimer rows, GPU real and reciprocal dispersion. Water needs GPU trimers. CO2 needs local monomer energy, disabled 4B and either no 3B (co2cm590) or the device CO2 trimer ledger.
+MBXGPUPackedTermResults|local|e:slot.gpuPackedTermResults &&|Bulk water and CO2 presets need fused dimer rows, GPU real and reciprocal dispersion. Water needs GPU trimers. Framework water is excluded. CO2 needs local monomer energy, disabled 4B and either no 3B (co2cm590) or the device CO2 trimer ledger.
 MBXGPUFusedDimerRows|local|e:slot.gpuFusedDimerRows =|GPU accepted dimers and device list without incremental sums or compact lists.
 MBXPerformanceSummary|report|mbx/mbx_production_performance.ixx:requested.find("MBXPerformanceSummary")|Enabled by reader default with MBX. Reports normalized production timings.
 MBXWriteProductionFrames|report|s:requested.find("MBXWriteProductionFrames")|Explicit ordinary MC without pending block.
 MBXKeepCacheOnCheckpointWrite|io|m:if (mbx.acceleration.keepCacheOnCheckpointWrite)|Explicit checkpoint write policy. Not a promise that runtime caches survive loading.
 MBXBufferedEnergyLog|io|s:if (!mbx.acceleration.bufferedEnergyLog|Explicit buffering. Checkpoint writing flushes the sink.
 MBXLocalMonomerEnergy|local|e:slot.localMonomerEnergy =|Dedicated local updates except water in a framework.
-MBXGPUWaterPairTensorReuse|solver|w:const bool reuseTensors =|Bulk water cache, supported exact GPU solve and compatible site geometry.
+MBXGPUWaterPairTensorReuse|solver|w:const bool reuseTensors =|Automatic for eligible bulk water. Opt-in for rigid framework water with dedicated CUDA mutual induction and cached host fields.
 MBXGPUWaterPermanentPairReuse|solver|w:bool reusePermanent =|Requires water tensor reuse. Applies current site charges.
 MBXGPUCO2SplineReuse|solver|e:savedSpline =|CO2 reciprocal spline reuse. Selected for permanent-only rigid framework CO2. Environment fallback.
 MBXGPUInductionBatchedChecks|solver|e:savedBatched =|Bulk molecular PCG. Check fixed polling before scheduling a batched test.
@@ -197,6 +198,7 @@ MBX_GPU_WATER_2B_VERIFY|report|Water dimer CPU checks.
 MBX_GPU_WATER_DAMPING_TABLE|solver|CUDA damping table fallback.
 MBX_LOCAL_WATER_CLUSTERS|local|Local water cluster override when omitted.
 MBX_PROFILE_INDUCTION_STREAMS|report|CUDA induction stream profiling.
+MBX_VERIFY_INCREMENTAL_CELLS|report|Compare incremental water bins and neighbor masks with a full CUDA rebuild on each update.
 MBX_VERIFY_GPU_CO2_TRIMERS|report|CO2 trimer checks.
 MBX_VERIFY_GPU_DIMER_LIST|report|Device pair list checks.
 MBX_VERIFY_GPU_DIMER_UPDATES|report|Device pair update checks.
@@ -429,6 +431,7 @@ def report(rows):
         for r in rows if r["current_policy"] != r["reference_policy"]
     )
     return f"""# MBX acceleration audit
+\\page mbx_acceleration_audit MBX acceleration audit
 
 [Switch inventory](mbx-acceleration-audit.csv) · [Input guide](mbx-options.md) · [Preset implementation](../src/raspakit/mbx/acceleration_plan.inc)
 
