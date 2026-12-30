@@ -34,6 +34,62 @@ bool hasCifExtension(const std::filesystem::path& p)
   return ext == ".cif";
 }
 
+/// The options of the 'FrenkelLadd' block, in the spelling that parseSettingsJson reads.
+// clang-format off
+constexpr std::string_view knownOptions[] = {
+    "Barostat", "BarostatMode", "BarostatTauFs", "CIFFile", "CoefficientsFile", "CoulombAlpha", "CoulombCutoff",
+    "CoulombCutoffA", "CoulombStyle", "Cutoff", "CutoffA", "DataFile", "Device", "Dielectric", "DumpFile",
+    "EndpointEquilibrationPs", "ExternalPressureAtm", "FitFile", "ForceField", "ForceFieldFile",
+    "ForceFieldOverrides", "ForceFieldOverridesFile", "FrameworkFile", "IndependentPairs",
+    "IndependentThermalPreparation", "MSDDurationPsEach", "MaxAspectRatio", "MaxReplicationFactor", "MinimumAtoms",
+    "MinimumHeightA", "MinimumPerpendicularHeightA", "MixingRule", "Mode", "Model", "MsdThermostat",
+    "NPTDurationPsEach", "Nrep", "NumIndependentPairs", "NumPairs", "NumberOfThreads", "Optimizer", "OutputDirectory",
+    "PairDirectories", "PairDirectory", "PressureAtm", "PressureBar", "PressureMPa", "ReferencePairDirectory",
+    "RunExplicitReplication", "RunPostSwitchQuench", "RunZeroKelvinRelaxation", "Seed", "Seeds", "ShiftPotential",
+    "SpecialBonds", "SpecialBondsCoul", "SpecialBondsCoulomb", "SpecialBondsLJ", "Steps", "StrictReplay",
+    "StylesFile", "SupercellFactors", "SwitchDurationPsEach", "Temperature", "Thermostat", "ThermostatTauFs",
+    "Threads", "TimeStepFs", "UseGPU"};
+// clang-format on
+
+/// Returns the block with every option in the spelling of 'knownOptions'. Option names are matched without regard
+/// to case, as everywhere in the RASPA3 input, and an option that is not known is refused: a misspelled
+/// 'Temperature' or 'SwitchDurationPsEach' was ignored, and the run was made with the default.
+nlohmann::json withCanonicalOptionNames(const nlohmann::json& block)
+{
+  nlohmann::json canonical = nlohmann::json::object();
+  for (const auto& [key, value] : block.items())
+  {
+    const auto known = std::ranges::find_if(
+        knownOptions, [&](std::string_view name) { return caseInSensStringCompare(std::string(name), key); });
+    if (known == std::ranges::end(knownOptions))
+    {
+      throw std::invalid_argument(std::format("[FrenkelLadd]: unknown option '{}'", key));
+    }
+    const std::string name(*known);
+    if (canonical.contains(name))
+    {
+      throw std::invalid_argument(std::format("[FrenkelLadd]: option '{}' is given more than once", name));
+    }
+    canonical[name] = value;
+  }
+  return canonical;
+}
+
+/// Refuses a directory that holds the records of a switching run, before anything is run or written there.
+void requireNoSwitchingRecords(const std::filesystem::path& directory)
+{
+  for (const char* name : {"forward.dat", "backward.dat", "numerical.json"})
+  {
+    if (std::filesystem::exists(directory / name))
+    {
+      throw std::runtime_error(std::format(
+          "[FrenkelLadd]: '{}' already holds the switching records of a run ('{}'); nothing was run or written. "
+          "Choose another 'OutputDirectory'",
+          directory.string(), name));
+    }
+  }
+}
+
 FrenkelLadd::FLCoulombStyle parseCoulombStyleName(std::string_view raw)
 {
   if (caseInSensStringCompare(std::string(raw), "none") || caseInSensStringCompare(std::string(raw), "off"))
@@ -210,13 +266,14 @@ FrenkelLaddDriver::FrenkelLaddDriver(const InputReader& reader) : settings(reade
 
 FrenkelLaddDriver::~FrenkelLaddDriver() = default;
 
-FrenkelLaddDriverSettings FrenkelLaddDriver::parseSettingsJson(const nlohmann::json& flBlock,
+FrenkelLaddDriverSettings FrenkelLaddDriver::parseSettingsJson(const nlohmann::json& input,
                                                                const std::filesystem::path& baseDirectory)
 {
-  if (!flBlock.is_object())
+  if (!input.is_object())
   {
     throw std::invalid_argument("[FrenkelLadd]: 'FrenkelLadd' configuration must be a JSON object");
   }
+  const nlohmann::json flBlock = withCanonicalOptionNames(input);
   FrenkelLaddDriverSettings cfg{};
   const std::string modeStr = flBlock.value("Mode", std::string("Replay"));
   if (caseInSensStringCompare(modeStr, "Replay"))
@@ -417,7 +474,11 @@ FrenkelLaddDriverSettings FrenkelLaddDriver::parseSettingsJson(const nlohmann::j
     cfg.outputDirectory = resolveRelativePath(baseDirectory, flBlock.at("OutputDirectory").get<std::string>());
   }
 
-  if (flBlock.contains("Temperature")) cfg.temperatureK = flBlock.at("Temperature").get<double>();
+  if (flBlock.contains("Temperature"))
+  {
+    cfg.temperatureK = flBlock.at("Temperature").get<double>();
+    cfg.temperatureExplicitlySet = true;
+  }
   if (flBlock.contains("ExternalPressureAtm"))
   {
     cfg.externalPressureAtm = flBlock.at("ExternalPressureAtm").get<double>();
@@ -821,9 +882,53 @@ void FrenkelLaddDriver::run()
         throw std::invalid_argument("[FrenkelLadd]: FixedCellFromReference mode requires 'ReferencePairDirectory'");
       }
       const std::vector<std::uint64_t> pairSeeds = resolvePairSeeds(this->settings);
+      // (checked for every pair before the first one runs: a second run into one directory changes no file of the
+      // first. The session refused the records only after conditions.json of the new run was written.)
+      if (pairSeeds.size() == 1uz)
+      {
+        requireNoSwitchingRecords(this->settings.outputDirectory);
+      }
+      else
+      {
+        for (std::size_t idx = 0; idx < pairSeeds.size(); ++idx)
+        {
+          requireNoSwitchingRecords(this->settings.outputDirectory / std::format("pair{}", idx + 1));
+        }
+      }
+
+      // The stored reference fixes the thermodynamic state: its temperature and pressure are used for whatever the
+      // input leaves out, for one pair and for several pairs alike. The pressure was taken from the reference for
+      // one pair only, so that G of one reference depended on the number of pairs, and without 'Temperature' the
+      // switching ran at the default of 300 K in the cell and with the springs of another temperature.
+      double temperatureK = this->settings.temperatureK;
+      double externalPressureAtm = this->settings.externalPressureAtm;
+      if (!this->settings.temperatureExplicitlySet || !this->settings.externalPressureExplicitlySet)
+      {
+        const std::filesystem::path condPath = this->settings.referencePairDirectory / "conditions.json";
+        if (std::filesystem::exists(condPath))
+        {
+          std::ifstream cIn(condPath);
+          const nlohmann::json cJson = nlohmann::json::parse(cIn);
+          if (cJson.contains("settings") && cJson["settings"].is_object())
+          {
+            const nlohmann::json& stored = cJson["settings"];
+            if (!this->settings.temperatureExplicitlySet && stored.contains("temperature_K") &&
+                stored["temperature_K"].is_number())
+            {
+              temperatureK = stored["temperature_K"].get<double>();
+            }
+            if (!this->settings.externalPressureExplicitlySet && stored.contains("external_pressure_atm") &&
+                stored["external_pressure_atm"].is_number())
+            {
+              externalPressureAtm = stored["external_pressure_atm"].get<double>();
+            }
+          }
+        }
+      }
+
       FLSwitchingSettings baseSw{};
-      baseSw.temperatureK = this->settings.temperatureK;
-      baseSw.externalPressureAtm = this->settings.externalPressureAtm;
+      baseSw.temperatureK = temperatureK;
+      baseSw.externalPressureAtm = externalPressureAtm;
       baseSw.dtFs = this->settings.dtFs;
       baseSw.tauThermostatFs = this->settings.tauThermostatFs;
       baseSw.endpointEquilibrationSteps =
@@ -840,22 +945,8 @@ void FrenkelLaddDriver::run()
 
       if (pairSeeds.size() == 1uz)
       {
-        std::optional<FLSwitchingSettings> ov = baseSw;
-        if (!this->settings.externalPressureExplicitlySet)
-        {
-          const std::filesystem::path condPath = this->settings.referencePairDirectory / "conditions.json";
-          if (std::filesystem::exists(condPath))
-          {
-            std::ifstream cIn(condPath);
-            const nlohmann::json cJson = nlohmann::json::parse(cIn);
-            if (cJson.contains("settings") && cJson["settings"].contains("external_pressure_atm"))
-            {
-              ov->externalPressureAtm = cJson["settings"]["external_pressure_atm"].get<double>();
-            }
-          }
-        }
-        const FLSwitchingRunOutput out = runFixedCellSwitchingFromStoredReference(this->settings.referencePairDirectory,
-                                                                                  this->settings.outputDirectory, ov);
+        const FLSwitchingRunOutput out = runFixedCellSwitchingFromStoredReference(
+            this->settings.referencePairDirectory, this->settings.outputDirectory, baseSw);
         this->resultJson = out.analysis.toJson();
         this->resultJson["mode"] = "fixed_cell_switching_from_reference";
         this->resultJson["thermostat"] =
@@ -922,6 +1013,15 @@ void FrenkelLaddDriver::run()
     case FrenkelLaddDriverSettings::Mode::FullPipeline:
     {
       const auto workflowStart = std::chrono::steady_clock::now();
+      const std::vector<std::uint64_t> pairSeeds = resolvePairSeeds(this->settings);
+      const std::size_t numPairs = pairSeeds.size();
+      // (checked before the preparation: it takes most of the time and writes the cell and the springs of a pair
+      // directory. A second run into one directory did all of that, replaced those files and only then stopped at
+      // the switching records, which left the old records next to the cell and the springs of another run.)
+      for (std::size_t idx = 0; idx < numPairs; ++idx)
+      {
+        requireNoSwitchingRecords(this->settings.outputDirectory / std::format("pair{}", idx + 1));
+      }
       std::filesystem::create_directories(this->settings.outputDirectory);
       const std::filesystem::path staticDir = this->settings.outputDirectory / "static";
       std::filesystem::create_directories(staticDir);
@@ -1020,8 +1120,6 @@ void FrenkelLaddDriver::run()
         currentData = std::move(repRes.replicatedData);
       }
 
-      const std::vector<std::uint64_t> pairSeeds = resolvePairSeeds(this->settings);
-      const std::size_t numPairs = pairSeeds.size();
       const bool indepPrep = this->settings.independentThermalPreparation && (numPairs > 1uz);
 
       auto makePrepSettings = [&](std::uint64_t prepSeed) -> FLThermalPreparationSettings

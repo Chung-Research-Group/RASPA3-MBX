@@ -38,6 +38,7 @@
 - **Porous materials & bulk fluids:** Applicable to rigid and flexible nanoporous frameworks (orthorhombic, monoclinic, hexagonal, and triclinic cells) as well as bulk molecular phases.
 - **Accelerated Monte Carlo sampling:** Two-stage delayed acceptance, nested polarization blocks, 3D energy-biased insertions (`UseEnergyBias`), and hybrid Monte Carlo (`HybridMC`).
 - **CPU & CUDA GPU execution:** Automatic execution planning (`MBXAcceleration: "Auto"` / `"AutoTune"`) with optional CUDA GPU-PME and ESP electrostatics (`sm_80`, `sm_89`, `sm_90`).
+- **Free energies of flexible frameworks:** Frenkel-Ladd switching to an Einstein crystal (`"SimulationType": "FrenkelLadd"`), from a CIF file with UFF4MOF, on CPU threads or a CUDA GPU.
 
 ## Building
 
@@ -95,6 +96,7 @@ RASPA3_EXECUTABLE="$PWD/build-mbx-app/app/raspa3" examples/raspa3_mbx/6_gcmc_co2
 - [Binary ParallelTMMC on Linux and the two-tracer regression](docs/joint-parallel-tmmc.md)
 - [Nested MC blocks and local caching](docs/mbx-cbmc-block.md)
 - [Supported MBX models](docs/mbx-models.md)
+- [Frenkel-Ladd free energy of a flexible framework](docs/frenkel-ladd.md)
 - [RASPA3 manual](https://iraspa.github.io/RASPA3/)
 
 ## Authors
@@ -104,6 +106,7 @@ Muhammad Hassan, Pusan National University<br>
 Ethan F. Bull-Vulpe, University of California, San Diego<br>
 Youri A. Ran, University of Amsterdam<br>
 Suman Saha, University of California, San Diego<br>
+Youhan Lu, University of California, San Diego<br>
 David Dubbeldam, University of Amsterdam<br>
 Francesco Paesani, University of California, San Diego<br>
 Yongchul G. Chung, Pusan National University
@@ -112,7 +115,7 @@ Yongchul G. Chung, Pusan National University
 
 ## Citing
 
-- **RASPA3–MBX:** Y. Chen, M. Hassan, E. F. Bull-Vulpe, Y. A. Ran, S. Saha, D. Dubbeldam, F. Paesani, and Y. G. Chung, _"Efficient Monte Carlo Sampling of Many-Body Molecular Interactions across Thermodynamic Ensembles"_ (manuscript in preparation)
+- **RASPA3–MBX:** Y. Chen, M. Hassan, E. F. Bull-Vulpe, Y. A. Ran, S. Saha, Y. Lu, D. Dubbeldam, F. Paesani, and Y. G. Chung, _"Efficient Monte Carlo Sampling of Many-Body Molecular Interactions across Thermodynamic Ensembles"_ (manuscript in preparation)
 - **RASPA3:** Y. A. Ran, S. Sharma, S. R. G. Balestra, Z. Li, S. Calero, T. J. H. Vlugt, R. Q. Snurr, and D. Dubbeldam, _"RASPA3: A Monte Carlo code for computing adsorption and diffusion in nanoporous materials and thermodynamics properties of fluids"_, **2024**, *J. Chem. Phys.*, 161, 114106, [DOI](https://doi.org/10.1063/5.0226249)
 - **MBX:** M. Riera, C. Knight, E. F. Bull-Vulpe, X. Zhu, H. Agnew, D. G. A. Smith, A. C. Simmonett, and F. Paesani, _"MBX: A many-body energy and force calculator for data-driven many-body simulations"_, **2023**, *J. Chem. Phys.*, 159, 054802, [DOI](https://doi.org/10.1063/5.0156036)
 - **ESP electrostatics (when using `ESP`):** J. Liang, L. Lu, A. Barnett, L. Greengard, and S. Jiang, _"Accelerating molecular dynamics simulations using fast Ewald summation with prolates"_, **2026**, *Nat. Commun.*, 17, 6681, [DOI](https://doi.org/10.1038/s41467-026-73232-8)
