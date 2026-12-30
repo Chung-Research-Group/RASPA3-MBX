@@ -2796,6 +2796,352 @@ TEST(PARALLEL_TMMC_BET, a_lasting_gap_does_not_keep_the_finished_windows_running
   EXPECT_TRUE(driver.checkProduction(70000, priority)) << check.dump();
 }
 
+// Production holds its range. A step at the top that the walkers do not take left the results without an estimate
+// there, and production waited for it. The attempts at such a step bound what lies above it, and where that is less
+// than a range may miss anyway, the results end at the loading below the step.
+TEST(PARALLEL_TMMC_BET, the_results_end_below_a_top_step_that_the_walkers_do_not_take)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = betStoppingInput();
+  input["NumberOfWindows"] = 3;
+  input["NumberOfThreads"] = 3;
+  TemporaryInput file(input, "unsampled_top", workspace.path());
+  InputReader reader(file.path().filename().string());
+  ParallelTMMC driver(reader);
+  driver.setup();
+  ASSERT_EQ(driver.systems.size(), 3uz);
+  ASSERT_EQ(driver.maxMacrostate, 32uz);
+  ASSERT_LT(driver.systems[2].tmmc.minMacrostate, 30uz);
+  ASSERT_GE(driver.systems[1].tmmc.minMacrostate, 1uz);
+  ASSERT_LT(driver.systems[1].tmmc.maxMacrostate, 30uz);
+  driver.productionTravel.resize(3);
+  for (auto& travel : driver.productionTravel) travel.crossings = driver.requiredWindowCrossings;
+  for (const auto& system : driver.systems) driver.productionStartCollectionMatrices.push_back(system.tmmc.cmatrix);
+  // In every block the loadings up to 26 molecules are equally probable and each further one is a hundred times less
+  // so. The insertion at 30 molecules is tried a hundred times without an acceptance, and 31 and 32 molecules are not
+  // visited, unless the walkers reach them: every insertion at 30 molecules is accepted then, and few of the
+  // deletions above.
+  auto batch = [&](ParallelTMMC& run, bool reached)
+  {
+    for (std::size_t id = 0; id < 3; ++id)
+    {
+      auto& m = run.systems[id].tmmc;
+      for (std::size_t b = 0; b < run.numberOfBlocks; ++b)
+      {
+        for (std::size_t i = 0; i < m.cmatrix.size(); ++i)
+        {
+          const auto n = m.minMacrostate + i;
+          if (n == 0)
+            m.cmatrix[i] += double3(0, 100, 100);
+          else if (n <= 26)
+            m.cmatrix[i] += double3(1, 198, 1);
+          else if (n < 30)
+            m.cmatrix[i] += double3(100, 99, 1);
+          else if (n == 30)
+            m.cmatrix[i] += reached ? double3(100, 0, 100) : double3(100, 100, 0);
+          else if (reached)
+            m.cmatrix[i] += n == 31 ? double3(4, 96, 100) : double3(4, 196, 0);
+        }
+        run.blockCollectionMatrices[id].push_back(m.cmatrix);
+      }
+    }
+  };
+  auto& stats = driver.outputJson["output"]["tmmc"];
+  const auto& check = stats["productionChecks"][0];
+  std::vector<double> priority(3);
+
+  // A scout that reached a higher loading from the empty pores keeps the range, whatever the walkers find.
+  driver.outputJson["initialization"]["ceilingScouts"]["highestScoutPeak"] = 31;
+  for (std::size_t k = 1; k <= 2; ++k)
+  {
+    batch(driver, false);
+    EXPECT_FALSE(driver.checkProduction(10000 * k, priority));
+    EXPECT_EQ(check.at("unsupportedIncrements"), (std::vector<std::size_t>{30, 31})) << check.dump();
+    EXPECT_EQ(check.at("connected"), false);
+    EXPECT_FALSE(stats.contains("productionEndChecks"));
+  }
+  EXPECT_EQ(driver.productionTop(0), 32uz);
+
+  // Without it the attempts decide, at two checks in a row.
+  driver.outputJson["initialization"]["ceilingScouts"]["highestScoutPeak"] = 28;
+  EXPECT_FALSE(driver.checkProduction(30000, priority));
+  ASSERT_EQ(stats.at("productionEndChecks")[0].size(), 1uz) << stats.at("productionEndChecks").dump();
+  EXPECT_EQ(stats["productionEndChecks"][0][0].at("loading"), 30);
+  EXPECT_EQ(stats["productionEndChecks"][0][0].at("confirmed"), false);
+  EXPECT_EQ(stats["productionEndChecks"][0][0].at("up"), 0.0);
+  EXPECT_EQ(stats["productionEndChecks"][0][0].at("trials"), 2000.0);
+  EXPECT_EQ(driver.productionTop(0), 32uz);
+  driver.outputJson["initialization"]["ceilingScouts"]["highestScoutPeak"] = 31;
+  EXPECT_FALSE(driver.checkProduction(40000, priority));
+  EXPECT_EQ(stats["productionEndChecks"][0].size(), 1uz);
+  driver.outputJson["initialization"]["ceilingScouts"]["highestScoutPeak"] = 28;
+  EXPECT_FALSE(driver.checkProduction(50000, priority));
+  EXPECT_EQ(stats["productionEndChecks"][0].size(), 2uz);
+  EXPECT_EQ(driver.productionTop(0), 32uz) << "the check before this one found no end";
+  EXPECT_EQ(check.at("unsupportedIncrements"), (std::vector<std::size_t>{30, 31}));
+  EXPECT_FALSE(check.contains("resultsEnd"));
+
+  batch(driver, false);
+  (void)driver.checkProduction(60000, priority);
+  ASSERT_EQ(driver.productionTop(0), 30uz) << stats.at("productionEndChecks").dump();
+  const auto& end = stats.at("productionEnd")[0];
+  EXPECT_EQ(end.at("loading"), 30);
+  EXPECT_EQ(end.at("maximum"), 32);
+  EXPECT_EQ(end.at("since"), 60000);
+  EXPECT_EQ(end.at("trials"), 3000.0);
+  // (16 counts that the attempts can have missed on top of none, over 1500 accepted deletions)
+  EXPECT_NEAR(end.at("logRatioLimit").get<double>(), std::log(16.0 / 1500.0), 1e-12);
+  EXPECT_LE(end.at("missingLoading").get<double>(), check.at("missingLoadingLimit").get<double>());
+  EXPECT_GT(end.at("missingLoading").get<double>(), 0.0);
+  // The estimates are those of a range that ends there.
+  EXPECT_EQ(check.at("resultsEnd"), 30);
+  EXPECT_EQ(check.at("connected"), true) << check.dump();
+  EXPECT_TRUE(check.at("unsupportedIncrements").empty());
+  EXPECT_EQ(check.at("maxMissingLoading"), end.at("missingLoading"));
+  EXPECT_TRUE(check.at("betValid").get<bool>()) << check.dump();
+  const auto ended = driver.pooledLogPi(0, std::nullopt, false);
+  ASSERT_EQ(ended.size(), 31uz);
+  EXPECT_NEAR(ended[30] - ended[26], 4.0 * std::log(0.01), 1e-9);
+  for (std::size_t b = 0; b < driver.numberOfBlocks; ++b) EXPECT_EQ(driver.pooledLogPi(0, b, true).size(), 31uz);
+
+  // A restart reads the end back from the output, and production finishes on this range.
+  {
+    std::ofstream out("checkpoint.bin", std::ios::binary);
+    Archive<std::ofstream> archive(out);
+    archive << driver;
+  }
+  InputReader second(file.path().filename().string());
+  ParallelTMMC resumed(second);
+  {
+    std::ifstream in("checkpoint.bin", std::ios::binary);
+    Archive<std::ifstream> archive(in);
+    archive >> resumed;
+  }
+  ASSERT_EQ(resumed.productionTop(0), 30uz);
+  EXPECT_EQ(resumed.pooledLogPi(0, std::nullopt, false).size(), 31uz);
+  batch(resumed, false);
+  const auto& later = resumed.outputJson["output"]["tmmc"]["productionChecks"][0];
+  EXPECT_TRUE(resumed.checkProduction(70000, priority)) << later.dump();
+  EXPECT_EQ(later.at("resultsEnd"), 30);
+  EXPECT_EQ(later.at("betConsecutivePasses"), 2) << later.dump();
+  EXPECT_EQ(resumed.outputJson["output"]["tmmc"]["productionEnd"][0].at("since"), 60000);
+  // The final analysis ends there as well: the isotherm has its loadings and errors, and nothing is reported missing.
+  std::filesystem::create_directories("tmmc");
+  std::filesystem::create_directories("output");
+  resumed.performTransitionMatrixAnalysis();
+  const auto& support = resumed.outputJson["output"]["tmmc"]["isothermSupport"][0];
+  EXPECT_EQ(support.at("connected"), true) << support.dump();
+  EXPECT_EQ(support.at("errorsAvailable"), true) << support.dump();
+  EXPECT_EQ(support.at("resultsEnd"), 30);
+  EXPECT_EQ(support.at("maxMissingLoading"),
+            resumed.outputJson["output"]["tmmc"]["productionEnd"][0].at("missingLoading"));
+  EXPECT_FALSE(support.contains("ceilingPressuresPa"));
+  ASSERT_EQ(resumed.reweightedIsotherms.size(), 1uz);
+  ASSERT_EQ(resumed.reweightedIsotherms.front().equilibrium.size(), 101uz);
+  for (const auto& point : resumed.reweightedIsotherms.front().equilibrium)
+  {
+    EXPECT_GT(point.moleculesPerCell, 0.0);
+    EXPECT_LE(point.moleculesPerCell, 30.0);
+    EXPECT_GE(point.moleculesPerCellError, 0.0);
+    EXPECT_LT(point.moleculesPerCellError, 1.0e-6);
+  }
+
+  // A limit that no longer holds keeps production going, and the end stays.
+  const auto target = driver.targetRelativeLoadingError;
+  driver.targetRelativeLoadingError = 1.0e-30;
+  EXPECT_FALSE(driver.checkProduction(70000, priority));
+  EXPECT_EQ(driver.productionTop(0), 30uz);
+  EXPECT_GT(check.at("maxMissingLoading").get<double>(), check.at("missingLoadingLimit").get<double>());
+  EXPECT_EQ(check.at("walkersToExtend"), 3);
+  driver.targetRelativeLoadingError = target;
+
+  // Walkers that take the step after all: the results are those of the whole range again, and the window that held
+  // the end starts its crossings anew.
+  batch(driver, true);
+  (void)driver.checkProduction(80000, priority);
+  EXPECT_EQ(driver.productionTop(0), 32uz);
+  EXPECT_TRUE(stats.at("productionEnd")[0].is_null());
+  EXPECT_EQ(stats.at("productionEndChecks")[0].back().at("lifted"), 30);
+  EXPECT_FALSE(check.contains("resultsEnd"));
+  EXPECT_EQ(driver.productionTravel[2].crossings, 0uz);
+  EXPECT_EQ(driver.productionTravel[1].crossings, driver.requiredWindowCrossings);
+  EXPECT_EQ(driver.pooledLogPi(0, std::nullopt, false).size(), 33uz);
+  EXPECT_EQ(check.at("walkersWithoutCrossings"), std::vector<std::size_t>{2});
+  // That loading is no end again, whatever the next attempts find.
+  for (std::size_t k = 9; k <= 11; ++k)
+  {
+    batch(driver, false);
+    (void)driver.checkProduction(10000 * k, priority);
+    EXPECT_EQ(driver.productionTop(0), 32uz);
+  }
+}
+
+// The walker of the last window can stay below the top of its window for a whole production, while its helpers cross
+// the window and take the step that it does not take. Their counts measure that step in the full sample and without
+// each block, and production waited for the walker all the same.
+TEST(PARALLEL_TMMC_BET, a_step_that_only_the_helpers_of_a_window_take_is_not_waited_for)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = betStoppingInput();
+  input["NumberOfWindows"] = 3;
+  input["NumberOfThreads"] = 3;
+  TemporaryInput file(input, "helper_step", workspace.path());
+  InputReader reader(file.path().filename().string());
+  ParallelTMMC driver(reader);
+  driver.setup();
+  ASSERT_EQ(driver.systems.size(), 3uz);
+  ASSERT_EQ(driver.maxMacrostate, 32uz);
+  ASSERT_LT(driver.systems[2].tmmc.minMacrostate, 31uz);
+  ASSERT_LT(driver.systems[1].tmmc.maxMacrostate, 31uz);
+  // The walker of the last window has not crossed it. The two others have.
+  driver.productionTravel.resize(3);
+  for (auto id : {0uz, 1uz}) driver.productionTravel[id].crossings = driver.requiredWindowCrossings;
+  for (const auto& system : driver.systems) driver.productionStartCollectionMatrices.push_back(system.tmmc.cmatrix);
+  // Two helpers of the last window whose samples count. All loadings are equally probable. The walker of the last
+  // window tries the insertion at 31 molecules without an acceptance and is never at 32 molecules. Its helpers are.
+  driver.helperTargets = {2, 2};
+  driver.helperBlocks.resize(2);
+  auto batch = [&]
+  {
+    for (std::size_t id = 0; id < 3; ++id)
+    {
+      auto& m = driver.systems[id].tmmc;
+      const auto local = m.cmatrix.size() + m.directCBMC.size() + m.lambdaAttempts.size();
+      for (std::size_t b = 0; b < driver.numberOfBlocks; ++b)
+      {
+        std::vector<double3> helped(local + m.localCMatrix.size() + m.localDirectCBMC.size());
+        for (std::size_t i = 0; i < m.cmatrix.size(); ++i)
+        {
+          const auto n = m.minMacrostate + i;
+          helped[i] = n == 32 ? double3(1, 199, 0) : double3(1, 198, 1);
+          if (!m.localCMatrix.empty()) helped[local + i] = helped[i];
+          if (id == 2 && n >= 31)
+          {
+            if (n == 31) m.cmatrix[i] += double3(1, 199, 0);
+            continue;
+          }
+          m.cmatrix[i] += n ? double3(1, 198, 1) : double3(0, 100, 100);
+        }
+        driver.blockCollectionMatrices[id].push_back(m.cmatrix);
+        if (id == 2)
+          for (auto& blocks : driver.helperBlocks) blocks.push_back(helped);
+      }
+    }
+  };
+  auto crossed = [&](std::size_t slot)
+  {
+    driver.outputJson["output"]["tmmc"]["helperAssignments"].push_back(
+        {{"event", "ready"}, {"target", 2}, {"slot", slot}, {"crossings", driver.requiredWindowCrossings}});
+  };
+  const auto& check = driver.outputJson["output"]["tmmc"]["productionChecks"][0];
+  const std::vector<std::size_t> all{1, 1, 1}, last{0, 0, 1};
+  std::vector<double> priority(3);
+
+  // One helper that crossed the window does not show that it can be travelled. The window goes on.
+  crossed(0);
+  batch();
+  EXPECT_FALSE(driver.checkProduction(10000, priority));
+  EXPECT_TRUE(check.at("unsupportedIncrements").empty()) << check.dump();
+  EXPECT_EQ(check.at("connected"), true);
+  EXPECT_EQ(check.at("betConsecutivePasses"), 1) << check.dump();
+  EXPECT_EQ(driver.activeWalkers, all);
+  batch();
+  EXPECT_FALSE(driver.checkProduction(20000, priority));
+  EXPECT_EQ(check.at("betConsecutivePasses"), 2) << check.dump();
+  EXPECT_EQ(check.at("walkersWithoutCrossings"), std::vector<std::size_t>{2});
+  EXPECT_EQ(driver.activeWalkers, last);
+
+  // Two of them do, and with them every step of the window is measured: nothing is waited for.
+  crossed(1);
+  batch();
+  EXPECT_TRUE(driver.checkProduction(30000, priority)) << check.dump();
+  EXPECT_TRUE(check.at("walkersWithoutCrossings").empty());
+  EXPECT_TRUE(check.at("walkerIds").empty()) << check.dump();
+  EXPECT_EQ(check.at("betConsecutivePasses"), 2);
+  EXPECT_EQ(driver.productionTop(0), 32uz);
+}
+
+// A production that only had to reach a precise BET area can end with poorly converged increments. The warning named
+// their molecule counts, and whether the loadings that depend on them are those of the BET window had to be worked out
+// from the isotherm. The report gives the pressures, and the BET section where they lie to the window.
+TEST(PARALLEL_TMMC_BET, the_report_places_poorly_converged_increments_to_the_BET_window)
+{
+  TemporaryDirectory workspace = makeTmmcWorkspace();
+  ScopedCurrentPath currentPath(workspace.path());
+  auto input = betStoppingInput();
+  input["NumberOfWindows"] = 3;
+  input["NumberOfThreads"] = 3;
+  TemporaryInput file(input, "poor_increment", workspace.path());
+  InputReader reader(file.path().filename().string());
+  ParallelTMMC driver(reader);
+  driver.setup();
+  ASSERT_EQ(driver.systems.size(), 3uz);
+  driver.productionTravel.resize(3);
+  for (auto& travel : driver.productionTravel) travel.crossings = driver.requiredWindowCrossings;
+  for (const auto& system : driver.systems) driver.productionStartCollectionMatrices.push_back(system.tmmc.cmatrix);
+  // All loadings are equally probable. The insertion at 5 molecules is not accepted in the first block.
+  for (std::size_t id = 0; id < 3; ++id)
+  {
+    auto& m = driver.systems[id].tmmc;
+    for (std::size_t b = 0; b < driver.numberOfBlocks; ++b)
+    {
+      for (std::size_t i = 0; i < m.cmatrix.size(); ++i)
+      {
+        const auto n = m.minMacrostate + i;
+        m.cmatrix[i] += n == 0 ? double3(0, 100, 100) : n == 5 && b == 0 ? double3(1, 199, 0) : double3(1, 198, 1);
+      }
+      driver.blockCollectionMatrices[id].push_back(m.cmatrix);
+    }
+  }
+  driver.productionConverged = true;
+  driver.performTransitionMatrixAnalysis();
+  driver.stream.flush();
+  std::ifstream written("output/output.parallel_tmmc.txt");
+  const std::string text{std::istreambuf_iterator<char>(written), std::istreambuf_iterator<char>()};
+
+  const auto& support = driver.outputJson["output"]["tmmc"]["isothermSupport"][0];
+  ASSERT_TRUE(support.contains("poorlyConvergedIncrements")) << support.dump();
+  EXPECT_EQ(support.at("poorlyConvergedIncrements"), std::vector<std::size_t>{5});
+  EXPECT_EQ(support.at("poorlyConvergedLoadingLimit"), 0.01);
+  EXPECT_GT(support.at("poorlyConvergedLoadingChange").get<double>(), 0.01);
+  const auto bands = support.at("poorlyConvergedPressuresPa").get<std::vector<std::pair<double, double>>>();
+  // The loading reaches these molecule counts least at the low pressures: one stretch, up to the highest pressure.
+  ASSERT_EQ(bands.size(), 1uz) << support.dump();
+  EXPECT_GT(bands[0].first, 1.0);
+  EXPECT_LT(bands[0].first, bands[0].second);
+  EXPECT_DOUBLE_EQ(bands[0].second, 40000.0);
+  const auto stretch = std::format("{:.4g} -- {:.4g} Pa\n", bands[0].first, bands[0].second);
+  EXPECT_TRUE(text.contains("WARNING: poorly converged increments out of N = 5:")) << text;
+  EXPECT_TRUE(text.contains("The BET area reached its target, but the\n"
+                            "             loadings that depend on these increments are not reliable: they can "
+                            "change the\n"
+                            "             loading by more than 1% at\n"
+                            "                 " + stretch +
+                            "             The BET section tells whether that is below, in or above the BET window, "
+                            "and\n"
+                            "             lists the loading errors inside and outside it.\n"))
+      << text;
+
+  // The BET section places that stretch to the window of the fit.
+  const auto& errors = driver.outputJson["output"]["tmmc"]["bet"][0].at("loadingErrors");
+  const auto window = errors.at("windowPa").get<std::pair<double, double>>();
+  ASSERT_EQ(errors.at("poorlyConvergedIncrements").size(), 1uz) << errors.dump();
+  const auto& placed = errors["poorlyConvergedIncrements"][0];
+  EXPECT_EQ((placed.at("pressuresPa").get<std::pair<double, double>>()), bands[0]);
+  const std::string position = bands[0].second < window.first    ? "below"
+                               : bands[0].first > window.second ? "above"
+                                                                : "in";
+  EXPECT_EQ(placed.at("position"), position == "in" ? "insideWindow" : position + "Window") << errors.dump();
+  // (after the largest errors of the loading, which it does not interrupt)
+  EXPECT_TRUE(text.contains("well for the loadings at every pressure.\n"
+                            "    Pressures at which the poorly converged increments can change the loading by more "
+                            "than 1%\n" +
+                            std::format("        {:<44} {}", position + " the BET window:", stretch)))
+      << text;
+}
+
 // The windows that the BET area is read from stopped as soon as the area had passed its test, also when the run went
 // on for other windows. The area and its error were then those of that check until the end, and the error of five
 // blocks that happens to be low at one check stayed the error of the result.

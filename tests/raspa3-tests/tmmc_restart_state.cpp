@@ -1276,6 +1276,73 @@ TEST(TMMC_SHARED_BIAS, a_loading_that_cbmc_cannot_reach_closes_the_range)
   }
 }
 
+// A scout fills the pores from empty and can visit a loading that full pores do not reach again: 325 atoms of argon in
+// CHA, where 324 fill the cell, for one run in seven. The range of that run could not close at 324 atoms, where its
+// walkers had tried the insertion 62 million times without one acceptance, and its last window was never crossed. The
+// scout from full pores did not run either: it asked for a walker with as many molecules as the first scout had seen.
+TEST(TMMC_SHARED_BIAS, a_loading_that_only_the_scout_reached_does_not_keep_the_range_open)
+{
+  ParallelTMMCParameters p;
+  p.numberOfWindows = 1;
+  p.automaticWindows = p.automaticEquilibration = true;
+  p.sharedBias = p.hybridTM = true;
+  p.numberOfEquilibrationCycles = 1000000;
+  p.randomSeed = 42;
+  p.betScoutMaximumCycles = 100000;
+  // The scout of 11 molecules had 20 steps in a cycle. The walkers try the step from 10 molecules a million times
+  // before the first check and two million times before the second: 16 times the steps of a scout of 1,000 cycles, and
+  // not those of one of 10,000 cycles. A scout without a number of cycles tells nothing about its steps.
+  for (const std::size_t cycles : {1000uz, 10000uz, 0uz})
+  {
+    SCOPED_TRACE(std::format("cycles of the first scout {}", cycles));
+    ParallelTMMC d(makeSystem(Move::Types::SwapCBMC, 10), {300.0}, p);
+    d.simulationStage = ParallelTMMC::SimulationStage::Equilibration;
+    d.nitrogenBETPressurePlan = makePlan();
+    auto& scout = d.nitrogenBETFillingCeiling.emplace();
+    // (the gas in this box has 0.07 molecules at the pressure of the scout, which the scout from full pores finds)
+    scout.meanOccupancy = 0.1;
+    scout.peakOccupancy = 11;
+    scout.cycles = cycles;
+    scout.saturationPressure = d.referencePressure;
+    auto& component = d.systems.front().components.front();
+    component.crossSection = 16.2;
+    component.liquidVolume = 57.7;
+    component.saturationPressure = d.referencePressure;
+    d.adaptiveCeiling = d.ceilingFinalized = true;
+    ASSERT_FALSE(d.denseScoutDone);
+    d.ceilingFloor = 18;
+    d.ceilingLimit = 25;
+    d.windowTravelTests.resize(1);
+    d.walkerJsons.resize(1);
+    d.windowTravelTests.front().refining = true;
+    auto& stats = d.outputJson["output"]["tmmc"];
+    auto& rows = d.systems.front().tmmc.cmatrix;
+    std::ranges::fill(rows, double3{});
+    for (std::size_t n = 0; n < 10; ++n) rows[n] = double3(20, 1e6, 1000);
+    rows[10] = double3(20, 1e6, 1e-9);
+    d.refineCeiling(200000);
+    EXPECT_EQ(d.maxMacrostate, 20uz);
+    // The walker with 10 molecules is the densest that there is, and the scout from full pores starts from it.
+    EXPECT_EQ(d.denseScoutDone, cycles == 1000uz);
+    for (auto& row : rows) row = row * 2.0;
+    d.refineCeiling(205000);
+    if (cycles != 1000uz)
+    {
+      EXPECT_EQ(d.maxMacrostate, 20uz);
+      EXPECT_FALSE(d.denseScoutDone);
+      EXPECT_FALSE(stats.contains("closedCeilingChecks"));
+      continue;
+    }
+    ASSERT_TRUE(stats.contains("denseCeilingScout"));
+    EXPECT_EQ(stats["denseCeilingScout"].at("start"), 10);
+    EXPECT_TRUE(stats["denseCeilingScout"].at("agreement"));
+    EXPECT_EQ(d.maxMacrostate, 10uz);
+    ASSERT_TRUE(stats.contains("closedCeiling"));
+    EXPECT_EQ(stats["closedCeiling"]["maximum"], 10);
+    EXPECT_EQ(stats["closedCeiling"]["scoutPeak"], 11);
+  }
+}
+
 // The loading where the tail becomes negligible can be a measured one, with the step that integer CBMC cannot make
 // after it. The attempts and the expected counts that were asked for were those of the measured step: a handful of
 // attempts at the loading above it, none of them accepted, then closed the range, and the confirmation needed no
@@ -1526,9 +1593,12 @@ TEST(TMMC_SHARED_BIAS, steps_below_the_needed_end_that_no_walker_visits_any_more
     scout.meanOccupancy = 5.0;
     scout.peakOccupancy = 6;
     scout.saturationPressure = d.referencePressure;
+    scout.gurvichCap = 25;
     d.adaptiveCeiling = d.ceilingFinalized = d.denseScoutDone = true;
     d.ceilingFloor = 9;
     d.ceilingLimit = 25;
+    // (what the refinements of this range keep: a record for each of its 10 steps)
+    d.retainedLinks.assign(1, std::vector<RetainedLink>(10));
     // (the window at the top has not had a test, and is not refining)
     d.windowTravelTests.resize(1);
     d.walkerJsons.resize(1);
@@ -1586,6 +1656,24 @@ TEST(TMMC_SHARED_BIAS, steps_below_the_needed_end_that_no_walker_visits_any_more
       EXPECT_LT(cut.at("stalledBelow").get<double>(), 4.0);
       EXPECT_GT(cut.at("stalledBelow").get<double>(), 2.0);
     }
+    // The records of the two steps above the end stay with the run, and a state that it saves from here on is read
+    // back with them. Their number was held against the limit of the range, which for a final range is the range
+    // itself: no run could be continued from a state that it had saved between such a cut and the end of its
+    // equilibration ("invalid retained link count"). The range that the pore volume allows is the bound.
+    ASSERT_EQ(d.retainedLinks.front().size(), 10uz);
+    d.retainedLinks.front()[9].counts.up = 2.5;
+    d.retainedLinks.front()[9].counts.forwardTotal = 600.0;
+    auto empty = makeSystem(Move::Types::SwapCBMC);
+    empty.tmmc.maxMacrostate = 10;
+    ParallelTMMC restored(std::move(empty), {300.0}, p);
+    roundTrip(d, restored, "tmmc_final_range");
+    EXPECT_EQ(restored.maxMacrostate, 8uz);
+    EXPECT_EQ(restored.ceilingLimit, 8uz);
+    EXPECT_EQ(restored.retainedLinks, d.retainedLinks);
+    // More records than the pore volume has loadings for are still refused.
+    d.retainedLinks.front().resize(26);
+    ParallelTMMC refused(makeSystem(Move::Types::SwapCBMC), {300.0}, p);
+    EXPECT_THROW(roundTrip(d, refused, "tmmc_final_range_refused"), std::runtime_error);
   }
 }
 
@@ -4835,6 +4923,75 @@ TEST(TMMC_HYBRID, uncovered_endpoints_receive_bounded_corrections_before_the_fir
   EXPECT_NEAR(resumed.bias.front() - resumed.bias[1], 0.0, 1.e-12);
   EXPECT_FALSE(restored.windowTravelTests[0].biasHeld);
   EXPECT_FALSE(restored.windowTravelTests[0].batchCounts.empty());
+}
+
+// A step with trials on both sides whose counts no longer move its slope keeps its walkers on one side: for CBMC of
+// argon in FAU a slope of 13.9 log units stood on the step from 127 to 128 atoms, where the counts gave 2.3 with 1.5
+// units of support, and a refinement waited 315,000 cycles for walkers that stayed above the step. Once the refinement
+// has waited for longer than its longest batch, the side without a trial since the last snapshot is lifted, as for a
+// step that was never covered.
+TEST(TMMC_HYBRID, a_step_that_keeps_its_walkers_on_one_side_is_pushed_once_the_refinement_has_stalled)
+{
+  for (const double side : {1.0, -1.0})
+  {
+    SCOPED_TRACE(side);
+    ParallelTMMCParameters p;
+    p.numberOfWindows = 1;
+    p.automaticWindows = p.automaticEquilibration = p.localFugacityRefinement = true;
+    p.numberOfEquilibrationCycles = 1000000;
+    p.windowTestCycles = 10000;
+    ParallelTMMC driver(makeSystem(Move::Types::SwapCBMC), {300.0}, p);
+    driver.simulationStage = ParallelTMMC::SimulationStage::Equilibration;
+    driver.windowTravelTests.resize(1);
+    driver.walkerJsons.resize(1);
+    auto& m = driver.systems.front().tmmc;
+    auto& test = driver.windowTravelTests.front();
+    std::ranges::fill(m.cmatrix, double3(100, 100, 100));
+    driver.updateSharedBias(100);
+    ASSERT_TRUE(test.refining);
+    // One unit of support on the step from 3 to 4 molecules, and a slope of ten log units that holds the walker
+    // above the step (side 1) or below it (side -1).
+    const auto j = 3uz;
+    const auto kept = side > 0.0 ? j + 1uz : j;
+    std::ranges::fill(m.localCMatrix, double3(100, 100, 100));
+    m.localCMatrix[j].z = 1.0;
+    for (std::size_t i = j + 1uz; i < m.bias.size(); ++i) m.bias[i] += side * 10.0;
+    const auto slope = [&] { return m.bias[j + 1uz] - m.bias[j]; };
+    const auto pushes = [&] { return test.lastCoverageCorrection; };
+    driver.updateSharedBias(30100);
+    EXPECT_NEAR(slope(), side * 10.0, 1.e-12);
+    EXPECT_EQ(pushes(), 0uz);
+
+    // The refinement has not yet waited for longer than its longest batch.
+    m.localCMatrix[kept] += double3(0, 3000, 0);
+    driver.updateSharedBias(39000);
+    EXPECT_NEAR(slope(), side * 10.0, 1.e-12);
+    EXPECT_EQ(pushes(), 0uz);
+
+    // It has now: the side without a trial is lifted by the largest step against a slope that is adverse.
+    m.localCMatrix[kept] += double3(0, 3000, 0);
+    driver.updateSharedBias(44000);
+    EXPECT_NEAR(slope(), side * 6.0, 1.e-12);
+    EXPECT_EQ(pushes(), 44000uz);
+    const auto& record = driver.walkerJsons.front()["refinement"]["lastCoverageCorrection"];
+    EXPECT_EQ(record["link"], j);
+    EXPECT_NEAR(record["logBiasShift"].get<double>(), -side * 4.0, 1.e-12);
+    EXPECT_FALSE(test.biasHeld);
+
+    // Trials on both sides: the walkers cross the step again, and it is left alone.
+    m.localCMatrix[j] += double3(0, 3000, 0);
+    m.localCMatrix[j + 1uz] += double3(0, 3000, 0);
+    driver.updateSharedBias(49000);
+    EXPECT_NEAR(slope(), side * 6.0, 1.e-12);
+    EXPECT_EQ(pushes(), 44000uz);
+
+    // With two units of support the counts move the slope themselves.
+    m.localCMatrix[j].z = 3.0;
+    m.localCMatrix[kept] += double3(0, 3000, 0);
+    driver.updateSharedBias(54000);
+    EXPECT_EQ(pushes(), 44000uz);
+    EXPECT_FALSE(test.biasHeld);
+  }
 }
 
 TEST(TMMC_HYBRID, global_refinement_recovers_when_an_overlap_stops_contributing)

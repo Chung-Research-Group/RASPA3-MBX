@@ -367,6 +367,21 @@ export struct TMMCLoadingPrecision
 export TMMCLoadingPrecision tmmcLoadingPrecision(std::span<const TMMCIsothermPoint> isotherm, double windowLow,
                                                  double windowHigh, double limit);
 
+/// A stretch of consecutive pressures of an isotherm, and where it lies to a BET window. The warning about poorly
+/// converged increments named the molecule counts only: whether the loadings that depend on them are those of the BET
+/// window, or loadings far below or above it, had to be worked out from the isotherm.
+export struct TMMCPressureBand
+{
+  double low{0.0}, high{0.0};  ///< The first and the last pressure of the stretch [Pa].
+  enum class Position { Below, Inside, Above };
+  /// Below the window, above it, or inside it, which a stretch that only overlaps the window is as well.
+  [[nodiscard]] Position position(double windowLow, double windowHigh) const;
+};
+
+/// The stretches of consecutive pressures at which 'values' is above 'limit'.
+export std::vector<TMMCPressureBand> tmmcPressureBands(std::span<const double> pressures,
+                                                       std::span<const double> values, double limit);
+
 /// The three TMMC isotherm branches at one temperature.
 export struct TMMCIsotherm
 {
@@ -471,6 +486,13 @@ export struct ParallelTMMC
   // Frozen direct CBMC weight per temperature and integer increment.
   std::vector<std::vector<double>> directWeights;
   std::vector<WindowTravelTest> productionTravel;
+  /// Per temperature, the loading at which the results end when production found that the loadings above it add
+  /// nothing (see 'updateProductionEnd' in the implementation), and the largest number for a temperature without one.
+  /// It is not saved: its record in the output, which a restart reads back, restores it.
+  std::vector<std::size_t> productionEnds;
+  /// The last loading of the results of a temperature: the end of the range, or the lower one that production found.
+  [[nodiscard]] std::size_t productionTop(std::size_t temperature) const;
+  void restoreProductionEnds();
   /// Per walker in an automatic production: 0 for one that is paused, 1 for one that the run waits for, and 2 for
   /// one that goes on for the BET area without being waited for.
   std::vector<std::size_t> activeWalkers;

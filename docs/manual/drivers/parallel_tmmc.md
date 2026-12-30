@@ -453,6 +453,15 @@ other side at least 1,000 new directional trial units. Against an adverse
 bias slope this correction can reach four log units. The usual support
 and stability requirements still apply.
 
+The same correction applies to a link with trials on both sides whose
+effective support is below two, once the refinement has waited for
+longer than its longest batch of 40,000 cycles. Below two units the
+counts no longer update the slope of the link, so a slope that keeps
+the walkers on one side would stay for the rest of the run. The side
+is taken from the trials since the preceding snapshot, not from the
+cumulative ones. As soon as the walkers cross the link again, or its
+support reaches two units, the correction stops.
+
 Restart format 2 preserves the bias, stability counter, refinement
 tolerances, directional counts and second moments, seed probes, local
 reference adjustments, coverage history, batch comparisons and pinned
@@ -1277,7 +1286,8 @@ range at the lowest loading for which all of these hold.
   most probable loading at \f$P_0\f$.
 - One of those steps alone lowers the probability by that factor, and every
   measured step beyond the last retained loading goes down.
-- No scout visited a higher loading.
+- No scout visited a higher loading, unless the walkers have tried the step
+  far more often than that scout can have (see below).
 - The dense scout agrees with the saturation scout.
 - No earlier check with a settled bias found a clear probability at this
   loading or a higher one.
@@ -1290,6 +1300,21 @@ insertion over that of the deletion, and a molecule too many is not harder to
 remove than the last one that fits. The bound counts only if the same number
 of attempts with the acceptance of the previous insertion would have given
 ample counts.
+
+A scout fills the pores from empty and can pass through a packing that full
+pores do not reach again. In one CHA run of seven the saturation scout visited
+325 atoms within its first 2,000 cycles and had a mean of 324.0 over its last
+2,000, while the walkers then tried the insertion at 324 atoms 62 million
+times without one acceptance. A loading that the saturation scout visited
+therefore holds the range only for so long. The scout tried a step at most
+once in each of its Monte Carlo steps. Once the walkers have tried the step
+from the closing loading sixteen times as often, an acceptance of once in all
+the steps of the scout would have given them sixteen expected acceptances, the
+number that makes a link reliable everywhere else. Without those the visit of
+the scout was not one of the equilibrium at that loading, and the range closes
+below it. The dense scout then starts from the densest walker that there is,
+at the closing loading. `closedCeiling.scoutPeak` records the loading that the
+scout visited.
 
 The first measured steps between overfilled loadings are much too small,
 because the molecules still have to rearrange. The range can then close a few
@@ -1917,8 +1942,29 @@ their windows running. In each production check, `uncertainIncrements`
 lists these, `negligibleIncrements` the accepted ones, and
 `negligibleLoadingChange` and `negligibleBETAreaChange` give the combined
 relative changes. `walkersWithoutCrossings` lists the windows that still
-need crossings. The final report warns about poorly converged increments
-only if they matter, and otherwise gives their effect on the loading.
+need crossings. A window also keeps running while one of its own
+increments is unmeasured. The counts of its walker and of its helpers
+are taken together for that: the walker of the last window can stay
+below the top of its window for a whole production, and the step that
+only its helpers take is not waited for. The final report warns about
+poorly converged increments only if they matter, and otherwise gives
+their effect on the loading.
+
+The warning names the molecule counts of these increments and the
+pressures at which the loading depends on them: the stretches of the
+isotherm where they can change the loading by more than the limit, each
+in its least favourable direction. Increments that stay within the limit
+by themselves were left over because the accepted ones had used it up.
+For those the warning gives their largest change and its pressure
+instead. With a BET area, the section on the loading errors then tells
+for each stretch whether it lies below, in or above the BET window. In
+argon on MRT at 87 K the increments out of 76 to 82 molecules matter
+between 1.4 and 2.7 Pa, three decades below a BET window of 1723 to
+5711 Pa. `isothermSupport[]` records `poorlyConvergedIncrements`,
+`poorlyConvergedPressuresPa`, `poorlyConvergedLoadingChange` and
+`poorlyConvergedLoadingLimit`, and `bet[].loadingErrors` lists each
+stretch with its `position` (`belowWindow`, `insideWindow` or
+`aboveWindow`) in `poorlyConvergedIncrements`.
 
 Raw pathway differences remain in `pathways`. A mixed-path difference
 can block production when both direct rows have at least 64 trials, both
@@ -1933,6 +1979,41 @@ gaps in the full sample or a leave-one-out estimate prevent the precision
 checks. `unsupportedIncrements` lists the lower molecule counts of those
 gaps. The driver extends their owning windows, subject to the usual
 exchange-neighbour and independent precision checks.
+
+A gap at the top of the range can last. Production holds the range of
+equilibration, and near full pores the walkers may not take a step for the
+rest of the run. With CBMC of argon in FAU at 87 K one run in sixteen had
+kept a range of 133 atoms. In 390,000 production cycles its walkers tried
+the insertion at 131 atoms 938,000 times with summed acceptances of 0.9.
+They were at 132 atoms once and never at 133, and the run had no BET area.
+For integer chains the attempts bound such a step. The insertion is
+accepted at most as often as would have given 16 more counts than were
+found. The deletion from the next loading is the measured one if it has 16
+counts, and otherwise at least as likely as the deletion from the loading
+itself. Every further loading is taken to be less probable by the same
+factor. If all loadings above the lowest gap then change the loading by
+less than the range may miss (0.01 % of the loading by default) at every
+pressure, and no scout from the empty pores reached a higher loading, the
+results end at the loading below that gap. Two checks in a row have to
+find the same end. For that run the limit of the step was 0.12 and that of
+the loading 0.005 %, and the results end at 131 atoms.
+
+The range, the windows and the counts stay as they are. The pooled
+estimates, the BET area and the isotherm files leave out the loadings
+above the end, and a window that holds the end is crossed between its
+lowest loading and the end. `productionEnd` gives the loading, the
+attempts at its step (`trials`), the summed acceptances of the insertions
+(`up`) and the deletions (`down`), the limit of the step at the reference
+fugacity (`logRatioLimit`) and that of the loading (`missingLoading`).
+Each check gives the loading as `resultsEnd` and the limit as
+`maxMissingLoading`, and `productionEndChecks` lists the checks that
+proposed an end. The limit is judged again at every check, and one above
+the allowed change keeps production running. If the walkers take the step
+after all, with summed acceptances of 16 or more, the results cover the
+whole range again (`lifted` in `productionEndChecks`). The crossings of the
+window that held the end then start anew, and that loading is no end again.
+A chain of fractional states has many links to the next loading, and the
+attempts at one of them do not bound the step: its range is left as it is.
 
 Three successive checks with connected full and jackknife estimates
 stop production early if the missing loading exceeds its limit by more
@@ -1968,7 +2049,9 @@ the loading by more than the limit, by the same test as in production: an
 estimate that exceeds the limit by less than its own error is not listed.
 `isothermSupport.maxMissingLoading` and `missingLoadingError` give the
 largest estimate over the pressures and its error, as fractions of the
-loading. Longer sampling alone cannot correct a truncated range. For a disconnected
+loading. For results that end below the range, `isothermSupport.resultsEnd`
+gives their last loading and `maxMissingLoading` the limit from the attempts.
+Longer sampling alone cannot correct a truncated range. For a disconnected
 distribution the isotherm files give `nan` for loadings and errors and the
 driver skips BET and coexistence calculations. If only uncertainty is
 unavailable, the files retain the loadings and give `nan` for errors.
