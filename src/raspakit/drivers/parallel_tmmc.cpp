@@ -465,6 +465,192 @@ static bool validProductionTargets(std::optional<double> loading, std::optional<
   return (loading || area) && valid(loading) && valid(area);
 }
 
+// The iteration was carried out on the probabilities themselves: p(s) and Z_i as doubles, with the weights as
+// exp(bias + shift). That holds within one window, whose span is limited when the grid is laid out, and not over
+// the grid: with ln p spanning more than the 709 of a double (a few hundred molecules of an adsorbate) the states
+// of low probability were flushed to zero by the normalization, the windows that hold only such states got a
+// normalizer of zero, and the run that had sampled all of them ended with "Invalid window normalization" (or, a
+// normalizer near the bottom of the range under a large weight, with an infinity and "Invalid WHAM
+// normalization"). Below that limit the distribution came out, with its tail rounded off.
+JointWhamSolution solveJointWham(std::span<const JointWhamLink> links, std::size_t numberOfWindows,
+                                 std::size_t numberOfStates, std::size_t maximumIterations, double tolerance)
+{
+  // (the mark of a sum without terms: a finite number, since the build's flags do not keep an infinity)
+  constexpr double absent = std::numeric_limits<double>::lowest();
+  JointWhamSolution solution;
+  solution.logProbability.assign(numberOfStates, absent);
+  solution.logNormalizers.assign(numberOfWindows, 0.0);
+  solution.counts.assign(numberOfStates, 0uz);
+  std::vector<std::size_t>& counts = solution.counts;
+  std::vector<std::size_t> visits(numberOfWindows, 0uz);
+
+  for (const JointWhamLink& link : links)
+  {
+    if (link.window >= numberOfWindows || link.state >= numberOfStates)
+      throw std::invalid_argument("Joint WHAM: a link outside the windows or the states");
+    counts[link.state] += link.visits;
+    visits[link.window] += link.visits;
+  }
+  std::vector<JointWhamLink> kept;
+  kept.reserve(links.size());
+  for (const JointWhamLink& link : links)
+  {
+    if (!counts[link.state]) continue;
+    if (!isFiniteValue(link.logWeight)) throw std::runtime_error("Invalid joint bias");
+    kept.push_back(link);
+  }
+  std::vector<std::size_t> active;
+  std::vector<double> logCounts(numberOfStates, 0.0);
+  for (std::size_t s = 0; s < numberOfStates; ++s)
+  {
+    if (!counts[s]) continue;
+    active.push_back(s);
+    logCounts[s] = std::log(static_cast<double>(counts[s]));
+  }
+  std::vector<double> logVisits(numberOfWindows, 0.0);
+  for (std::size_t i = 0; i < numberOfWindows; ++i)
+    if (visits[i]) logVisits[i] = std::log(static_cast<double>(visits[i]));
+
+  std::vector<double>& logProbability = solution.logProbability;
+  std::vector<double>& logNormalizers = solution.logNormalizers;
+
+  // The first estimate of the normalizers. In a state that two windows visited, c_i(s) / (n_i w_i(s)) is p(s) / Z_i
+  // in both of them, so that the difference of its logarithms is ln Z_j - ln Z_i; averaged over the states the two
+  // share, with the weight c_i c_j / (c_i + c_j) of the less visited of the two. The windows are then reached
+  // one from another, the pair with the most shared visits first.
+  {
+    std::vector<std::size_t> order;
+    order.reserve(kept.size());
+    for (std::size_t j = 0; j < kept.size(); ++j)
+      if (kept[j].visits) order.push_back(j);
+    std::ranges::stable_sort(order, {}, [&](std::size_t j) { return kept[j].state; });
+    std::map<std::pair<std::size_t, std::size_t>, std::pair<double, double>> shared;
+    const auto ownEstimate = [&](const JointWhamLink& link)
+    { return std::log(static_cast<double>(link.visits)) - logVisits[link.window] - link.logWeight; };
+    for (std::size_t first = 0; first < order.size();)
+    {
+      std::size_t last = first;
+      while (last < order.size() && kept[order[last]].state == kept[order[first]].state) ++last;
+      for (std::size_t x = first; x < last; ++x)
+        for (std::size_t y = x + 1; y < last; ++y)
+        {
+          const JointWhamLink& one = kept[order[x]];
+          const JointWhamLink& other = kept[order[y]];
+          if (one.window == other.window) continue;
+          const JointWhamLink& lower = one.window < other.window ? one : other;
+          const JointWhamLink& upper = one.window < other.window ? other : one;
+          const double weight = static_cast<double>(lower.visits) * static_cast<double>(upper.visits) /
+                                (static_cast<double>(lower.visits) + static_cast<double>(upper.visits));
+          std::pair<double, double>& sums = shared[{lower.window, upper.window}];
+          sums.first += weight * (ownEstimate(lower) - ownEstimate(upper));
+          sums.second += weight;
+        }
+      first = last;
+    }
+    struct Step
+    {
+      double weight;
+      std::size_t from, to;
+      double difference;  // ln Z_to - ln Z_from
+      bool operator<(const Step& other) const
+      {
+        return weight != other.weight ? weight < other.weight : std::tie(from, to) > std::tie(other.from, other.to);
+      }
+    };
+    std::vector<std::vector<Step>> neighbours(numberOfWindows);
+    for (const auto& [pair, sums] : shared)
+    {
+      const double difference = sums.first / sums.second;
+      neighbours[pair.first].push_back({sums.second, pair.first, pair.second, difference});
+      neighbours[pair.second].push_back({sums.second, pair.second, pair.first, -difference});
+    }
+    std::vector<bool> reached(numberOfWindows, false);
+    for (std::size_t seed = 0; seed < numberOfWindows; ++seed)
+    {
+      if (reached[seed]) continue;
+      reached[seed] = true;
+      std::priority_queue<Step> queue(neighbours[seed].begin(), neighbours[seed].end());
+      while (!queue.empty())
+      {
+        const Step step = queue.top();
+        queue.pop();
+        if (reached[step.to]) continue;
+        reached[step.to] = true;
+        logNormalizers[step.to] = logNormalizers[step.from] + step.difference;
+        for (const Step& onward : neighbours[step.to])
+          if (!reached[onward.to]) queue.push(onward);
+      }
+    }
+    for (const double value : logNormalizers)
+      if (!isFiniteValue(value)) throw std::runtime_error("Invalid window normalization");
+  }
+
+  std::vector<double> exponent(kept.size());
+  std::vector<double> stateTop(numberOfStates), stateSum(numberOfStates);
+  std::vector<double> windowTop(numberOfWindows), windowSum(numberOfWindows), next(numberOfWindows);
+  for (std::size_t step = 1; step <= maximumIterations; ++step)
+  {
+    // ln sum_i n_i w_i(s) / Z_i (a window without visits has no term in it)
+    for (const std::size_t s : active) stateTop[s] = absent;
+    for (std::size_t j = 0; j < kept.size(); ++j)
+    {
+      const JointWhamLink& link = kept[j];
+      if (!visits[link.window]) continue;
+      exponent[j] = logVisits[link.window] + link.logWeight - logNormalizers[link.window];
+      stateTop[link.state] = std::max(stateTop[link.state], exponent[j]);
+    }
+    for (const std::size_t s : active) stateSum[s] = 0.0;
+    for (std::size_t j = 0; j < kept.size(); ++j)
+    {
+      const JointWhamLink& link = kept[j];
+      if (!visits[link.window]) continue;
+      stateSum[link.state] += std::exp(exponent[j] - stateTop[link.state]);
+    }
+    double highest = absent;
+    for (const std::size_t s : active)
+    {
+      if (!(stateSum[s] > 0.0) || !isFiniteValue(stateSum[s]) || !isFiniteValue(stateTop[s]))
+        throw std::runtime_error("Invalid WHAM normalization");
+      logProbability[s] = logCounts[s] - stateTop[s] - std::log(stateSum[s]);
+      highest = std::max(highest, logProbability[s]);
+    }
+    if (active.empty()) throw std::runtime_error("Invalid WHAM normalization");
+    double total = 0.0;
+    for (const std::size_t s : active) total += std::exp(logProbability[s] - highest);
+    const double logTotal = highest + std::log(total);
+    if (!(total > 0.0) || !isFiniteValue(logTotal)) throw std::runtime_error("Invalid WHAM normalization");
+    for (const std::size_t s : active) logProbability[s] -= logTotal;
+
+    // ln Z_i = ln sum_s p(s) w_i(s)
+    std::ranges::fill(windowTop, absent);
+    for (std::size_t j = 0; j < kept.size(); ++j)
+    {
+      const JointWhamLink& link = kept[j];
+      exponent[j] = logProbability[link.state] + link.logWeight;
+      windowTop[link.window] = std::max(windowTop[link.window], exponent[j]);
+    }
+    std::ranges::fill(windowSum, 0.0);
+    for (std::size_t j = 0; j < kept.size(); ++j)
+      windowSum[kept[j].window] += std::exp(exponent[j] - windowTop[kept[j].window]);
+    double change = 0.0;
+    for (std::size_t i = 0; i < numberOfWindows; ++i)
+    {
+      if (!(windowSum[i] > 0.0) || !isFiniteValue(windowSum[i]) || !isFiniteValue(windowTop[i]))
+        throw std::runtime_error("Invalid window normalization");
+      next[i] = windowTop[i] + std::log(windowSum[i]);
+      change = std::max(change, std::abs(next[i] - logNormalizers[i]));
+    }
+    logNormalizers.swap(next);
+    solution.iterations = step;
+    solution.maxLogChange = change;
+    // (the first step takes the normalizers from the chain to those of the estimate, whatever the chain was)
+    if (change > tolerance) continue;
+    solution.converged = true;
+    break;
+  }
+  return solution;
+}
+
 // Keep the optional process coordinator separate from the scalar ParallelTMMC driver.
 #include "joint_tmmc_workers.inc"
 
@@ -6508,6 +6694,67 @@ static nlohmann::json helperStop(const ParallelTMMC::ProductionHelper& helper, s
   return event;
 }
 
+// The BET area that has passed its test is judged again at every later check, and a judgement changes only with new
+// samples. The walkers of the windows that the area is read from used to stop with the test, so that for the rest of
+// the run, which other windows can hold for a multiple of that time, the area and its error stayed what they were at
+// that check. The error from a few blocks is a noisy number, the test is passed at one of its low values, and that
+// value was then the error of the result: 0.27 % for argon in FAU at 87 K, after 0.95 % one check earlier, with an
+// area 0.75 % below that of sixteen other seeds. Where a wide window happened to keep its walker, the error came
+// back to 1 % for another 150,000 cycles and the test was withdrawn.
+//
+// These walkers go on, without being waited for. Each takes a thread that a helper of a window in need would have
+// had, so the two are weighed the way the helpers are among themselves: a window in need by its score over the
+// trajectories it has, a paused window by its part of the error of the area over the target. At equal value the
+// walker goes first, since its samples count from the first one and those of a helper after its crossings.
+std::vector<std::size_t> ParallelTMMC::continueWalkers(std::span<const double> claims,
+                                                       std::span<const double> priority)
+{
+  const auto needed = static_cast<std::size_t>(std::ranges::count(activeWalkers, 1uz));
+  auto capacity = workerCount() - std::min(needed, workerCount());
+  // (the condition on which the run schedules helpers)
+  const bool helpersCompete = adaptiveWalkers && (hybridTM || !sharedBias) && !priority.empty();
+  std::vector<std::size_t> demand(numberOfWalkers), spare(numberOfTemperatures), continued;
+  for (std::size_t id = 0; id < numberOfWalkers; ++id)
+    if (!activeWalkers[id]) ++spare[id / walkersPerTemperature()];
+  for (; capacity; --capacity)
+  {
+    double score = 0.0, claim = 0.0;
+    std::size_t target = 0uz, walker = 0uz;
+    for (std::size_t id = 0; id < numberOfWalkers; ++id)
+    {
+      if (activeWalkers[id] == 1uz)
+      {
+        if (!helpersCompete || !spare[id / walkersPerTemperature()]) continue;
+        const double value = priority[id] / static_cast<double>(1uz + demand[id]);
+        if (value > score)
+        {
+          score = value;
+          target = id;
+        }
+      }
+      else if (!activeWalkers[id] && claims[id] > claim)
+      {
+        claim = claims[id];
+        walker = id;
+      }
+    }
+    if (score == 0.0 && claim == 0.0) break;
+    if (claim >= score)
+    {
+      activeWalkers[walker] = 2uz;
+      continued.push_back(walker);
+      --spare[walker / walkersPerTemperature()];
+    }
+    else
+    {
+      ++demand[target];
+      --spare[target / walkersPerTemperature()];
+    }
+  }
+  std::ranges::sort(continued);
+  return continued;
+}
+
 // Lend idle CPU slots to windows whose uncertainty affects the isotherm.
 // Each extra trajectory starts from a configuration in the destination
 // window, with that window's frozen bias and a separate random stream.
@@ -6515,7 +6762,8 @@ static nlohmann::json helperStop(const ParallelTMMC::ProductionHelper& helper, s
 // accumulated counts or credit a helper with its parent's crossings.
 void ParallelTMMC::scheduleHelpers(std::size_t completedCycles, bool canStart, std::span<const double> priority)
 {
-  const auto busy = static_cast<std::size_t>(std::ranges::count(activeWalkers, 1uz));
+  // (a walker that goes on for the BET area has its thread, see 'continueWalkers')
+  const auto busy = numberOfWalkers - static_cast<std::size_t>(std::ranges::count(activeWalkers, 0uz));
   const auto capacity = workerCount() - std::min(busy, workerCount());
   if (!capacity && helpers.empty()) return;
 
@@ -6531,7 +6779,7 @@ void ParallelTMMC::scheduleHelpers(std::size_t completedCycles, bool canStart, s
     std::size_t target = 0;
     for (std::size_t id = 0; id < numberOfWalkers; ++id)
     {
-      if (!activeWalkers[id] || !spare[id / walkersPerTemperature()]) continue;
+      if (activeWalkers[id] != 1uz || !spare[id / walkersPerTemperature()]) continue;
       const double score = priority[id] / static_cast<double>(1uz + demand[id]);
       if (score > best)
       {
@@ -7063,6 +7311,8 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
   bool readyExceptBET = true;
   std::ranges::fill(priority, 0.0);
   std::vector<std::size_t> extend(numberOfWalkers, 0uz);
+  // What a window still adds to the error of a BET area that has passed its test, over the target.
+  std::vector<double> claims(numberOfWalkers, 0.0);
   for (std::size_t t = 0; t < numberOfTemperatures; ++t)
   {
     const auto first = walkerIndex(t, 0uz);
@@ -7143,6 +7393,7 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
     double dominantBETError = 0.0;
     std::size_t dominantBETIncrement = 0uz;
     std::vector<std::size_t> betIncrements;
+    std::vector<std::size_t> betContinuedIncrements;
     bool extendAll = !supported && gaps.empty();
     NegligibleIncrements negligible;
     if (supported)
@@ -7257,10 +7508,21 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
               dominantBETError = contribution;
               dominantBETIncrement = minMacrostate + i;
             }
-            if (bet.passes < 2uz && contribution > share)
+            if (contribution <= share) continue;
+            if (bet.passes < 2uz)
             {
               betIncrements.push_back(minMacrostate + i);
               needed[i] = std::max(needed[i], contribution / *betTarget);
+              continue;
+            }
+            // The test is passed, and the increment is not waited for. Its windows go on while the run lasts: as
+            // long as one increment adds more than its share, the errors of all of them could add up to the target.
+            betContinuedIncrements.push_back(minMacrostate + i);
+            for (std::size_t id = first; id < end; ++id)
+            {
+              const auto& m = systems[id].tmmc;
+              if (m.minMacrostate <= minMacrostate + i && minMacrostate + i < m.maxMacrostate)
+                claims[id] += contribution / *betTarget;
             }
           }
         }
@@ -7341,7 +7603,8 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
               {"maxMissingLoading", nullptr},
               {"missingLoadingLimit", loadingLimit},
               {"walkersToExtend", std::ranges::count(flags, 1uz)},
-              {"walkerIds", nlohmann::json::array()}};
+              {"walkerIds", nlohmann::json::array()},
+              {"continuedWalkerIds", nlohmann::json::array()}};
     if (targetRelativeLoadingError)
     {
       status["targetRelativeLoadingError"] = *targetRelativeLoadingError;
@@ -7358,6 +7621,7 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
       status["betConsecutivePasses"] = bet.passes;
       status["betConverged"] = bet.passes == 2uz;
       status["betErrorIncrements"] = betIncrements;
+      status["betContinuedIncrements"] = betContinuedIncrements;
       for (auto key : {"betArea", "betAreaError", "betRelativeAreaError", "betRelativeChange", "betWindow",
                        "dominantBETIncrement"})
         status[key] = nullptr;
@@ -7410,8 +7674,18 @@ bool ParallelTMMC::checkProduction(std::size_t completedCycles, std::span<double
   }
   activeWalkers = std::move(extend);
   const auto remaining = std::ranges::count(activeWalkers, 1uz);
-  std::print(stream, "Automatic production at cycle {}: {} of {} walkers need more sampling\n", completedCycles,
+  // (a run that ends here has no use for them)
+  const auto continued = remaining ? continueWalkers(claims, priority) : std::vector<std::size_t>{};
+  for (const auto id : continued)
+  {
+    const auto t = id / walkersPerTemperature();
+    output["productionChecks"][t]["continuedWalkerIds"].push_back(id);
+    output["productionCheckHistory"][t].back() = output["productionChecks"][t];
+  }
+  std::print(stream, "Automatic production at cycle {}: {} of {} walkers need more sampling", completedCycles,
              remaining, numberOfWalkers);
+  if (!continued.empty()) std::print(stream, ", {} more go on for the BET area", continued.size());
+  std::print(stream, "\n");
   return remaining == 0;
 }
 
@@ -9362,8 +9636,10 @@ void ParallelTMMC::performTransitionMatrixAnalysis()
           std::size_t finiteLayerBlocksUsed = 0uz;
           std::size_t finiteLayerBlocksFailed = 0uz;
 
-          // Repeat the fits only for connected leave-one-out distributions.
-          if ((bet.monolayerPressureConsistent || finiteLayer.ok) && errorsAvailable)
+          // Repeat the fits only for connected leave-one-out distributions. Also for an isotherm that has valid
+          // windows and no monolayer point: the mean capacity over those windows is reported for it, and its error
+          // was worked out only where the finite-layer fit, which has nothing to do with it, happened to succeed.
+          if ((bet.monolayerPressureConsistent || bet.validWindows || finiteLayer.ok) && errorsAvailable)
           {
             std::vector<double> blockAreaValues;
             std::vector<double> blockMonolayerValues;
