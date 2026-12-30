@@ -23,6 +23,8 @@ template<class T> bool try_allocate(Buffer<T>& buffer, std::size_t n) {
 struct Geometry {
     int dims[3];
     double lattice[9], dual[9], alpha, cutoff2;
+    const unsigned char* tholeDonors=nullptr;
+    double kO=0., kH=0.;
 };
 
 struct SiteSet {
@@ -102,6 +104,8 @@ __global__ void sample(Geometry g, int nhost, const double3* host, const double*
     __shared__ double scratch[co2_full::threads / 32];
     if (!t) {
         previous = find_site(i, p, oldXYZ, oldCount, slots, mask);
+        // Equal coordinates alone do not guarantee equal Thole widths.
+        if (g.tholeDonors && previous>=0 && ((i&3)!=(previous&3))) previous=-1;
         if (saveXYZ) saveXYZ[i] = p;
         if (previous >= 0) {
             phi[i] = oldPhi[previous];
@@ -149,7 +153,13 @@ __global__ void sample(Geometry g, int nhost, const double3* host, const double*
         const auto radial=esp ? co2_esp::radial(r,sqrt(g.cutoff2)) : co2_esp::Radial{};
         const double screened=esp?radial.potential:erfc(ar)/r;
         const double h=esp?radial.h:2.0*co2_full::invsqrtpi*g.alpha*exp(-ar*ar);
-        const double c=charges[j]*(screened+h)/r2;
+        double radialCD=screened+h;
+        // Replace only the donor -> O/H inducing field. Keep the permanent potential and the mesh.
+        if (g.tholeDonors && g.tholeDonors[j] && (i&3)!=3) {
+            const double tau=((i&3)==0?g.kO:g.kH)*r2*r2;
+            radialCD=esp ? radialCD-exp(-tau)/r : (-expm1(-tau)-erf(ar))/r+h;
+        }
+        const double c=charges[j]*radialCD/r2;
         v += charges[j]*screened;
         fx += c*x; fy += c*y; fz += c*z;
     }
@@ -165,6 +175,7 @@ struct mbx_gpu_framework_field {
     framework_cuda::Geometry geometry{};
     framework_cuda::Buffer<double3> host;
     framework_cuda::Buffer<double> charges, mesh;
+    framework_cuda::Buffer<unsigned char> tholeMask;
     framework_cuda::Buffer<unsigned long long> hits;
     framework_cuda::SiteSet states[2];
     co2_reciprocal::Operator espHost;
@@ -258,6 +269,17 @@ extern "C" mbx_gpu_framework_field* mbx_gpu_framework_field_create(const int* di
         checkCuda(cudaMemset(f->hits.p,0,sizeof(unsigned long long)),"clear framework hit counter");
     }
     return f.release();
+}
+
+extern "C" void mbx_host_thole_cd_v1(mbx_gpu_framework_field* f, double ko,double kh,
+                                    const unsigned char* sites, std::size_t count) {
+    if (!f || f->geometry.tholeDonors || !sites || count!=static_cast<std::size_t>(f->nhost)
+        || !(ko>0. && kh>0.)) throw std::invalid_argument("Invalid Thole CD table");
+    f->tholeMask.upload(sites,count);
+    f->geometry.tholeDonors=f->tholeMask.p;
+    f->geometry.kO=ko; f->geometry.kH=kh;
+    f->states[0].count=f->states[1].count=0;
+    f->espStates[0].count=f->espStates[1].count=0;
 }
 
 extern "C" void mbx_gpu_framework_field_set_site_reuse(mbx_gpu_framework_field* f,bool active) noexcept {

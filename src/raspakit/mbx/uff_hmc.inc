@@ -5,6 +5,8 @@ extern "C" int raspa_uff_joint_verlet_radial6(
     const double*,double,double*,double*,double*) noexcept;
 extern "C" int raspa_guest_kick_radial6(int,int,int,const double*,const int*,const double*,const double*,int,double,
                                         const double*,double*) noexcept;
+extern "C" int raspa_host_kick_radial6(int,int,int,const double*,const int*,const double*,const double*,int,double,
+                                        const double*,double*) noexcept;
 #endif
 namespace {
 // Free SO(3) drift with a constant isotropic auxiliary inertia. This includes the
@@ -17,12 +19,17 @@ struct JointBodies {
                 int(VDWParameters::Type::Potential12_6)==8 && int(VDWParameters::Type::HydratedIonWater)==15);
   std::size_t nh{},ns{},ng{},nt{};
   double mass{},inertia{};
+  bool hostOnly{};
   std::vector<double3> ref,com,vel,omega;
   std::vector<simd_quatd> orientation;
   std::vector<double> refPacked,xyz,frc,charge,pair;
   std::vector<int> typ;
   void init(System& s,const System::UffHost& u,RandomNumber& rng,double betaHost) {
     auto host=s.spanOfFrameworkAtoms();auto gas=s.spanOfMoleculeAtoms();
+    hostOnly=s.tmmc.doTMMC;
+    if(hostOnly && (s.tmmc.joint || s.tmmc.lambdaChain() || s.tmmc.minMacrostate!=s.tmmc.maxMacrostate ||
+       s.components.size()!=1 || s.components[0].name!="h2o" || s.components[0].atoms.size()!=3 ||
+       s.uffGPUIntegrate))throw std::runtime_error("Conditional HMC requires a fixed population of rigid water");
     nh=u.map.size();ng=s.moleculeData.size();nt=s.forceField.pseudoAtoms.size();
     if(s.components.size()!=1||!s.components[0].rigid||s.components[0].atoms.empty()||
       s.components[0].atoms.size()>32||ng!=s.numberOfIntegerMolecules()||
@@ -51,6 +58,14 @@ struct JointBodies {
     };
     for(auto j:u.map)add(host[j]);
     for(const auto& a:gas)add(a);
+    if(hostOnly){
+      // Use the accepted water sites verbatim. Do not draw momenta for the guests.
+      for(std::size_t j=0;j<gas.size();++j){
+        const auto r=gas[j].position;
+        xyz[3*(nh+j)]=r.x;xyz[3*(nh+j)+1]=r.y;xyz[3*(nh+j)+2]=r.z;
+      }
+      return;
+    }
     auto g=[&](){return double3{rng.Gaussian(),rng.Gaussian(),rng.Gaussian()};};
     for(std::size_t i=0;i<ng;i++){
       const auto& m=s.moleculeData[i];
@@ -77,6 +92,7 @@ struct JointBodies {
   }
   double kinetic() const {
     double v=0.;
+    if(hostOnly)return 0.;
     for(std::size_t i=0;i<ng;i++)
       v+=mass*double3::dot(vel[i],vel[i])+(ns>1?inertia*double3::dot(omega[i],omega[i]):0.);
     return .5*v;
@@ -84,7 +100,8 @@ struct JointBodies {
   void force(const System::UffHost& u,const std::vector<double>& p,std::vector<double>& host) {
     std::copy(p.begin(),p.end(),xyz.begin());
 #ifdef RASPA_UFF_CUDA
-    int rc=raspa_guest_kick_radial6(int(nh),int(ns),int(nh+ng*ns),xyz.data(),typ.data(),charge.data(),pair.data(),int(nt),
+    auto kickRows=hostOnly ? raspa_host_kick_radial6 : raspa_guest_kick_radial6;
+    int rc=kickRows(int(nh),int(ns),int(nh+ng*ns),xyz.data(),typ.data(),charge.data(),pair.data(),int(nt),
                            Units::CoulombicConversionFactor,u.box.data(),frc.data());
     if(rc)throw std::runtime_error(std::format("Joint force failure {}",rc));
 #else
@@ -96,7 +113,7 @@ struct JointBodies {
     // Independent CPU finite difference in internal units for a guest and a host sample.
     double err=0.;int good=0;
     for(std::size_t test=0;test<30 && good<12;test++){
-      const std::size_t k=(test%2==0 && ng)?nh+(test*23)%(ns*ng):(test*101)%nh;
+      const std::size_t k=(!hostOnly && test%2==0 && ng)?nh+(test*23)%(ns*ng):(test*101)%nh;
       auto l=3*k+test%3;
       auto local=[&](double shift){
         double energy=0.;
@@ -125,6 +142,7 @@ struct JointBodies {
     return err;
   }
   void kick(double t){
+    if(hostOnly)return;
     for(std::size_t i=0;i<ng;i++){
       double3 f{0.,0.,0.},tau{0.,0.,0.};
       for(std::size_t j=0;j<ns;j++){
@@ -137,6 +155,7 @@ struct JointBodies {
     }
   }
   void drift(double t){
+    if(hostOnly)return;
     for(std::size_t i=0;i<ng;i++){
       com[i]+=t*vel[i];
       if(ns>1){
@@ -152,6 +171,7 @@ struct JointBodies {
     }
   }
   void commit(System& s) const {
+    if(hostOnly)return;
     auto gas=s.spanOfMoleculeAtoms();
     for(std::size_t i=0;i<ng;i++){
       auto& m=s.moleculeData[i];m.centerOfMassPosition=com[i];m.orientation=orientation[i];
@@ -295,7 +315,7 @@ UffHmcInfo uffProposal(const System::UffHost& u,RandomNumber& rng,double betaHos
     const double3 d{h.xyz[k0]-h.xyz[k1],h.xyz[k0+1]-h.xyz[k1+1],h.xyz[k0+2]-h.xyz[k1+2]};
     return d.length_squared()>0.?d.normalized():double3{1.,0.,0.};
   };
-  for(std::size_t i=0;i<g.ng;i++){
+  for(std::size_t i=0;!g.hostOnly && i<g.ng;i++){
     const auto d=g.com[i]-firstG.com[i];z.guestRMS+=double3::dot(d,d);
     auto a=std::acos(std::clamp(double3::dot(axis(g,i),axis(firstG,i)),-1.,1.));z.rotRMS+=a*a;
   }
@@ -311,7 +331,8 @@ UffHmcInfo uffProposal(const System::UffHost& u,RandomNumber& rng,double betaHos
     std::vector<double> other(n);uffKickForce(u,b,other);
     if(f!=other)throw std::runtime_error("Non-deterministic CUDA UFF force");
     int good=0;
-    for(int t=0;t<80 && good<30;t++){
+    const int samples=g.hostOnly ? 48 : 30;
+    for(int t=0;t<(g.hostOnly?96:80) && good<samples;t++){
       std::size_t j=(149*t+7)%n;
       auto central=[&](double h){
         b[j]=xyz[j]-h; const auto em=evaluateUFF(u,b,int(j/3),false);
@@ -319,10 +340,11 @@ UffHmcInfo uffProposal(const System::UffHost& u,RandomNumber& rng,double betaHos
         b[j]=xyz[j]; return (em-ep)/(2.*h);
       };
       const double x=central(1.e-5), y=central(5.e-6);
+      if(!isFiniteDouble(x)||!isFiniteDouble(y))throw std::runtime_error("Nonfinite UFF force check");
       if(std::abs(x-y)>1.e-4)continue;
       z.fdError=std::max(z.fdError,std::abs(f[j]-y));++good;
     }
-    if(good<30 || z.fdError>1.e-5) throw std::runtime_error(std::format("HMC GPU vs CPU force mismatch: {} {}",good,z.fdError));
+    if(good<samples || z.fdError>1.e-5) throw std::runtime_error(std::format("HMC GPU vs CPU force mismatch: {} {}",good,z.fdError));
   }
   if(probe||check){
     auto b=xyz,w=v;
@@ -332,7 +354,7 @@ UffHmcInfo uffProposal(const System::UffHost& u,RandomNumber& rng,double betaHos
     if(gpuIntegrate)devicePropagate(b,w,nullptr,nullptr);
     else propagate(b,w);
     for(std::size_t i=g.nh*3;i<g.xyz.size();i++)z.revG=std::max(z.revG,std::abs(g.xyz[i]-firstG.xyz[i]));
-    for(std::size_t i=0;i<g.ng;i++){
+    for(std::size_t i=0;!g.hostOnly && i<g.ng;i++){
       z.revGV=std::max({z.revGV,(g.omega[i]+firstG.omega[i]).length(),(g.vel[i]+firstG.vel[i]).length()});
     }
     if(!(z.revG<1.e-9 && z.revGV<1.e-7))throw std::runtime_error(std::format("Guest reversal failed {} {}",z.revG,z.revGV));
