@@ -34,6 +34,16 @@ def run(binary, root, mode, empty=False):
         system.update(MBXAcceleration="Auto", MBXDevice="CUDA", MBXElectrostatics="PME")
     if mode == "pcg":
         system["MBXPolarizationSolver"] = "MolecularPCG"
+    if mode in ("off", "tensor", "cells"):
+        system["MBXGPULocalRealSpaceDispersion"] = False
+    if mode in ("tensor", "all"):
+        system["MBXGPUWaterPairTensorReuse"] = True
+    if mode in ("cells", "all", "conflict"):
+        system["MBXGPUIncrementalCellList"] = True
+    if mode == "conflict":
+        system["MBXGPURealSpaceCellList"] = False
+    if mode in ("auto", "all"):
+        system["MBXVerifyLocalRealSpaceDispersion"] = True
     shutil.copyfile(CO2 / "Mg_MOF74_pacman.cif", case / "Mg_MOF74_pacman.cif")
     ff = read(case / "force_field.json")
     ff["BinaryInteractions"].append(dict(names=["Mg", "Ow"], type="lennard-jones", parameters=[100., 3.0]))
@@ -55,6 +65,7 @@ def run(binary, root, mode, empty=False):
     env.update(RASPA_DIR=str(case), OMP_NUM_THREADS="1", RASPA_MBX_CACHE_STATS="1",
                MBX_GPU_ELECTROSTATICS="1", MBX_GPU_FRAMEWORK_FIELD="0" if mode == "host" else "1",
                RASPA_MBX_VERIFY_GPU_CBMC="1", MBX_VERIFY_GPU_WATER_TRIMERS="1",
+               MBX_VERIFY_INCREMENTAL_CELLS="1",
                MBX_VERIFY_GPU_DIMER_UPDATES="1", MBX_VERIFY_GPU_DIMER_LIST="1")
     result = subprocess.run([binary], cwd=case, env=env, capture_output=True, text=True)
     log = result.stderr + result.stdout
@@ -62,10 +73,20 @@ def run(binary, root, mode, empty=False):
     if mode == "missing":
         assert result.returncode and "Missing CBMC pair" in log, log[-1000:]
         return
+    if mode == "conflict":
+        assert result.returncode and "MBXGPUIncrementalCellList requires" in log, log[-1000:]
+        return
     assert not result.returncode, (case, log[-1800:])
     report, = (case / "output").glob("output*.json")
     execution = read(report)["output"]["MBXMCExecution"]
     if mode != "cpu":
+        dispersion = mode not in ("off", "tensor", "cells")
+        assert execution["MBXGPULocalRealSpaceDispersion"] == dispersion
+        assert ("MBXGPULocalRealSpaceDispersion" in execution["MBXAutomaticOptions"]) == dispersion
+        assert execution["MBXGPUWaterPairTensorReuse"] == (mode in ("tensor", "all"))
+        assert execution["MBXGPUIncrementalCellList"] == (mode in ("cells", "all"))
+        assert execution["MBXGPURealSpaceCellList"] == execution["MBXGPUIncrementalCellList"]
+        assert not execution["MBXGPUPackedTermResults"]
         stats = execution["TMMCRunTotals"]
         assert stats["gpu_pme_calls"] > 0 and stats["gpu_framework_fallbacks"] == 0, stats
         assert (stats["gpu_framework_calls"] > 0) == (mode != "host"), stats
@@ -120,12 +141,15 @@ def compare(reference, test):
 
 def check(binary, root):
     run(binary, root, "missing", True)
+    run(binary, root, "conflict")
     for empty in (False, True):
         cpu = run(binary, root, "cpu", empty)
         compare(cpu, run(binary, root, "auto", empty))
         if not empty:
             compare(cpu, run(binary, root, "host"))
             compare(cpu, run(binary, root, "pcg"))
+            for mode in ("off", "tensor", "cells", "all"):
+                compare(cpu, run(binary, root, mode))
 
 
 if __name__ == "__main__":

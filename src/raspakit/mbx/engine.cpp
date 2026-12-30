@@ -120,6 +120,8 @@ static constexpr auto setCO2PermanentReuse = static_cast<int (*)(int) noexcept>(
 extern "C" __attribute__((weak)) int mbx_gpu_co2_set_device_convergence(int) noexcept;
 extern "C" __attribute__((weak)) int mbx_gpu_co2_set_pcg_fusion(int) noexcept;
 extern "C" __attribute__((weak)) int mbx_gpu_set_water_real_space_cell_list(int) noexcept;
+extern "C" __attribute__((weak)) int mbx_gpu_framework_water_caches_v1(int) noexcept;
+static constexpr auto setFrameworkWaterCaches = &mbx_gpu_framework_water_caches_v1;
 extern "C" __attribute__((weak)) int mbx_gpu_set_co2_real_space_cell_list(int) noexcept;
 extern "C" __attribute__((weak)) int mbx_gpu_co2_set_damping_table(int) noexcept;
 extern "C" __attribute__((weak)) int mbx_gpu_co2_set_bulk_electrostatics(int) noexcept;
@@ -133,6 +135,7 @@ static constexpr auto setCO2BulkElectrostatics = &mbx_gpu_co2_set_bulk_electrost
 static constexpr auto setCO2DeviceConvergence = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setCO2PCGFusion = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setWaterCellList = static_cast<int (*)(int) noexcept>(nullptr);
+static constexpr auto setFrameworkWaterCaches = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setCO2CellList = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setCO2Damping = static_cast<int (*)(int) noexcept>(nullptr);
 static constexpr auto setCO2BulkElectrostatics = static_cast<int (*)(int) noexcept>(nullptr);
@@ -431,6 +434,7 @@ struct GuestPMEScope
         (options.gpuCO2PermanentPairReuse && (!options.gpuCO2PairTensorReuse || !setCO2PermanentReuse)) ||
         (options.gpuCO2PCGFusion && (!setCO2PCGFusion || !fullCUDA || !options.gpuInductionMolecularPCG)) ||
         (options.gpuRealSpaceCellList && (!fullCUDA || !setWaterCellList || !setCO2CellList)) ||
+        (options.gpuIncrementalCellList && (!setFrameworkWaterCaches || !options.gpuRealSpaceCellList)) ||
         (options.gpuCO2DampingTable && (!setCO2Damping || !fullCUDA)) ||
         (options.gpuBulkCO2Electrostatics && (!setCO2BulkElectrostatics || !fullCUDA)) ||
         (options.gpuWaterDampingTable && (!setDamping || !fullCUDA)) ||
@@ -515,6 +519,7 @@ struct GuestPMEScope
     if (setPollInterval) savedPoll = setPollInterval(options.gpuInductionPollInterval);
     if (setGuess) savedGuess = setGuess(options.gpuInductionGeometryGuess);
     if (setWaterPairReuse) savedPairs = setWaterPairReuse(options.gpuWaterPairTensorReuse);
+    if (setFrameworkWaterCaches) savedFrameworkCells = setFrameworkWaterCaches(options.gpuIncrementalCellList);
     if (setWaterPermanentReuse) savedWaterPermanent = setWaterPermanentReuse(options.gpuWaterPermanentPairReuse);
     if (setBatchedChecks) savedBatched = setBatchedChecks(options.gpuInductionBatchedChecks);
     if (setCO2DeviceConvergence)
@@ -531,6 +536,7 @@ struct GuestPMEScope
   ~GuestPMEScope()
   {
     if (savedCO2Bulk.has_value()) setCO2BulkElectrostatics(*savedCO2Bulk);
+    if (savedFrameworkCells.has_value()) setFrameworkWaterCaches(*savedFrameworkCells);
     if (savedWaterCell.has_value()) setWaterCellList(*savedWaterCell);
     if (savedCO2Cell.has_value()) setCO2CellList(*savedCO2Cell);
     if (savedCO2Damping.has_value()) setCO2Damping(*savedCO2Damping);
@@ -556,7 +562,7 @@ struct GuestPMEScope
     if (savedSpline.has_value()) setSplineReuse(*savedSpline);
     mbx_gpu_pme_set_enabled(previous);
   }
-  std::optional<int> savedWaterCell, savedCO2Cell;
+  std::optional<int> savedWaterCell, savedCO2Cell, savedFrameworkCells;
   std::optional<int> savedTrialPCG;
   std::optional<int> savedSpline, savedBatched, savedPairs, savedWaterPermanent, savedPCG, savedOverlap, savedGuess,
       savedGraph, savedPoll, savedGraphReuse;
@@ -2262,6 +2268,12 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
   if (pure && pure->siteNames.size() != model.atoms) model = {};
   const auto capabilities = raspa_mbx::electrostaticsCapabilities(
       model, pure ? pure->numberOfMolecules : 0, !host.charges.empty(), options.gpuBulkCO2Electrostatics);
+#ifdef BUILD_MBX_GPU_PME
+  if ((options.gpuIncrementalCellList || (!host.charges.empty() && options.gpuWaterPairTensorReuse)) &&
+      (!setFrameworkWaterCaches || !options.gpuPME || options.genericElectrostatics || options.mixedMolecularPCG ||
+       (!configuration.xyz.empty() && !capabilities.frameworkWater)))
+    throw std::invalid_argument("Periodic water caches require the updated CUDA water companion");
+#endif
   if ((options.gpuRealSpaceCellList || options.gpuOverlapNonElectrostatics) &&
       (!options.gpuPME || options.genericElectrostatics || options.mixedMolecularPCG ||
        (!configuration.xyz.empty() && !(capabilities.water || capabilities.co2 || capabilities.cm590))))

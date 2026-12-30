@@ -1117,6 +1117,7 @@ MBXGuestEwaldGap System::mbxGuestEwaldGap() const
       .gpuWaterMixedGuess = mbx.acceleration.gpuWaterMixedGuess,
       .gpuWaterESPGuess = mbx.acceleration.gpuWaterESPGuess,
       .gpuRealSpaceCellList = mbx.acceleration.gpuRealSpaceCellList,
+      .gpuIncrementalCellList = mbx.acceleration.gpuIncrementalCellList,
       .gpuOverlapNonElectrostatics = mbx.acceleration.gpuOverlapNonElectrostatics,
       .overlapPolicySpecified = mbx.acceleration.overlapPolicySpecified,
       .gpuInductionBatchedChecks = mbx.acceleration.gpuInductionBatchedChecks,
@@ -1222,6 +1223,7 @@ MBXEngine::Options System::mbxScalarOptions(bool directPolarizationOnly) const
                              .gpuWaterMixedGuess = mbx.acceleration.gpuWaterMixedGuess,
                              .gpuWaterESPGuess = mbx.acceleration.gpuWaterESPGuess,
                              .gpuRealSpaceCellList = mbx.acceleration.gpuRealSpaceCellList,
+                             .gpuIncrementalCellList = mbx.acceleration.gpuIncrementalCellList,
                              .gpuOverlapNonElectrostatics = mbx.acceleration.gpuOverlapNonElectrostatics,
                              .overlapPolicySpecified = mbx.acceleration.overlapPolicySpecified,
                              .gpuInductionBatchedChecks = mbx.acceleration.gpuInductionBatchedChecks,
@@ -2311,6 +2313,7 @@ nlohmann::json System::jsonMBXMCExecution() const
       {"MBXGPUWaterMixedGuess", mbx.acceleration.gpuWaterMixedGuess},
       {"MBXGPUWaterESPGuess", mbx.acceleration.gpuWaterESPGuess},
       {"MBXGPURealSpaceCellList", mbx.acceleration.gpuRealSpaceCellList},
+      {"MBXGPUIncrementalCellList", mbx.acceleration.gpuIncrementalCellList},
       {"MBXGPUOverlapNonElectrostatics", mbx.acceleration.overlapPolicySpecified
                                              ? mbx.acceleration.gpuOverlapNonElectrostatics
                                              : mbx.acceleration.gpuPackedTermResults},

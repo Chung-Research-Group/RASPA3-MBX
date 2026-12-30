@@ -3,7 +3,7 @@
 
 [Switch inventory](mbx-acceleration-audit.csv) · [Input guide](mbx-options.md) · [Preset implementation](../src/raspakit/mbx/acceleration_plan.inc)
 
-This static comparison covers 88 reference and 152 current MBX system inputs and 41 runtime environment controls. It compares the checkout with [`b89200a7`](https://github.com/iRASPA/RASPA3/commit/b89200a783322284cdf50aa8b0108a0ed9e3ab02). The inventory identifies 62 controls for which the preset can supply a value. A preset value may be false. Eligibility alone does not establish that a kernel ran or saved time.
+This static comparison covers 88 reference and 153 current MBX system inputs and 42 runtime environment controls. It compares the checkout with [`b89200a7`](https://github.com/iRASPA/RASPA3/commit/b89200a783322284cdf50aa8b0108a0ed9e3ab02). The inventory identifies 62 controls for which the preset can supply a value. A preset value may be false. Eligibility alone does not establish that a kernel ran or saved time.
 
 ## What changed
 
@@ -36,6 +36,7 @@ This static comparison covers 88 reference and 152 current MBX system inputs and
 | `MBXGPUFrameworkInternal` | absent | preset |
 | `MBXGPUHMCHostGuest` | absent | preset |
 | `MBXGPUHylleraasEnergy` | absent | outside preset |
+| `MBXGPUIncrementalCellList` | absent | outside preset |
 | `MBXGPUInductionBlockCache` | absent | outside preset |
 | `MBXGPUInductionConditionalGraph` | absent | preset |
 | `MBXGPUInductionDeviceConvergence` | absent | preset guarded batching |

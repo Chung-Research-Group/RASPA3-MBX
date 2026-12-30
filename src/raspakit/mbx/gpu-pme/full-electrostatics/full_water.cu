@@ -20,6 +20,7 @@ extern "C" int mbx_gpu_get_water_damping_table() noexcept;
 #include "water_reciprocal.cuh"
 #include "device_workspace.cuh"
 #include "periodic_cell_list.cuh"
+#include "water_incremental_cells.cuh"
 #include "water_cell_list.cuh"
 #include "induction_streams.cuh"
 #include "../batched_induction_checks.h"
@@ -91,6 +92,7 @@ extern "C" unsigned mbx_exchange_water_acceleration(unsigned modes) noexcept {
 }
 thread_local bool nativeCGInitialGuess = false;
 thread_local bool cellListRequested = false;
+thread_local bool incrementalCellsRequested = false;
 thread_local double* saveChargePotential = nullptr;
 // Set by the periodic-water derivative path. The gather is bitwise identical.
 #define MBX_HAS_WATER_DERIVATIVE_FAST_GATHER 1
@@ -192,7 +194,29 @@ struct WaterESPGrid {
 };
 #include "permanent_streams.cuh"
 #include "water_predictor.cuh"
+// Keep three independent populations for NVT + virtual insertion/deletion.
+// A slot collision is safe: reuse checks the entire key and site order.
+struct FrameworkReuse {
+    PairCache tensors;
+    std::array<double,18> lattice{};
+    periodic_cells::Incremental cells;
+    unsigned long long misses{};
+    bool prepare(int n,const double* xyz,const double* factors,const double* lengths,
+                 const double* box,const double* inverse,double cutoff,double alpha,double acc,double gamma34) {
+        if(!std::equal(lattice.begin(),lattice.begin()+9,box) ||
+           !std::equal(lattice.begin()+9,lattice.end(),inverse)) tensors.valid=false;
+        std::copy_n(box,9,lattice.begin());std::copy_n(inverse,9,lattice.begin()+9);
+        bool permanent=false;
+        if(tensors.prepare(n,xyz,factors,lengths,cutoff,alpha,acc,gamma34,permanent))return true;
+        ++misses;
+        return false;
+    }
+    ~FrameworkReuse() {
+        if(misses)std::fprintf(stderr,"MBX_FRAMEWORK_TENSOR allocation_fallbacks=%llu\n",misses);
+    }
+};
 struct Work {
+    FrameworkReuse population[3];
     WaterESPGrid espGrid;
     Predictor predictor;
     PermanentStreams permanentStreams;
@@ -651,6 +675,12 @@ void matvec(Work& w,int n,double self,const double* v,cudaStream_t mainStream=nu
 #include "water_predictor_step.cuh"
 }  // namespace water_full
 
+extern "C" int mbx_gpu_framework_water_caches_v1(int incremental) noexcept {
+    const bool old=water_full::incrementalCellsRequested;
+    water_full::incrementalCellsRequested=incremental!=0;
+    return old;
+}
+
 extern "C" int mbx_gpu_set_water_real_space_cell_list(int enabled) noexcept {
     const bool previous = water_full::cellListRequested;
     water_full::cellListRequested = enabled != 0;
@@ -842,20 +872,32 @@ static void solveWater(bool withFramework,int nmol,const double* xyz,const doubl
         else if (reuseTensors) launch(std::true_type{}, std::false_type{});
         else launch(std::false_type{}, std::false_type{});
     };
+    auto& bank=w.population[nmol%3];
+    bool periodicTensor=false, incrementalCommit=false;
     if(withFramework) {
-        // Bulk cache keys store only three box lengths. Use live lattice
-        // vectors and fresh tensor rows when the cell can be triclinic.
         periodic_cells::View periodic{};
-        if(cellListRequested)
-            periodic=w.frameworkCells.prepare(n,reinterpret_cast<const double3*>(w.xyz.p),inverse,cutoff,maxCoordinate);
-        auto launchFramework = [&](auto candidates) {
-            real_permanent<false,false,false,false><<<n,threads>>>(
+        const auto* pos=reinterpret_cast<const double3*>(w.xyz.p);
+        if(cellListRequested && incrementalCellsRequested) {
+            periodic=bank.cells.prepare(n,pos,inverse,cutoff,maxCoordinate);
+            incrementalCommit=periodic.siteBins!=nullptr;
+        } else if(cellListRequested) {
+            periodic=w.frameworkCells.prepare(n,pos,inverse,cutoff,maxCoordinate);
+        }
+        periodicTensor=exact && mbx_gpu::reuseWaterPairTensors &&
+            bank.prepare(n,xyz,polfac,lengths,box,inverse,cutoff,splitKey,acc,gamma34);
+        auto launchFramework = [&](auto candidates,auto reuse) {
+            real_permanent<decltype(reuse)::value,false,false,false><<<n,threads>>>(
                 n,(double3*)w.xyz.p,w.charge.p,w.factor.p,cell,cutoff*cutoff,alpha,acc,gamma34,exact!=0,
                 w.phi.p,(double3*)w.field.p,w.pairs.p,w.neighbor_count.p,
-                nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,rows,false,candidates);
+                reuse ? bank.tensors.coefficients.p : nullptr,reuse ? bank.tensors.reuse.p : nullptr,
+                nullptr,nullptr,nullptr,nullptr,nullptr,rows,false,candidates);
         };
-        if(periodic.siteBins) launchFramework(periodic);
-        else launchFramework(periodic_cells::Dense{});
+        auto dispatchFramework=[&](auto candidates) {
+            if(periodicTensor)launchFramework(candidates,std::true_type{});
+            else launchFramework(candidates,std::false_type{});
+        };
+        if(periodic.siteBins)dispatchFramework(periodic);
+        else dispatchFramework(periodic_cells::Dense{});
     } else if(overlap) {
         w.permanentStreams.apply(n,realPermanent,reciprocalPermanent,w.phi.p,
                                  reinterpret_cast<double3*>(w.field.p));
@@ -996,6 +1038,8 @@ static void solveWater(bool withFramework,int nmol,const double* xyz,const doubl
     if (checks) ++trialStats.checks;
     if (req && req->fastInterpolation) ++trialStats.gathers;
     w.siteCache.valid=geometryCached;
+    if(periodicTensor)bank.tensors.valid=true;
+    if(incrementalCommit)bank.cells.valid=true;
     if (reuseTensors) {
         w.tensorMemo.permanentValid=reusePermanent;
         w.tensorMemo.valid=true;

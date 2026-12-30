@@ -139,6 +139,7 @@ constexpr std::string_view systemOptionNames[] = {
     "MBXGPUWaterMixedGuess",
     "MBXGPUWaterESPGuess",
     "MBXGPURealSpaceCellList",
+    "MBXGPUIncrementalCellList",
     "MBXGPUOverlapNonElectrostatics",
     "MBXGPUWaterESP",
     "MBXGPUInductionGeometryGuess",
@@ -799,8 +800,9 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
         "MBXGPUInductionBatchedChecks requires full mutual induction in bulk water or dedicated CUDA CO2");
   execution.gpuWaterPairTensorReuse =
       executionOption("MBXGPUWaterPairTensorReuse", nullptr, false, requireExplicitDevice);
-  if (execution.gpuWaterPairTensorReuse && !(ordinaryMC && waterTermModel))
-    throw std::invalid_argument("MBXGPUWaterPairTensorReuse requires single-component bulk water MC");
+  if (execution.gpuWaterPairTensorReuse && !(ordinaryMC && waterTermModel) &&
+      !(frameworkWater && !hasFrameworkTopology))
+    throw std::invalid_argument("MBXGPUWaterPairTensorReuse requires pure water MC or rigid framework water MC/TMMC");
   execution.gpuWaterPermanentPairReuse =
       executionOption("MBXGPUWaterPermanentPairReuse", nullptr, false, requireExplicitDevice);
   if (execution.gpuWaterPermanentPairReuse && (!inductionModel || (!execution.gpuWaterPairTensorReuse &&
@@ -903,6 +905,19 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   execution.gpuWaterMixedGuess = executionOption("MBXGPUWaterMixedGuess", nullptr, false, requireExplicitDevice);
   execution.gpuWaterESPGuess = executionOption("MBXGPUWaterESPGuess", nullptr, false, requireExplicitDevice);
   execution.gpuRealSpaceCellList = executionOption("MBXGPURealSpaceCellList", nullptr, false, requireExplicitDevice);
+  execution.gpuIncrementalCellList =
+      executionOption("MBXGPUIncrementalCellList", nullptr, false, requireExplicitDevice);
+  if (execution.gpuIncrementalCellList)
+  {
+    if (!frameworkWater || hasFrameworkTopology || !cacheOption("MBXGPURealSpaceCellList").value_or(true))
+      throw std::invalid_argument(
+          "MBXGPUIncrementalCellList requires rigid framework water and a real-space cell list");
+    execution.gpuRealSpaceCellList = true;
+  }
+  if (frameworkWater && (execution.gpuIncrementalCellList || execution.gpuWaterPairTensorReuse) &&
+      (execution.genericElectrostatics || execution.mixedMolecularPCG || !mutualInduction.value_or(true) ||
+       ((!useHostField || !useGPUPME) && !run.restartFromBinary)))
+    throw std::invalid_argument("Framework water reuse requires GPU mutual induction and MBXCacheFrameworkField");
   execution.gpuOverlapNonElectrostatics =
       executionOption("MBXGPUOverlapNonElectrostatics", nullptr, false, requireExplicitDevice);
   execution.overlapPolicySpecified = execution.requested.contains("MBXGPUOverlapNonElectrostatics");
@@ -1109,8 +1124,10 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
     throw std::invalid_argument("MBXGPUReciprocalDispersion requires the energy-only dispersion CUDA companion");
   if ((execution.acceptedDimerCache || execution.gpuAcceptedDimerCache) && !waterClusters && !dedicatedCO2ModelMC)
     throw std::invalid_argument("MBX dimer updates require single-component water or dedicated CUDA CO2");
-  if ((execution.localRealDispersion || execution.gpuLocalRealDispersion) && !waterTermModel && !dedicatedCO2ModelMC)
-    throw std::invalid_argument("Local dispersion requires bulk water or dedicated CUDA CO2");
+  if ((execution.localRealDispersion || execution.gpuLocalRealDispersion) && !waterTermModel && !dedicatedCO2ModelMC &&
+      !(frameworkWater && !hasFrameworkTopology && execution.gpuLocalRealDispersion && !execution.localRealDispersion))
+    throw std::invalid_argument(
+        "Local dispersion requires bulk water, dedicated CUDA CO2, or GPU rigid framework water");
   if (execution.gpuRigidWaterDispersionRebuilds)
   {
     if (!bulkWater || hasExternalField || current.components.front().swappable ||

@@ -590,6 +590,13 @@ void MBXRestart::merge(System& system, const InputOptions& options, std::size_t 
     throw std::invalid_argument("Water PCG optimizations require a compatible bulk-water GPU restart");
   const bool frameworkWaterRestart = system.framework && system.framework->rigid && system.components.size() == 1 &&
                                      system.components.front().rigid && system.components.front().name == "h2o";
+  if (accel.gpuIncrementalCellList && !options.mc.requested.contains("MBXGPURealSpaceCellList"))
+    system.mbx.acceleration.gpuRealSpaceCellList = true;
+  if ((accel.gpuIncrementalCellList || (system.framework && accel.gpuWaterPairTensorReuse)) &&
+      (!frameworkWaterRestart || !system.mbx.useGPUPME || !system.mbx.mutualInduction || accel.genericElectrostatics ||
+       accel.mixedMolecularPCG || !system.mbx.cacheFrameworkField.value_or(false) ||
+       (accel.gpuIncrementalCellList && !accel.gpuRealSpaceCellList)))
+    throw std::invalid_argument("Periodic water caches require dedicated rigid-framework water CUDA electrostatics");
   if (accel.gpuInductionWarmStart &&
       (!(bulkWaterRestart || frameworkWaterRestart || dedicatedCO2Restart) || !system.mbx.mutualInduction ||
        !system.mbx.useGPUPME || !accel.gpuInductionMolecularPCG))

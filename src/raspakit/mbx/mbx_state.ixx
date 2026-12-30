@@ -298,6 +298,8 @@ export struct MBXMCAcceleration
   bool gpuWaterMixedGuess{};
   bool gpuWaterESPGuess{};
   bool gpuRealSpaceCellList{};
+  // Input-only policy. Rebuild the cell workspace on continuation without changing the archive layout.
+  bool gpuIncrementalCellList{};
   bool gpuOverlapNonElectrostatics{};
   bool overlapPolicySpecified{};
 

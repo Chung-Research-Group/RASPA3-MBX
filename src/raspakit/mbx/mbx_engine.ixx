@@ -184,6 +184,7 @@ export struct MBXEngine
     bool gpuWaterMixedGuess{};
     bool gpuWaterESPGuess{};
     bool gpuRealSpaceCellList{};
+    bool gpuIncrementalCellList{};
     bool gpuOverlapNonElectrostatics{};
     bool overlapPolicySpecified{};
     bool gpuInductionBatchedChecks{};
@@ -199,7 +200,7 @@ export struct MBXEngine
     /// Permanent guest and host energy of the block reference, in kcal/mol. Its MBX electrostatics is skipped.
     std::optional<double> guestEwaldPermanent{};
     FieldSplit* fieldSplit{};  ///< Caller-owned output for this scalar evaluation only.
-    using LocalEnergyModes = std::array<bool, 77>;
+    using LocalEnergyModes = std::array<bool, 78>;
     LocalEnergyModes localEnergyModes(bool localWater) const
     {
       return std::array{localWater,
@@ -268,6 +269,7 @@ export struct MBXEngine
                         gpuWaterMixedGuess,
                         gpuWaterESPGuess,
                         gpuRealSpaceCellList,
+                        gpuIncrementalCellList,
                         gpuOverlapNonElectrostatics,
                         overlapPolicySpecified,
                         gpuInductionBatchedChecks,
