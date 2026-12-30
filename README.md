@@ -38,6 +38,7 @@
 - **Porous materials & bulk fluids:** Applicable to rigid and flexible nanoporous frameworks (orthorhombic, monoclinic, hexagonal, and triclinic cells) as well as bulk molecular phases.
 - **Accelerated Monte Carlo sampling:** Two-stage delayed acceptance, nested polarization blocks, 3D energy-biased insertions (`UseEnergyBias`), and hybrid Monte Carlo (`HybridMC`).
 - **CPU & CUDA GPU execution:** Automatic execution planning (`MBXAcceleration: "Auto"` / `"AutoTune"`) with optional CUDA GPU-PME and ESP electrostatics (`sm_80`, `sm_89`, `sm_90`).
+- **Free energies of flexible frameworks:** Frenkel-Ladd switching to an Einstein crystal (`"SimulationType": "FrenkelLadd"`), from a CIF file with UFF4MOF, on CPU threads or a CUDA GPU.
 
 ## Building
 
@@ -95,6 +96,7 @@ RASPA3_EXECUTABLE="$PWD/build-mbx-app/app/raspa3" examples/raspa3_mbx/6_gcmc_co2
 - [Binary ParallelTMMC on Linux and the two-tracer regression](docs/joint-parallel-tmmc.md)
 - [Nested MC blocks and local caching](docs/mbx-cbmc-block.md)
 - [Supported MBX models](docs/mbx-models.md)
+- [Frenkel-Ladd free energy of a flexible framework](docs/frenkel-ladd.md)
 - [RASPA3 manual](https://iraspa.github.io/RASPA3/)
 
 ## Authors
