@@ -5,6 +5,7 @@ import std;
 import double3;
 import double3x3;
 import frenkel_ladd_analysis;
+import frenkel_ladd_cif;
 import frenkel_ladd_cuda;
 import frenkel_ladd_driver;
 import frenkel_ladd_forcefield;
@@ -1846,5 +1847,416 @@ TEST(FrenkelLadd, workflow_gpu_resident_fire_lbfgs_nph_msd_and_full_pipeline)
     EXPECT_FALSE(drv.resultJson["validated_F"].get<bool>());
 
     std::filesystem::remove_all(tmpPipeDir);
+  }
+}
+
+TEST(FrenkelLadd, cif_uff4mof_default_r2p_oracle_symmetry_and_full_pipeline)
+{
+  using namespace FrenkelLadd;
+
+  constexpr double kRadToDeg = 180.0 / std::numbers::pi;
+  auto cellToCifLengthsAngles = [&](const FLCell& c) -> std::array<double, 6>
+  {
+    const double a = c.lx;
+    const double b = std::sqrt(c.xy * c.xy + c.ly * c.ly);
+    const double cLen = std::sqrt(c.xz * c.xz + c.yz * c.yz + c.lz * c.lz);
+    const double cosGamma = std::clamp(c.xy / b, -1.0, 1.0);
+    const double cosBeta = std::clamp(c.xz / cLen, -1.0, 1.0);
+    const double cosAlpha = std::clamp((c.xy * c.xz + c.ly * c.yz) / (b * cLen), -1.0, 1.0);
+    return {
+        a, b, cLen, std::acos(cosAlpha) * kRadToDeg, std::acos(cosBeta) * kRadToDeg, std::acos(cosGamma) * kRadToDeg};
+  };
+
+  // 1. Coordinate-only TiCo2_3c-1_sit (960 atoms) CIF + default UFF4MOF + dry_fit.json exact oracle check
+  if (const auto rootOpt = findReferenceArchiveRoot(); rootOpt.has_value())
+  {
+    const std::filesystem::path root = *rootOpt;
+    const FLLammpsDataFile refData = readLammpsDataFile(root / "case" / "static" / "start.data");
+    const FLForceFieldParameters refFF = readLammpsForceFieldFiles(
+        root / "case" / "static" / "forcefield.styles.in", root / "case" / "static" / "forcefield.coefficients.in");
+    FLForceFieldEvaluator refEval(refData, refFF, 0.0, 4uz);
+    const FLState refState = FLForceFieldEvaluator::makeInitialState(refData, refFF);
+    const FLEvaluationResult refRes = refEval.evaluate(refState);
+
+    // Build a pure coordinate-only crystallographic CIF (zero _geom_bond_* and zero _atom_site_description labels!)
+    const auto [aLen, bLen, cLen, alphaDeg, betaDeg, gammaDeg] = cellToCifLengthsAngles(refData.cell);
+    auto elementForMass = [](double massU) -> std::string_view
+    {
+      if (std::abs(massU - 1.00794) < 1.0e-2) return "H";
+      if (std::abs(massU - 12.0107) < 1.0e-2) return "C";
+      if (std::abs(massU - 15.9994) < 1.0e-2) return "O";
+      if (std::abs(massU - 47.867) < 1.0e-2) return "Ti";
+      if (std::abs(massU - 58.933195) < 1.0e-2) return "Co";
+      return "C";
+    };
+
+    std::vector<FLAtomRecord> sortedAtoms = refData.atoms;
+    std::ranges::sort(sortedAtoms, [](const FLAtomRecord& x, const FLAtomRecord& y) { return x.id < y.id; });
+
+    std::ostringstream cifOut;
+    std::print(cifOut, "data_TiCo2_3c_1_sit\n");
+    std::print(cifOut, "_cell_length_a {:.17g}\n_cell_length_b {:.17g}\n_cell_length_c {:.17g}\n", aLen, bLen, cLen);
+    std::print(cifOut, "_cell_angle_alpha {:.17g}\n_cell_angle_beta {:.17g}\n_cell_angle_gamma {:.17g}\n", alphaDeg,
+               betaDeg, gammaDeg);
+    std::print(cifOut, "_symmetry_space_group_name_H-M 'P 1'\n");
+    std::print(cifOut,
+               "loop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_"
+               "fract_z\n");
+    for (const FLAtomRecord& atom : sortedAtoms)
+    {
+      const std::string_view el = elementForMass(refData.masses.at(atom.type));
+      const double3 ru = refData.cell.unwrapPosition(atom.position, atom.image);
+      const double3 s = refData.cell.toFractional(ru);
+      std::print(cifOut, "{}{} {} {:.17g} {:.17g} {:.17g}\n", el, atom.id, el, s.x - std::floor(s.x),
+                 s.y - std::floor(s.y), s.z - std::floor(s.z));
+    }
+
+    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "raspa3_fl_cif_oracle_ut";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir);
+    const std::filesystem::path cifPath = tmpDir / "TiCo2_3c-1_sit.cif";
+    {
+      std::ofstream out(cifPath);
+      out << cifOut.str();
+    }
+
+    FLCifBuildOptions buildOpts{};
+    buildOpts.forceFieldName = "UFF4MOF";
+    {
+      std::ifstream fitIn(root / "case" / "dry_fit.json");
+      buildOpts.overrides = nlohmann::json::parse(fitIn);
+    }
+    const FLCifBuildResult cifBuilt = buildFrameworkFromCIF(cifPath, buildOpts);
+
+    ASSERT_EQ(cifBuilt.data.atoms.size(), 960uz);
+    EXPECT_EQ(cifBuilt.data.atomTypes, 6uz);
+    EXPECT_EQ(cifBuilt.data.bonds.size(), 1224uz);
+    EXPECT_EQ(cifBuilt.data.angles.size(), 2376uz);
+    EXPECT_EQ(cifBuilt.data.dihedrals.size(), 2304uz);
+    EXPECT_EQ(cifBuilt.data.impropers.size(), 1296uz);
+
+    FLForceFieldEvaluator cifEval(cifBuilt.data, cifBuilt.ffParams, 0.0, 4uz);
+    const FLState cifState = FLForceFieldEvaluator::makeInitialState(cifBuilt.data, cifBuilt.ffParams);
+    const FLEvaluationResult cifRes = cifEval.evaluate(cifState);
+
+    EXPECT_NEAR(cifRes.energy.ebond, refRes.energy.ebond, 1.0e-8);
+    EXPECT_NEAR(cifRes.energy.eangle, refRes.energy.eangle, 1.0e-8);
+    EXPECT_NEAR(cifRes.energy.edihed, refRes.energy.edihed, 1.0e-9);
+    EXPECT_NEAR(cifRes.energy.eimp, refRes.energy.eimp, 1.0e-9);
+    EXPECT_NEAR(cifRes.energy.evdwl, refRes.energy.evdwl, 1.0e-9);
+    EXPECT_NEAR(cifRes.energy.pe, refRes.energy.pe, 1.0e-8);
+    for (std::size_t k = 0; k < 6; ++k)
+    {
+      EXPECT_NEAR(cifRes.pressureAtm[k], refRes.pressureAtm[k], 1.0e-6);
+    }
+    double maxForceDiff = 0.0;
+    for (std::size_t id = 1; id <= 960; ++id)
+    {
+      const double3 df =
+          cifRes.forcesBySlot[cifState.slotForAtomId(id)] - refRes.forcesBySlot[refState.slotForAtomId(id)];
+      maxForceDiff = std::max({maxForceDiff, std::abs(df.x), std::abs(df.y), std::abs(df.z)});
+    }
+    EXPECT_LT(maxForceDiff, 1.0e-8);
+
+    // Verify FrenkelLaddDriver SinglePoint accepting DataFile=".cif" + FitFile directly on GPU (when available) or CPU
+    const nlohmann::json drvCfg = {{"Mode", "SinglePoint"},
+                                   {"DataFile", cifPath.string()},
+                                   {"ForceField", "UFF4MOF"},
+                                   {"FitFile", (root / "case" / "dry_fit.json").string()},
+                                   {"Device", isCudaGpuAvailable() ? "GPU" : "CPU"},
+                                   {"Threads", 4}};
+    FrenkelLaddDriver drv(FrenkelLaddDriver::parseSettingsJson(drvCfg, tmpDir));
+    drv.run();
+    EXPECT_NEAR(drv.resultJson["energy_kcal_mol"]["pe"].get<double>(), refRes.energy.pe, 1.0e-8);
+    EXPECT_EQ(drv.resultJson["cif_topology"]["force_field"].get<std::string>(), "UFF4MOF");
+    EXPECT_TRUE(drv.resultJson["cif_topology"]["r2p_fit_applied"].get<bool>());
+
+    std::filesystem::remove_all(tmpDir);
+  }
+
+  // 2. Space-group symmetry expansion (F m -3 m, 192 ops -> 424 atoms) + pure default UFF4MOF on IRMOF-1.cif
+  const std::filesystem::path repoRoot = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+  const std::filesystem::path irmofCif =
+      repoRoot / "examples" / "non_basic" / "11_flexible_irmof_1_variable_cell_minimization" / "IRMOF-1.cif";
+  ASSERT_TRUE(std::filesystem::exists(irmofCif));
+
+  const FLCifBuildResult irmofBuilt = buildFrameworkFromCIF(irmofCif);
+  EXPECT_TRUE(irmofBuilt.summaryJson.at("symmetry_expanded").get<bool>());
+  ASSERT_EQ(irmofBuilt.data.atoms.size(), 424uz);
+  // 5 unique UFF4MOF types in IRMOF-1: C_R (192), H_ (96), O_2 (96), O_3_f (8), Zn3f2 (32)
+  EXPECT_EQ(irmofBuilt.data.atomTypes, 5uz);
+  EXPECT_EQ(std::ranges::count(irmofBuilt.siteTypeNames, "Zn3f2"), 32);
+  EXPECT_EQ(std::ranges::count(irmofBuilt.siteTypeNames, "O_3_f"), 8);
+  EXPECT_EQ(std::ranges::count(irmofBuilt.siteTypeNames, "O_2"), 96);
+  EXPECT_EQ(std::ranges::count(irmofBuilt.siteTypeNames, "C_R"), 192);
+  EXPECT_EQ(std::ranges::count(irmofBuilt.siteTypeNames, "H_"), 96);
+
+  FLForceFieldEvaluator irmofCpu(irmofBuilt.data, irmofBuilt.ffParams, 1.5, 4uz);
+  const FLState irmofState = FLForceFieldEvaluator::makeInitialState(irmofBuilt.data, irmofBuilt.ffParams);
+  const FLEvaluationResult irmofCpuRes = irmofCpu.evaluate(irmofState);
+  EXPECT_TRUE(std::isfinite(irmofCpuRes.energy.pe));
+  EXPECT_GT(irmofBuilt.data.bonds.size(), 400uz);
+  EXPECT_GT(irmofBuilt.data.angles.size(), 800uz);
+  EXPECT_GT(irmofBuilt.data.dihedrals.size(), 500uz);
+  EXPECT_GT(irmofBuilt.data.impropers.size(), 500uz);
+
+  if (isCudaGpuAvailable())
+  {
+    FLForceFieldEvaluator irmofGpu(irmofBuilt.data, irmofBuilt.ffParams, 1.5, 1uz);
+    attachCudaForceFieldBackend(irmofGpu);
+    const FLEvaluationResult irmofGpuRes = irmofGpu.evaluate(irmofState);
+    EXPECT_NEAR(irmofGpuRes.energy.pe, irmofCpuRes.energy.pe, 1.0e-10);
+  }
+
+  // Run end-to-end FullPipeline directly from IRMOF-1.cif with pure default UFF4MOF (short smoke schedule)
+  {
+    const std::filesystem::path tmpPipe = std::filesystem::temp_directory_path() / "raspa3_fl_irmof1_cif_pipeline_ut";
+    std::filesystem::remove_all(tmpPipe);
+    const nlohmann::json pipeCfg = {{"Mode", "FullPipeline"},
+                                    {"CIFFile", irmofCif.string()},
+                                    {"OutputDirectory", tmpPipe.string()},
+                                    {"RunZeroKelvinRelaxation", false},
+                                    {"RunExplicitReplication", false},
+                                    {"RunPostSwitchQuench", true},
+                                    {"Device", isCudaGpuAvailable() ? "GPU" : "CPU"},
+                                    {"Threads", 4},
+                                    {"Thermostat", "ProjectedLangevin"},
+                                    {"Optimizer", "FIRE"},
+                                    {"Temperature", 300.0},
+                                    {"TimeStepFs", 1.0},
+                                    {"NPTDurationPsEach", 0.02},
+                                    {"MSDDurationPsEach", 0.02},
+                                    {"EndpointEquilibrationPs", 0.01},
+                                    {"SwitchDurationPsEach", 0.02},
+                                    {"Seed", 20261230}};
+    FrenkelLaddDriver pipeDrv(FrenkelLaddDriver::parseSettingsJson(pipeCfg, tmpPipe));
+    pipeDrv.run();
+
+    EXPECT_TRUE(std::filesystem::exists(tmpPipe / "static" / "start.from_cif.data"));
+    EXPECT_TRUE(std::filesystem::exists(tmpPipe / "static" / "forcefield.styles.in"));
+    EXPECT_TRUE(std::filesystem::exists(tmpPipe / "static" / "forcefield.coefficients.in"));
+    EXPECT_TRUE(std::filesystem::exists(tmpPipe / "static" / "cif_topology.json"));
+    EXPECT_TRUE(std::filesystem::exists(tmpPipe / "pair1" / "numerical.json"));
+    EXPECT_TRUE(std::isfinite(pipeDrv.resultJson.at("F_COM_corrected_kJ_mol_atom").get<double>()));
+    EXPECT_TRUE(pipeDrv.resultJson.at("pipeline").at("geometry").at("basin_preserved").get<bool>());
+    EXPECT_FALSE(pipeDrv.resultJson.at("validated_F").get<bool>());
+
+    std::filesystem::remove_all(tmpPipe);
+  }
+}
+
+TEST(FrenkelLadd, extensible_uff4mof_overrides_and_functional_forms_cpu_gpu)
+{
+  using namespace FrenkelLadd;
+
+  // Perturbed planar sp2 C2H4-like dimer + neighbor inside a triclinic periodic cell so bonds, angles, dihedrals,
+  // 3-axis impropers, and nonbonded Lorentz-Berthelot + cross-pair LJ terms are all non-zero and well away from
+  // symmetry extrema.
+  const std::string cifText = R"CIF(
+data_custom_ff_test
+_cell_length_a 16.0
+_cell_length_b 15.5
+_cell_length_c 16.2
+_cell_angle_alpha 86.0
+_cell_angle_beta  88.0
+_cell_angle_gamma 84.0
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_Cartn_x
+_atom_site_Cartn_y
+_atom_site_Cartn_z
+C1  C  5.02  5.05  5.12
+C2  C  6.39  5.11  4.94
+O1  O  4.33  6.16  5.29
+H1  H  4.48  4.11  5.22
+O2  O  7.09  6.18  4.72
+H2  H  6.95  4.16  5.03
+H3  H  3.41  6.01  5.58
+H4  H  8.03  6.02  4.96
+)CIF";
+
+  FLCifBuildOptions opts{};
+  opts.forceFieldName = "UFF4MOF";
+  opts.overrides = {
+      {"cutoff_A", 7.0},
+      {"mixing_rule", "lorentz_berthelot"},
+      {"shift_potential", true},
+      {"atom_types",
+       {{"C_custom", {{"inherit", "C_2"}, {"D1", 0.125}, {"x1", 3.92}}},
+        {"O_custom", {{"inherit", "O_3"}, {"D1", 0.072}, {"x1", 3.48}}}}},
+      {"atom_type_overrides", {{"C1", "C_custom"}, {"C2", "C_custom"}, {"O1", "O_custom"}, {"O2", "O_custom"}}},
+      {"pair_overrides", {{{"types", {"C_custom", "H_"}}, {"epsilon", 0.088}, {"sigma", 3.12}}}},
+      {"bond_overrides",
+       {{{"types", {"C_custom", "C_custom"}}, {"style", "morse"}, {"d0", 115.0}, {"alpha", 2.05}, {"r0", 1.34}},
+        {{"types", {"C_custom", "O_custom"}},
+         {"style", "quartic"},
+         {"r0", 1.36},
+         {"k2", 340.0},
+         {"k3", -420.0},
+         {"k4", 510.0}},
+        {{"types", {"O_custom", "H_"}}, {"style", "morse"}, {"d0", 104.0}, {"alpha", 2.18}, {"r0", 0.97}}}},
+      {"angle_overrides",
+       {{{"types", {"O_custom", "C_custom", "C_custom"}}, {"style", "harmonic"}, {"k", 85.0}, {"theta0_deg", 121.5}},
+        {{"types", {"H_", "C_custom", "C_custom"}}, {"style", "cosine_squared"}, {"k", 72.0}, {"theta0_deg", 118.5}},
+        {{"types", {"C_custom", "O_custom", "H_"}}, {"style", "harmonic"}, {"k", 62.0}, {"theta0_deg", 108.5}}}},
+      {"dihedral_overrides",
+       {{{"types", {"*", "C_custom", "C_custom", "*"}},
+         {"style", "opls"},
+         {"k1", 1.8},
+         {"k2", 6.4},
+         {"k3", 0.9},
+         {"k4", -0.5}},
+        {{"types", {"*", "C_custom", "O_custom", "H_"}},
+         {"style", "opls"},
+         {"k1", 0.7},
+         {"k2", 1.5},
+         {"k3", 1.1},
+         {"k4", 0.3}}}},
+      {"improper_overrides",
+       {{{"center_type", "C_custom"}, {"style", "harmonic_angle"}, {"k", 18.0}, {"chi0_deg", 2.5}}}}};
+
+  const FLCifBuildResult built = buildFrameworkFromCIFString(cifText, opts, "custom_ff_test.cif");
+  ASSERT_EQ(built.data.atoms.size(), 8uz);
+  EXPECT_FALSE(built.ffParams.geometricMixing);
+  EXPECT_EQ(built.ffParams.pairCross.size(), 1uz);
+  EXPECT_EQ(built.data.impropers.size(), 6uz);  // two 3-connected C_custom centers * 3 axes
+
+  FLForceFieldEvaluator cpu1(built.data, built.ffParams, 1.4, 1uz);
+  FLForceFieldEvaluator cpu4(built.data, built.ffParams, 1.4, 4uz);
+  const FLState st0 = FLForceFieldEvaluator::makeInitialState(built.data, built.ffParams);
+  const FLEvaluationResult res1 = cpu1.evaluate(st0);
+  const FLEvaluationResult res4 = cpu4.evaluate(st0);
+
+  EXPECT_GT(std::abs(res1.energy.ebond), 1.0e-3);
+  EXPECT_GT(std::abs(res1.energy.eangle), 1.0e-3);
+  EXPECT_GT(std::abs(res1.energy.edihed), 1.0e-3);
+  EXPECT_GT(std::abs(res1.energy.eimp), 1.0e-3);
+  EXPECT_GT(std::abs(res1.energy.evdwl), 1.0e-4);
+  EXPECT_NEAR(res4.energy.pe, res1.energy.pe, 1.0e-12);
+
+  // 1. Central finite-difference verification of all analytical force components across Morse, Quartic, HarmonicTheta,
+  // CosineSquared, OPLS dihedrals, HarmonicAngle impropers, and Lorentz-Berthelot + cross-pair LJ!
+  constexpr double kStepH = 1.0e-6;
+  for (std::size_t slot = 0; slot < st0.atoms.size(); ++slot)
+  {
+    for (int axis = 0; axis < 3; ++axis)
+    {
+      FLState stPlus = st0;
+      FLState stMinus = st0;
+      if (axis == 0)
+      {
+        stPlus.atoms[slot].position.x += kStepH;
+        stMinus.atoms[slot].position.x -= kStepH;
+      }
+      else if (axis == 1)
+      {
+        stPlus.atoms[slot].position.y += kStepH;
+        stMinus.atoms[slot].position.y -= kStepH;
+      }
+      else
+      {
+        stPlus.atoms[slot].position.z += kStepH;
+        stMinus.atoms[slot].position.z -= kStepH;
+      }
+      const double ePlus = cpu1.evaluate(stPlus, false).energy.pe;
+      const double eMinus = cpu1.evaluate(stMinus, false).energy.pe;
+      const double fdForce = -(ePlus - eMinus) / (2.0 * kStepH);
+      const double anaForce = (axis == 0)   ? res1.forcesBySlot[slot].x
+                              : (axis == 1) ? res1.forcesBySlot[slot].y
+                                            : res1.forcesBySlot[slot].z;
+      EXPECT_NEAR(anaForce, fdForce, 1.0e-7) << "slot=" << slot << " axis=" << axis;
+    }
+  }
+
+  // 2. Round-trip writeLammpsForceFieldFiles -> readLammpsForceFieldFiles equivalence
+  {
+    const std::filesystem::path tmpFFDir = std::filesystem::temp_directory_path() / "raspa3_fl_ext_ff_io_ut";
+    std::filesystem::remove_all(tmpFFDir);
+    std::filesystem::create_directories(tmpFFDir);
+    const std::filesystem::path sPath = tmpFFDir / "forcefield.styles.in";
+    const std::filesystem::path cPath = tmpFFDir / "forcefield.coefficients.in";
+    writeLammpsForceFieldFiles(sPath, cPath, built.ffParams);
+    const FLForceFieldParameters rereadFF = readLammpsForceFieldFiles(sPath, cPath);
+    FLForceFieldEvaluator rereadEval(built.data, rereadFF, 1.4, 1uz);
+    const FLEvaluationResult rereadRes = rereadEval.evaluate(st0);
+    EXPECT_NEAR(rereadRes.energy.pe, res1.energy.pe, 1.0e-11);
+    for (std::size_t s = 0; s < st0.atoms.size(); ++s)
+    {
+      EXPECT_NEAR((rereadRes.forcesBySlot[s] - res1.forcesBySlot[s]).length(), 0.0, 1.0e-11);
+    }
+    std::filesystem::remove_all(tmpFFDir);
+  }
+
+  // 3. CPU vs RTX 4090 CUDA GPU parity for all new functional forms (single-point + resident NVE MD)
+  if (isCudaGpuAvailable())
+  {
+    FLForceFieldEvaluator gpuEval(built.data, built.ffParams, 1.4, 1uz);
+    attachCudaForceFieldBackend(gpuEval);
+    const FLEvaluationResult gpuRes = gpuEval.evaluate(st0);
+
+    EXPECT_NEAR(gpuRes.energy.ebond, res1.energy.ebond, 1.0e-11);
+    EXPECT_NEAR(gpuRes.energy.eangle, res1.energy.eangle, 1.0e-11);
+    EXPECT_NEAR(gpuRes.energy.edihed, res1.energy.edihed, 1.0e-11);
+    EXPECT_NEAR(gpuRes.energy.eimp, res1.energy.eimp, 1.0e-11);
+    EXPECT_NEAR(gpuRes.energy.evdwl, res1.energy.evdwl, 1.0e-11);
+    EXPECT_NEAR(gpuRes.energy.pe, res1.energy.pe, 1.0e-11);
+    for (std::size_t k = 0; k < 6; ++k)
+    {
+      EXPECT_NEAR(gpuRes.pressureAtm[k], res1.pressureAtm[k], 1.0e-8);
+    }
+    for (std::size_t s = 0; s < st0.atoms.size(); ++s)
+    {
+      EXPECT_NEAR((gpuRes.forcesBySlot[s] - res1.forcesBySlot[s]).length(), 0.0, 1.0e-11);
+    }
+
+    FLState stNveCpu = st0;
+    FLState stNveGpu = st0;
+    const FLPureNVEBenchmarkResult nveCpu = runPureNVEFixedCell(stNveCpu, cpu1, 50uz, 250.0, 0.5, 424242ull);
+    const FLPureNVEBenchmarkResult nveGpu = runPureNVEFixedCell(stNveGpu, gpuEval, 50uz, 250.0, 0.5, 424242ull);
+    EXPECT_NEAR(nveGpu.finalPEKcalMol, nveCpu.finalPEKcalMol, 1.0e-10);
+    EXPECT_NEAR(nveGpu.finalKEKcalMol, nveCpu.finalKEKcalMol, 1.0e-10);
+  }
+
+  // 4. Multi-block CIF (leading data_global metadata loop) + explicit _geom_bond_* & _atom_site_description CIF path
+  {
+    const std::string prebondedMultiBlockCif = R"CIF(
+data_global
+loop_
+_audit_author_name
+'Author A'
+'Author B'
+
+data_prebonded_dimer
+_cell_length_a 15.0
+_cell_length_b 15.0
+_cell_length_c 15.0
+_cell_angle_alpha 90.0
+_cell_angle_beta  90.0
+_cell_angle_gamma 90.0
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_description
+_atom_site_Cartn_x
+_atom_site_Cartn_y
+_atom_site_Cartn_z
+C1  C  C_R  5.00  5.00  5.00
+C2  C  C_R  6.40  5.00  5.00
+loop_
+_geom_bond_atom_site_label_1
+_geom_bond_atom_site_label_2
+_ccdc_geom_bond_type
+C1  C2  A
+)CIF";
+    const FLCifBuildResult preBuilt = buildFrameworkFromCIFString(prebondedMultiBlockCif, {}, "multi_prebonded.cif");
+    EXPECT_EQ(preBuilt.summaryJson.at("data_block").get<std::string>(), "prebonded_dimer");
+    EXPECT_EQ(preBuilt.summaryJson.at("bond_perception").get<std::string>(), "cif_geom_bond_loop");
+    ASSERT_EQ(preBuilt.data.atoms.size(), 2uz);
+    ASSERT_EQ(preBuilt.data.bonds.size(), 1uz);
+    EXPECT_EQ(preBuilt.siteTypeNames[0], "C_R");
+    EXPECT_NEAR(preBuilt.ffParams.bonds.at(1uz).r0A, 1.3792564054008, 1.0e-9);
   }
 }

@@ -5,6 +5,7 @@ export module frenkel_ladd_driver;
 import std;
 
 import frenkel_ladd_analysis;
+import frenkel_ladd_cif;
 import frenkel_ladd_forcefield;
 import frenkel_ladd_md;
 import frenkel_ladd_preparation;

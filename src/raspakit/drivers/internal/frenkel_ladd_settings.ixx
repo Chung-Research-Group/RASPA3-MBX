@@ -18,10 +18,17 @@ export struct FrenkelLaddDriverSettings
 
   Mode mode{Mode::Disabled};
   std::filesystem::path pairDirectory{};
+  std::filesystem::path cifFile{};
   std::filesystem::path dataFile{};
   std::filesystem::path dumpFile{};
   std::filesystem::path stylesFile{};
   std::filesystem::path coefficientsFile{};
+  std::filesystem::path forceFieldOverrideFile{};
+  std::string forceFieldName{"UFF4MOF"};
+  std::string forceFieldOverridesJson{};
+  std::optional<double> cutoffOverrideA{};
+  std::optional<bool> geometricMixingOverride{};
+  std::optional<bool> shiftPotentialOverride{};
   std::filesystem::path referencePairDirectory{};
   std::filesystem::path outputDirectory{"frenkel_ladd_output"};
 

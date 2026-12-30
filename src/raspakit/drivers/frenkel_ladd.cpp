@@ -6,6 +6,7 @@ import std;
 
 import finite_value;
 import frenkel_ladd_analysis;
+import frenkel_ladd_cif;
 import frenkel_ladd_cuda;
 import frenkel_ladd_forcefield;
 import frenkel_ladd_md;
@@ -22,6 +23,67 @@ std::filesystem::path resolveRelativePath(const std::filesystem::path& baseDir, 
   const std::filesystem::path p(raw);
   if (p.is_absolute() || baseDir.empty()) return p;
   return (baseDir / p).lexically_normal();
+}
+
+bool hasCifExtension(const std::filesystem::path& p)
+{
+  if (p.empty()) return false;
+  std::string ext = p.extension().string();
+  for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return ext == ".cif";
+}
+
+FrenkelLadd::FLCifBuildResult loadCifWithDriverSettings(const std::filesystem::path& cifPath,
+                                                        const FrenkelLaddDriverSettings& settings)
+{
+  FrenkelLadd::FLCifBuildOptions opts{};
+  opts.forceFieldName = settings.forceFieldName;
+  if (settings.cutoffOverrideA.has_value()) opts.cutoffA = *settings.cutoffOverrideA;
+  if (settings.geometricMixingOverride.has_value()) opts.geometricMixing = *settings.geometricMixingOverride;
+  if (settings.shiftPotentialOverride.has_value()) opts.shiftPotential = *settings.shiftPotentialOverride;
+
+  nlohmann::json mergedOverrides = nlohmann::json::object();
+  if (!settings.forceFieldOverrideFile.empty())
+  {
+    std::ifstream in(settings.forceFieldOverrideFile);
+    if (!in)
+    {
+      throw std::runtime_error(std::format("[FrenkelLadd]: cannot open ForceFieldFile/FitFile '{}'",
+                                           settings.forceFieldOverrideFile.string()));
+    }
+    mergedOverrides = nlohmann::json::parse(in);
+    if (!mergedOverrides.is_object())
+    {
+      throw std::invalid_argument("[FrenkelLadd]: ForceFieldFile/FitFile must contain a JSON object");
+    }
+  }
+  if (!settings.forceFieldOverridesJson.empty())
+  {
+    const nlohmann::json inlineOv = nlohmann::json::parse(settings.forceFieldOverridesJson);
+    if (!inlineOv.is_object())
+    {
+      throw std::invalid_argument("[FrenkelLadd]: 'ForceFieldOverrides' must be a JSON object");
+    }
+    for (const auto& [k, v] : inlineOv.items())
+    {
+      mergedOverrides[k] = v;
+    }
+  }
+  // Top-level simulation.json Cutoff / MixingRule / ShiftPotential override any defaults inside FitFile/ForceFieldFile.
+  if (settings.cutoffOverrideA.has_value())
+  {
+    mergedOverrides["cutoff_A"] = *settings.cutoffOverrideA;
+  }
+  if (settings.geometricMixingOverride.has_value())
+  {
+    mergedOverrides["mixing_rule"] = *settings.geometricMixingOverride ? "geometric" : "lorentz_berthelot";
+  }
+  if (settings.shiftPotentialOverride.has_value())
+  {
+    mergedOverrides["shift_potential"] = *settings.shiftPotentialOverride;
+  }
+  opts.overrides = std::move(mergedOverrides);
+  return FrenkelLadd::buildFrameworkFromCIF(cifPath, opts);
 }
 
 std::size_t stepsFromPs(double durationPs, double dtFs, std::string_view label)
@@ -93,9 +155,25 @@ FrenkelLaddDriverSettings FrenkelLaddDriver::parseSettingsJson(const nlohmann::j
   {
     cfg.pairDirectory = resolveRelativePath(baseDirectory, flBlock.at("PairDirectory").get<std::string>());
   }
+  if (flBlock.contains("CIFFile"))
+  {
+    cfg.cifFile = resolveRelativePath(baseDirectory, flBlock.at("CIFFile").get<std::string>());
+  }
+  else if (flBlock.contains("FrameworkFile"))
+  {
+    cfg.cifFile = resolveRelativePath(baseDirectory, flBlock.at("FrameworkFile").get<std::string>());
+  }
   if (flBlock.contains("DataFile"))
   {
-    cfg.dataFile = resolveRelativePath(baseDirectory, flBlock.at("DataFile").get<std::string>());
+    const std::filesystem::path p = resolveRelativePath(baseDirectory, flBlock.at("DataFile").get<std::string>());
+    if (hasCifExtension(p) && cfg.cifFile.empty())
+    {
+      cfg.cifFile = p;
+    }
+    else
+    {
+      cfg.dataFile = p;
+    }
   }
   if (flBlock.contains("DumpFile"))
   {
@@ -108,6 +186,61 @@ FrenkelLaddDriverSettings FrenkelLaddDriver::parseSettingsJson(const nlohmann::j
   if (flBlock.contains("CoefficientsFile"))
   {
     cfg.coefficientsFile = resolveRelativePath(baseDirectory, flBlock.at("CoefficientsFile").get<std::string>());
+  }
+  if (flBlock.contains("ForceField"))
+  {
+    cfg.forceFieldName = flBlock.at("ForceField").get<std::string>();
+  }
+  if (flBlock.contains("FitFile"))
+  {
+    cfg.forceFieldOverrideFile = resolveRelativePath(baseDirectory, flBlock.at("FitFile").get<std::string>());
+  }
+  else if (flBlock.contains("ForceFieldFile"))
+  {
+    cfg.forceFieldOverrideFile = resolveRelativePath(baseDirectory, flBlock.at("ForceFieldFile").get<std::string>());
+  }
+  else if (flBlock.contains("ForceFieldOverridesFile"))
+  {
+    cfg.forceFieldOverrideFile =
+        resolveRelativePath(baseDirectory, flBlock.at("ForceFieldOverridesFile").get<std::string>());
+  }
+  if (flBlock.contains("ForceFieldOverrides"))
+  {
+    if (!flBlock.at("ForceFieldOverrides").is_object())
+    {
+      throw std::invalid_argument("[FrenkelLadd]: 'ForceFieldOverrides' must be a JSON object");
+    }
+    cfg.forceFieldOverridesJson = flBlock.at("ForceFieldOverrides").dump();
+  }
+  if (flBlock.contains("Cutoff"))
+  {
+    cfg.cutoffOverrideA = flBlock.at("Cutoff").get<double>();
+  }
+  else if (flBlock.contains("CutoffA"))
+  {
+    cfg.cutoffOverrideA = flBlock.at("CutoffA").get<double>();
+  }
+  if (flBlock.contains("MixingRule"))
+  {
+    const std::string mixStr = flBlock.at("MixingRule").get<std::string>();
+    if (caseInSensStringCompare(mixStr, "geometric"))
+    {
+      cfg.geometricMixingOverride = true;
+    }
+    else if (caseInSensStringCompare(mixStr, "arithmetic") || caseInSensStringCompare(mixStr, "lorentz_berthelot") ||
+             caseInSensStringCompare(mixStr, "lorentz-berthelot"))
+    {
+      cfg.geometricMixingOverride = false;
+    }
+    else
+    {
+      throw std::invalid_argument(
+          std::format("[FrenkelLadd]: unknown MixingRule '{}' (expected geometric or lorentz_berthelot)", mixStr));
+    }
+  }
+  if (flBlock.contains("ShiftPotential"))
+  {
+    cfg.shiftPotentialOverride = flBlock.at("ShiftPotential").get<bool>();
   }
   if (flBlock.contains("ReferencePairDirectory"))
   {
@@ -257,15 +390,44 @@ void FrenkelLaddDriver::run()
 
     case FrenkelLaddDriverSettings::Mode::SinglePoint:
     {
-      if (this->settings.dataFile.empty() || this->settings.stylesFile.empty() ||
-          this->settings.coefficientsFile.empty())
+      FLLammpsDataFile data{};
+      FLForceFieldParameters ff{};
+      nlohmann::json sourceSha{};
+      std::optional<nlohmann::json> cifSummary{};
+
+      if (!this->settings.cifFile.empty())
       {
-        throw std::invalid_argument(
-            "[FrenkelLadd]: SinglePoint mode requires 'DataFile', 'StylesFile', and 'CoefficientsFile'");
+        FLCifBuildResult cifBuilt = loadCifWithDriverSettings(this->settings.cifFile, this->settings);
+        data = std::move(cifBuilt.data);
+        ff = std::move(cifBuilt.ffParams);
+        cifSummary = std::move(cifBuilt.summaryJson);
+        sourceSha["cif"] = sha256HexFile(this->settings.cifFile);
+        if (!this->settings.forceFieldOverrideFile.empty())
+        {
+          sourceSha["forcefield_overrides"] = sha256HexFile(this->settings.forceFieldOverrideFile);
+        }
       }
-      const FLLammpsDataFile data = readLammpsDataFile(this->settings.dataFile);
-      const FLForceFieldParameters ff =
-          readLammpsForceFieldFiles(this->settings.stylesFile, this->settings.coefficientsFile);
+      else
+      {
+        if (this->settings.dataFile.empty() || this->settings.stylesFile.empty() ||
+            this->settings.coefficientsFile.empty())
+        {
+          throw std::invalid_argument(
+              "[FrenkelLadd]: SinglePoint mode requires either 'CIFFile' (with default UFF4MOF) or "
+              "'DataFile'/'StylesFile'/'CoefficientsFile'");
+        }
+        data = readLammpsDataFile(this->settings.dataFile);
+        ff = readLammpsForceFieldFiles(this->settings.stylesFile, this->settings.coefficientsFile);
+        sourceSha = {{"data", sha256HexFile(this->settings.dataFile)},
+                     {"styles", sha256HexFile(this->settings.stylesFile)},
+                     {"coefficients", sha256HexFile(this->settings.coefficientsFile)}};
+      }
+
+      if (!this->settings.dumpFile.empty() && std::filesystem::exists(this->settings.dumpFile))
+      {
+        applyDumpCoordinatesAndImages(data, readLammpsDumpFrame(this->settings.dumpFile));
+      }
+
       FLForceFieldEvaluator evaluator(data, ff, 0.0, this->settings.numThreads);
       if (this->settings.useGPU)
       {
@@ -287,10 +449,11 @@ void FrenkelLaddDriver::run()
                             {"Pxy", eval.pressureAtm[3]},
                             {"Pxz", eval.pressureAtm[4]},
                             {"Pyz", eval.pressureAtm[5]}}},
-                          {"source_sha256",
-                           {{"data", sha256HexFile(this->settings.dataFile)},
-                            {"styles", sha256HexFile(this->settings.stylesFile)},
-                            {"coefficients", sha256HexFile(this->settings.coefficientsFile)}}}};
+                          {"source_sha256", std::move(sourceSha)}};
+      if (cifSummary.has_value())
+      {
+        this->resultJson["cif_topology"] = std::move(*cifSummary);
+      }
       std::cout << this->resultJson.dump(2) << '\n';
       break;
     }
@@ -338,24 +501,58 @@ void FrenkelLaddDriver::run()
 
     case FrenkelLaddDriverSettings::Mode::FullPipeline:
     {
-      if (this->settings.dataFile.empty() || this->settings.stylesFile.empty() ||
-          this->settings.coefficientsFile.empty())
-      {
-        throw std::invalid_argument(
-            "[FrenkelLadd]: FullPipeline mode requires 'DataFile', 'StylesFile', and 'CoefficientsFile'");
-      }
       const auto workflowStart = std::chrono::steady_clock::now();
       std::filesystem::create_directories(this->settings.outputDirectory);
       const std::filesystem::path staticDir = this->settings.outputDirectory / "static";
       const std::filesystem::path pairDir = this->settings.outputDirectory / "pair1";
+      std::filesystem::create_directories(staticDir);
 
-      FLLammpsDataFile currentData = readLammpsDataFile(this->settings.dataFile);
-      const FLForceFieldParameters ff =
-          readLammpsForceFieldFiles(this->settings.stylesFile, this->settings.coefficientsFile);
+      FLLammpsDataFile currentData{};
+      FLForceFieldParameters ff{};
+      nlohmann::json pipelineReport{};
+
+      if (!this->settings.cifFile.empty())
+      {
+        FLCifBuildResult cifBuilt = loadCifWithDriverSettings(this->settings.cifFile, this->settings);
+        currentData = std::move(cifBuilt.data);
+        ff = std::move(cifBuilt.ffParams);
+
+        const std::filesystem::path exportedData = staticDir / "start.from_cif.data";
+        const std::filesystem::path exportedStyles = staticDir / "forcefield.styles.in";
+        const std::filesystem::path exportedCoeffs = staticDir / "forcefield.coefficients.in";
+        writeLammpsDataFile(exportedData, currentData);
+        writeLammpsForceFieldFiles(exportedStyles, exportedCoeffs, ff);
+
+        cifBuilt.summaryJson["cif_sha256"] = sha256HexFile(this->settings.cifFile);
+        if (!this->settings.forceFieldOverrideFile.empty())
+        {
+          cifBuilt.summaryJson["forcefield_overrides_sha256"] = sha256HexFile(this->settings.forceFieldOverrideFile);
+        }
+        cifBuilt.summaryJson["exported_files"] = {{"start_data", exportedData.string()},
+                                                  {"styles", exportedStyles.string()},
+                                                  {"coefficients", exportedCoeffs.string()}};
+        {
+          std::ofstream cifJsonOut(staticDir / "cif_topology.json");
+          cifJsonOut << cifBuilt.summaryJson.dump(2) << '\n';
+        }
+        pipelineReport["cif_input"] = std::move(cifBuilt.summaryJson);
+      }
+      else
+      {
+        if (this->settings.dataFile.empty() || this->settings.stylesFile.empty() ||
+            this->settings.coefficientsFile.empty())
+        {
+          throw std::invalid_argument(
+              "[FrenkelLadd]: FullPipeline mode requires either 'CIFFile' (with default UFF4MOF) or "
+              "'DataFile'/'StylesFile'/'CoefficientsFile'");
+        }
+        currentData = readLammpsDataFile(this->settings.dataFile);
+        ff = readLammpsForceFieldFiles(this->settings.stylesFile, this->settings.coefficientsFile);
+      }
+
       const FLOptimizerKind optKind =
           (this->settings.optimizerKind == 1) ? FLOptimizerKind::LBFGS : FLOptimizerKind::FIRE;
 
-      nlohmann::json pipelineReport{};
       nlohmann::json geometryReport{};
       double zeroKSec = 0.0;
       double repSec = 0.0;
@@ -487,30 +684,45 @@ void FrenkelLaddDriver::run()
 
     case FrenkelLaddDriverSettings::Mode::BenchmarkNVE:
     {
-      std::filesystem::path dataPath = this->settings.dataFile;
-      std::filesystem::path dumpPath = this->settings.dumpFile;
-      std::filesystem::path stylesPath = this->settings.stylesFile;
-      std::filesystem::path coeffsPath = this->settings.coefficientsFile;
-      if (!this->settings.referencePairDirectory.empty())
+      FLLammpsDataFile data{};
+      FLForceFieldParameters ff{};
+      if (!this->settings.cifFile.empty())
       {
-        if (dataPath.empty()) dataPath = this->settings.referencePairDirectory / "switching_reference.data";
-        if (dumpPath.empty()) dumpPath = this->settings.referencePairDirectory / "spring_reference.dump";
-        if (stylesPath.empty()) stylesPath = this->settings.referencePairDirectory / "forcefield.styles.in";
-        if (coeffsPath.empty()) coeffsPath = this->settings.referencePairDirectory / "forcefield.coefficients.in";
+        FLCifBuildResult cifBuilt = loadCifWithDriverSettings(this->settings.cifFile, this->settings);
+        data = std::move(cifBuilt.data);
+        ff = std::move(cifBuilt.ffParams);
+        if (!this->settings.dumpFile.empty() && std::filesystem::exists(this->settings.dumpFile))
+        {
+          applyDumpCoordinatesAndImages(data, readLammpsDumpFrame(this->settings.dumpFile));
+        }
       }
-      if (dataPath.empty() || stylesPath.empty() || coeffsPath.empty())
+      else
       {
-        throw std::invalid_argument(
-            "[FrenkelLadd]: BenchmarkNVE requires either 'ReferencePairDirectory' or 'DataFile'/'StylesFile'/"
-            "'CoefficientsFile'");
-      }
+        std::filesystem::path dataPath = this->settings.dataFile;
+        std::filesystem::path dumpPath = this->settings.dumpFile;
+        std::filesystem::path stylesPath = this->settings.stylesFile;
+        std::filesystem::path coeffsPath = this->settings.coefficientsFile;
+        if (!this->settings.referencePairDirectory.empty())
+        {
+          if (dataPath.empty()) dataPath = this->settings.referencePairDirectory / "switching_reference.data";
+          if (dumpPath.empty()) dumpPath = this->settings.referencePairDirectory / "spring_reference.dump";
+          if (stylesPath.empty()) stylesPath = this->settings.referencePairDirectory / "forcefield.styles.in";
+          if (coeffsPath.empty()) coeffsPath = this->settings.referencePairDirectory / "forcefield.coefficients.in";
+        }
+        if (dataPath.empty() || stylesPath.empty() || coeffsPath.empty())
+        {
+          throw std::invalid_argument(
+              "[FrenkelLadd]: BenchmarkNVE requires 'CIFFile', 'ReferencePairDirectory', or "
+              "'DataFile'/'StylesFile'/'CoefficientsFile'");
+        }
 
-      FLLammpsDataFile data = readLammpsDataFile(dataPath);
-      if (!dumpPath.empty() && std::filesystem::exists(dumpPath))
-      {
-        applyDumpCoordinatesAndImages(data, readLammpsDumpFrame(dumpPath));
+        data = readLammpsDataFile(dataPath);
+        if (!dumpPath.empty() && std::filesystem::exists(dumpPath))
+        {
+          applyDumpCoordinatesAndImages(data, readLammpsDumpFrame(dumpPath));
+        }
+        ff = readLammpsForceFieldFiles(stylesPath, coeffsPath);
       }
-      const FLForceFieldParameters ff = readLammpsForceFieldFiles(stylesPath, coeffsPath);
       FLForceFieldEvaluator evaluator(data, ff, 2.0, this->settings.numThreads);
       if (this->settings.useGPU)
       {

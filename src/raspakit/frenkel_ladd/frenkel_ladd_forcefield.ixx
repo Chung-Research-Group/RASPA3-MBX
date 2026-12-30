@@ -103,16 +103,39 @@ struct FLDumpFrame
   std::vector<double3> forces{};
 };
 
+enum class FLBondStyle : std::uint8_t
+{
+  Harmonic = 0,  // E = K * (r - r0)^2
+  Morse = 1,     // E = D0 * [1 - exp(-alpha * (r - r0))]^2
+  Quartic = 2    // E = K2 * (r - r0)^2 + K3 * (r - r0)^3 + K4 * (r - r0)^4
+};
+
 enum class FLAngleStyle : std::uint8_t
 {
   CosinePeriodic = 0,
-  Fourier = 1
+  Fourier = 1,
+  HarmonicTheta = 2  // E = K * (theta - theta0_rad)^2
+};
+
+enum class FLDihedralStyle : std::uint8_t
+{
+  Harmonic = 0,  // E = K * [1 + d * cos(n * phi)]
+  Opls = 1       // E = 0.5*K1*(1+cos phi) + 0.5*K2*(1-cos 2phi) + 0.5*K3*(1+cos 3phi) + 0.5*K4*(1-cos 4phi)
+};
+
+enum class FLImproperStyle : std::uint8_t
+{
+  Fourier = 0,       // E = K * [C0 + C1 * s + C2 * (2 * s^2 - 1)]
+  HarmonicAngle = 1  // E = K * (asin(c) - chi0_rad)^2
 };
 
 struct FLBondCoeff
 {
-  double kKcalMolA2{};  // E = K * (r - r0)^2 (1/2 already absorbed per LAMMPS harmonic)
+  double kKcalMolA2{};  // Harmonic: K, Morse: D0 [kcal/mol], Quartic: K2 [kcal/(mol*A^2)]
   double r0A{};
+  FLBondStyle style{FLBondStyle::Harmonic};
+  double param3{0.0};  // Morse: alpha [1/A], Quartic: K3 [kcal/(mol*A^3)]
+  double param4{0.0};  // Quartic: K4 [kcal/(mol*A^4)]
 };
 
 struct FLAngleCoeff
@@ -120,27 +143,58 @@ struct FLAngleCoeff
   FLAngleStyle style{FLAngleStyle::CosinePeriodic};
   // CosinePeriodic: E = (2 * c0 / n^2) * [1 - b * (-1)^n * cos(n * theta)]
   // Fourier:        E = k * [c0 + c1 * cos(theta) + c2 * cos(2 * theta)]
+  // HarmonicTheta:  E = k * (theta - theta0_rad)^2  (kOrC = k [kcal/(mol*rad^2)], c0OrB = theta0_rad [rad])
   double kOrC{};
   double c0OrB{};
   double c1{};
   double c2{};
   int periodicityN{1};
+
+  [[nodiscard]] static constexpr FLAngleCoeff makeCosineSquared(double kKcalMol, double cosTheta0) noexcept
+  {
+    return FLAngleCoeff{FLAngleStyle::Fourier, kKcalMol, 0.5 + cosTheta0 * cosTheta0, -2.0 * cosTheta0, 0.5, 1};
+  }
+
+  [[nodiscard]] static constexpr FLAngleCoeff makeHarmonicTheta(double kKcalMolRad2, double theta0Rad) noexcept
+  {
+    return FLAngleCoeff{FLAngleStyle::HarmonicTheta, kKcalMolRad2, theta0Rad, 0.0, 0.0, 1};
+  }
 };
 
 struct FLDihedralCoeff
 {
-  double kKcalMol{};  // E = K * [1 + d * cos(n * phi)]
+  double kKcalMol{};  // Harmonic: K, Opls: K1 [kcal/mol]
   int signD{1};
   int periodicityN{1};
+  FLDihedralStyle style{FLDihedralStyle::Harmonic};
+  double k2KcalMol{0.0};
+  double k3KcalMol{0.0};
+  double k4KcalMol{0.0};
+
+  [[nodiscard]] static constexpr FLDihedralCoeff makeOpls(double k1, double k2, double k3, double k4) noexcept
+  {
+    return FLDihedralCoeff{k1, 1, 1, FLDihedralStyle::Opls, k2, k3, k4};
+  }
 };
 
 struct FLImproperCoeff
 {
-  double kKcalMol{};  // E = K * [C0 + C1 * s + C2 * (2 * s^2 - 1)]
-  double c0{};
+  double kKcalMol{};  // Fourier: K, HarmonicAngle: K [kcal/(mol*rad^2)]
+  double c0{};        // Fourier: C0, HarmonicAngle: chi0_rad [rad]
   double c1{};
   double c2{};
   int allFlag{0};
+  FLImproperStyle style{FLImproperStyle::Fourier};
+
+  [[nodiscard]] static constexpr FLImproperCoeff makeUmbrellaSin(double kKcalMolVal, double s0) noexcept
+  {
+    return FLImproperCoeff{kKcalMolVal, 0.5 + s0 * s0, -2.0 * s0, 0.5, 0, FLImproperStyle::Fourier};
+  }
+
+  [[nodiscard]] static constexpr FLImproperCoeff makeHarmonicAngle(double kKcalMolRad2, double chi0Rad = 0.0) noexcept
+  {
+    return FLImproperCoeff{kKcalMolRad2, chi0Rad, 0.0, 0.0, 0, FLImproperStyle::HarmonicAngle};
+  }
 };
 
 struct FLPairSelfCoeff
@@ -159,6 +213,7 @@ struct FLForceFieldParameters
   std::array<double, 3> specialCoulomb{0.0, 0.0, 1.0};
   std::map<std::size_t, double> masses{};
   std::map<std::size_t, FLPairSelfCoeff> pairSelf{};
+  std::map<std::pair<std::size_t, std::size_t>, FLPairSelfCoeff> pairCross{};
   std::map<std::size_t, FLBondCoeff> bonds{};
   std::map<std::size_t, FLAngleCoeff> angles{};
   std::map<std::size_t, FLDihedralCoeff> dihedrals{};
@@ -168,6 +223,8 @@ struct FLForceFieldParameters
 [[nodiscard]] FLLammpsDataFile readLammpsDataFile(const std::filesystem::path& dataPath);
 [[nodiscard]] FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& stylesPath,
                                                                const std::filesystem::path& coefficientsPath);
+void writeLammpsForceFieldFiles(const std::filesystem::path& stylesPath, const std::filesystem::path& coefficientsPath,
+                                const FLForceFieldParameters& ff);
 [[nodiscard]] FLDumpFrame readLammpsDumpFrame(const std::filesystem::path& dumpPath);
 
 void writeLammpsDataFile(const std::filesystem::path& path, const FLLammpsDataFile& data,

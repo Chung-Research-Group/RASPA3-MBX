@@ -651,7 +651,18 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
                                                  const std::filesystem::path& coefficientsPath)
 {
   FLForceFieldParameters ff{};
+  std::string defaultBondStyle{"harmonic"};
   std::string defaultAngleStyle{};
+  std::string defaultDihedralStyle{"harmonic"};
+  std::string defaultImproperStyle{"fourier"};
+
+  auto isKnownBondStyle = [](std::string_view s)
+  { return s == "harmonic" || s == "morse" || s == "class2" || s == "quartic"; };
+  auto isKnownAngleStyle = [](std::string_view s)
+  { return s == "cosine/periodic" || s == "fourier" || s == "harmonic" || s == "cosine/squared"; };
+  auto isKnownDihedralStyle = [](std::string_view s) { return s == "harmonic" || s == "opls"; };
+  auto isKnownImproperStyle = [](std::string_view s)
+  { return s == "fourier" || s == "oop/harmonic" || s == "umbrella"; };
 
   {
     std::ifstream sfile(stylesPath);
@@ -704,9 +715,33 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
       }
       else if (cmd == "bond_style")
       {
-        if (words.size() != 2 || words[1] != "harmonic")
+        if (words.size() < 2)
         {
-          throw std::invalid_argument(std::format("[FrenkelLadd]: expected 'bond_style harmonic' at {}", ctx));
+          throw std::invalid_argument(std::format("[FrenkelLadd]: invalid bond_style at {}", ctx));
+        }
+        if (words[1] == "none")
+        {
+          defaultBondStyle.clear();
+        }
+        else if (words[1] == "hybrid")
+        {
+          for (std::size_t k = 2; k < words.size(); ++k)
+          {
+            if (!isKnownBondStyle(words[k]))
+            {
+              throw std::invalid_argument(
+                  std::format("[FrenkelLadd]: unsupported hybrid bond style '{}' at {}", words[k], ctx));
+            }
+          }
+          defaultBondStyle.clear();
+        }
+        else if (isKnownBondStyle(words[1]))
+        {
+          defaultBondStyle = words[1];
+        }
+        else
+        {
+          throw std::invalid_argument(std::format("[FrenkelLadd]: unsupported bond_style '{}' at {}", words[1], ctx));
         }
       }
       else if (cmd == "angle_style")
@@ -715,11 +750,15 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
         {
           throw std::invalid_argument(std::format("[FrenkelLadd]: invalid angle_style at {}", ctx));
         }
-        if (words[1] == "hybrid")
+        if (words[1] == "none")
+        {
+          defaultAngleStyle.clear();
+        }
+        else if (words[1] == "hybrid")
         {
           for (std::size_t k = 2; k < words.size(); ++k)
           {
-            if (words[k] != "cosine/periodic" && words[k] != "fourier")
+            if (!isKnownAngleStyle(words[k]))
             {
               throw std::invalid_argument(
                   std::format("[FrenkelLadd]: unsupported hybrid angle style '{}' at {}", words[k], ctx));
@@ -727,7 +766,7 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
           }
           defaultAngleStyle.clear();
         }
-        else if (words[1] == "cosine/periodic" || words[1] == "fourier")
+        else if (isKnownAngleStyle(words[1]))
         {
           defaultAngleStyle = words[1];
         }
@@ -738,16 +777,66 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
       }
       else if (cmd == "dihedral_style")
       {
-        if (words.size() != 2 || words[1] != "harmonic")
+        if (words.size() < 2)
         {
-          throw std::invalid_argument(std::format("[FrenkelLadd]: expected 'dihedral_style harmonic' at {}", ctx));
+          throw std::invalid_argument(std::format("[FrenkelLadd]: invalid dihedral_style at {}", ctx));
+        }
+        if (words[1] == "none")
+        {
+          defaultDihedralStyle.clear();
+        }
+        else if (words[1] == "hybrid")
+        {
+          for (std::size_t k = 2; k < words.size(); ++k)
+          {
+            if (!isKnownDihedralStyle(words[k]))
+            {
+              throw std::invalid_argument(
+                  std::format("[FrenkelLadd]: unsupported hybrid dihedral style '{}' at {}", words[k], ctx));
+            }
+          }
+          defaultDihedralStyle.clear();
+        }
+        else if (isKnownDihedralStyle(words[1]))
+        {
+          defaultDihedralStyle = words[1];
+        }
+        else
+        {
+          throw std::invalid_argument(
+              std::format("[FrenkelLadd]: unsupported dihedral_style '{}' at {}", words[1], ctx));
         }
       }
       else if (cmd == "improper_style")
       {
-        if (words.size() != 2 || words[1] != "fourier")
+        if (words.size() < 2)
         {
-          throw std::invalid_argument(std::format("[FrenkelLadd]: expected 'improper_style fourier' at {}", ctx));
+          throw std::invalid_argument(std::format("[FrenkelLadd]: invalid improper_style at {}", ctx));
+        }
+        if (words[1] == "none")
+        {
+          defaultImproperStyle.clear();
+        }
+        else if (words[1] == "hybrid")
+        {
+          for (std::size_t k = 2; k < words.size(); ++k)
+          {
+            if (!isKnownImproperStyle(words[k]))
+            {
+              throw std::invalid_argument(
+                  std::format("[FrenkelLadd]: unsupported hybrid improper style '{}' at {}", words[k], ctx));
+            }
+          }
+          defaultImproperStyle.clear();
+        }
+        else if (isKnownImproperStyle(words[1]))
+        {
+          defaultImproperStyle = words[1];
+        }
+        else
+        {
+          throw std::invalid_argument(
+              std::format("[FrenkelLadd]: unsupported improper_style '{}' at {}", words[1], ctx));
         }
       }
       else if (cmd == "special_bonds")
@@ -777,11 +866,19 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
         {
           if (words[k] == "mix")
           {
-            if (words[k + 1] != "geometric")
+            if (words[k + 1] == "geometric")
             {
-              throw std::invalid_argument(std::format("[FrenkelLadd]: expected 'mix geometric' at {}", ctx));
+              ff.geometricMixing = true;
             }
-            ff.geometricMixing = true;
+            else if (words[k + 1] == "arithmetic")
+            {
+              ff.geometricMixing = false;
+            }
+            else
+            {
+              throw std::invalid_argument(
+                  std::format("[FrenkelLadd]: expected 'mix geometric' or 'mix arithmetic' at {}", ctx));
+            }
           }
           else if (words[k] == "shift")
           {
@@ -799,6 +896,8 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
       }
     }
   }
+
+  constexpr double kDegToRad = std::numbers::pi / 180.0;
 
   {
     std::ifstream cfile(coefficientsPath);
@@ -830,17 +929,59 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
       }
       else if (cmd == "bond_coeff")
       {
-        if (words.size() != 4) throw std::invalid_argument(std::format("[FrenkelLadd]: invalid bond_coeff at {}", ctx));
+        if (words.size() < 4) throw std::invalid_argument(std::format("[FrenkelLadd]: invalid bond_coeff at {}", ctx));
         const std::size_t typeId = parseSizeChecked(words[1], ctx);
-        ff.bonds[typeId] = FLBondCoeff{parseDoubleChecked(words[2], ctx), parseDoubleChecked(words[3], ctx)};
+        std::string style = defaultBondStyle;
+        std::size_t firstParam = 2;
+        if (isKnownBondStyle(words[2]))
+        {
+          style = words[2];
+          firstParam = 3;
+        }
+        if (style == "harmonic")
+        {
+          if (words.size() != firstParam + 2)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid harmonic bond_coeff at {}", ctx));
+          }
+          ff.bonds[typeId] =
+              FLBondCoeff{parseDoubleChecked(words[firstParam], ctx), parseDoubleChecked(words[firstParam + 1], ctx)};
+        }
+        else if (style == "morse")
+        {
+          if (words.size() != firstParam + 3)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid morse bond_coeff at {}", ctx));
+          }
+          const double d0 = parseDoubleChecked(words[firstParam], ctx);
+          const double alpha = parseDoubleChecked(words[firstParam + 1], ctx);
+          const double r0 = parseDoubleChecked(words[firstParam + 2], ctx);
+          ff.bonds[typeId] = FLBondCoeff{d0, r0, FLBondStyle::Morse, alpha, 0.0};
+        }
+        else if (style == "class2" || style == "quartic")
+        {
+          if (words.size() != firstParam + 4)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid class2/quartic bond_coeff at {}", ctx));
+          }
+          const double r0 = parseDoubleChecked(words[firstParam], ctx);
+          const double k2 = parseDoubleChecked(words[firstParam + 1], ctx);
+          const double k3 = parseDoubleChecked(words[firstParam + 2], ctx);
+          const double k4 = parseDoubleChecked(words[firstParam + 3], ctx);
+          ff.bonds[typeId] = FLBondCoeff{k2, r0, FLBondStyle::Quartic, k3, k4};
+        }
+        else
+        {
+          throw std::invalid_argument(std::format("[FrenkelLadd]: unknown bond style '{}' at {}", style, ctx));
+        }
       }
       else if (cmd == "angle_coeff")
       {
-        if (words.size() < 5) throw std::invalid_argument(std::format("[FrenkelLadd]: invalid angle_coeff at {}", ctx));
+        if (words.size() < 4) throw std::invalid_argument(std::format("[FrenkelLadd]: invalid angle_coeff at {}", ctx));
         const std::size_t typeId = parseSizeChecked(words[1], ctx);
         std::string style = defaultAngleStyle;
         std::size_t firstParam = 2;
-        if (words[2] == "cosine/periodic" || words[2] == "fourier")
+        if (isKnownAngleStyle(words[2]))
         {
           style = words[2];
           firstParam = 3;
@@ -876,6 +1017,26 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
           ac.c2 = parseDoubleChecked(words[firstParam + 3], ctx);
           ff.angles[typeId] = ac;
         }
+        else if (style == "harmonic")
+        {
+          if (words.size() != firstParam + 2)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid harmonic angle_coeff at {}", ctx));
+          }
+          const double kRad2 = parseDoubleChecked(words[firstParam], ctx);
+          const double theta0Deg = parseDoubleChecked(words[firstParam + 1], ctx);
+          ff.angles[typeId] = FLAngleCoeff::makeHarmonicTheta(kRad2, theta0Deg * kDegToRad);
+        }
+        else if (style == "cosine/squared")
+        {
+          if (words.size() != firstParam + 2)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid cosine/squared angle_coeff at {}", ctx));
+          }
+          const double kVal = parseDoubleChecked(words[firstParam], ctx);
+          const double theta0Deg = parseDoubleChecked(words[firstParam + 1], ctx);
+          ff.angles[typeId] = FLAngleCoeff::makeCosineSquared(kVal, std::cos(theta0Deg * kDegToRad));
+        }
         else
         {
           throw std::invalid_argument(std::format("[FrenkelLadd]: unknown angle style '{}' at {}", style, ctx));
@@ -883,39 +1044,122 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
       }
       else if (cmd == "dihedral_coeff")
       {
-        if (words.size() != 5)
+        if (words.size() < 5)
         {
           throw std::invalid_argument(std::format("[FrenkelLadd]: invalid dihedral_coeff at {}", ctx));
         }
         const std::size_t typeId = parseSizeChecked(words[1], ctx);
-        const double k = parseDoubleChecked(words[2], ctx);
-        const int signD = parseIntChecked(words[3], ctx);
-        const int multN = parseIntChecked(words[4], ctx);
-        if ((signD != -1 && signD != 1) || multN < 0)
+        std::string style = defaultDihedralStyle;
+        std::size_t firstParam = 2;
+        if (isKnownDihedralStyle(words[2]))
         {
-          throw std::invalid_argument(std::format("[FrenkelLadd]: invalid dihedral harmonic d or n at {}", ctx));
+          style = words[2];
+          firstParam = 3;
         }
-        ff.dihedrals[typeId] = FLDihedralCoeff{k, signD, multN};
+        if (style == "harmonic")
+        {
+          if (words.size() != firstParam + 3)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid harmonic dihedral_coeff at {}", ctx));
+          }
+          const double k = parseDoubleChecked(words[firstParam], ctx);
+          const int signD = parseIntChecked(words[firstParam + 1], ctx);
+          const int multN = parseIntChecked(words[firstParam + 2], ctx);
+          if ((signD != -1 && signD != 1) || multN < 0)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid dihedral harmonic d or n at {}", ctx));
+          }
+          ff.dihedrals[typeId] = FLDihedralCoeff{k, signD, multN};
+        }
+        else if (style == "opls")
+        {
+          if (words.size() != firstParam + 4)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid opls dihedral_coeff at {}", ctx));
+          }
+          ff.dihedrals[typeId] = FLDihedralCoeff::makeOpls(
+              parseDoubleChecked(words[firstParam], ctx), parseDoubleChecked(words[firstParam + 1], ctx),
+              parseDoubleChecked(words[firstParam + 2], ctx), parseDoubleChecked(words[firstParam + 3], ctx));
+        }
+        else
+        {
+          throw std::invalid_argument(std::format("[FrenkelLadd]: unknown dihedral style '{}' at {}", style, ctx));
+        }
       }
       else if (cmd == "improper_coeff")
       {
-        if (words.size() != 7)
+        if (words.size() < 4)
         {
           throw std::invalid_argument(std::format("[FrenkelLadd]: invalid improper_coeff at {}", ctx));
         }
         const std::size_t typeId = parseSizeChecked(words[1], ctx);
-        FLImproperCoeff ic{};
-        ic.kKcalMol = parseDoubleChecked(words[2], ctx);
-        ic.c0 = parseDoubleChecked(words[3], ctx);
-        ic.c1 = parseDoubleChecked(words[4], ctx);
-        ic.c2 = parseDoubleChecked(words[5], ctx);
-        ic.allFlag = parseIntChecked(words[6], ctx);
-        if (ic.allFlag != 0)
+        std::string style = defaultImproperStyle;
+        std::size_t firstParam = 2;
+        if (isKnownImproperStyle(words[2]))
         {
-          throw std::invalid_argument(
-              std::format("[FrenkelLadd]: improper_style fourier all={} (expected all=0) at {}", ic.allFlag, ctx));
+          style = words[2];
+          firstParam = 3;
         }
-        ff.impropers[typeId] = ic;
+        if (style == "fourier")
+        {
+          if (words.size() != firstParam + 5)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid fourier improper_coeff at {}", ctx));
+          }
+          FLImproperCoeff ic{};
+          ic.style = FLImproperStyle::Fourier;
+          ic.kKcalMol = parseDoubleChecked(words[firstParam], ctx);
+          ic.c0 = parseDoubleChecked(words[firstParam + 1], ctx);
+          ic.c1 = parseDoubleChecked(words[firstParam + 2], ctx);
+          ic.c2 = parseDoubleChecked(words[firstParam + 3], ctx);
+          ic.allFlag = parseIntChecked(words[firstParam + 4], ctx);
+          if (ic.allFlag != 0)
+          {
+            throw std::invalid_argument(
+                std::format("[FrenkelLadd]: improper_style fourier all={} (expected all=0) at {}", ic.allFlag, ctx));
+          }
+          ff.impropers[typeId] = ic;
+        }
+        else if (style == "oop/harmonic")
+        {
+          if (words.size() != firstParam + 2)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid oop/harmonic improper_coeff at {}", ctx));
+          }
+          const double kRad2 = parseDoubleChecked(words[firstParam], ctx);
+          const double chi0Deg = parseDoubleChecked(words[firstParam + 1], ctx);
+          ff.impropers[typeId] = FLImproperCoeff::makeHarmonicAngle(kRad2, chi0Deg * kDegToRad);
+        }
+        else if (style == "umbrella")
+        {
+          if (words.size() != firstParam + 2)
+          {
+            throw std::invalid_argument(std::format("[FrenkelLadd]: invalid umbrella improper_coeff at {}", ctx));
+          }
+          const double kVal = parseDoubleChecked(words[firstParam], ctx);
+          const double omega0Deg = parseDoubleChecked(words[firstParam + 1], ctx);
+          if (std::abs(omega0Deg) < 1.0e-12)
+          {
+            // LAMMPS improper_umbrella (omega0 = 0): E = K * (1 - cos(omega)) = K * (1 - s)
+            ff.impropers[typeId] = FLImproperCoeff{kVal, 1.0, -1.0, 0.0, 0, FLImproperStyle::Fourier};
+          }
+          else
+          {
+            // LAMMPS improper_umbrella (omega0 != 0): E = 0.5 * K * ((s - cos(omega0)) / sin(omega0))^2
+            const double omega0Rad = omega0Deg * kDegToRad;
+            const double sinW0 = std::sin(omega0Rad);
+            if (!(std::abs(sinW0) > 1.0e-12))
+            {
+              throw std::invalid_argument(std::format("[FrenkelLadd]: singular umbrella omega0 at {}", ctx));
+            }
+            ff.impropers[typeId] =
+                FLImproperCoeff::makeUmbrellaSin((0.5 * kVal) / (sinW0 * sinW0), std::cos(omega0Rad));
+          }
+        }
+        else
+        {
+          throw std::invalid_argument(std::format("[FrenkelLadd]: unknown improper style '{}' at {}", style, ctx));
+        }
       }
       else if (cmd == "pair_coeff")
       {
@@ -925,22 +1169,221 @@ FLForceFieldParameters readLammpsForceFieldFiles(const std::filesystem::path& st
         }
         const std::size_t typeA = parseSizeChecked(words[1], ctx);
         const std::size_t typeB = parseSizeChecked(words[2], ctx);
-        if (typeA != typeB)
-        {
-          throw std::invalid_argument(
-              std::format("[FrenkelLadd]: expected self pair_coeff i i under geometric mixing at {}", ctx));
-        }
         const double eps = parseDoubleChecked(words[3], ctx);
         const double sig = parseDoubleChecked(words[4], ctx);
         if (eps < 0.0 || !(sig > 0.0))
         {
           throw std::invalid_argument(std::format("[FrenkelLadd]: invalid LJ epsilon/sigma at {}", ctx));
         }
-        ff.pairSelf[typeA] = FLPairSelfCoeff{eps, sig};
+        if (typeA == typeB)
+        {
+          ff.pairSelf[typeA] = FLPairSelfCoeff{eps, sig};
+        }
+        else
+        {
+          ff.pairCross[{std::min(typeA, typeB), std::max(typeA, typeB)}] = FLPairSelfCoeff{eps, sig};
+        }
       }
     }
   }
   return ff;
+}
+
+void writeLammpsForceFieldFiles(const std::filesystem::path& stylesPath, const std::filesystem::path& coefficientsPath,
+                                const FLForceFieldParameters& ff)
+{
+  if (ff.tailCorrection)
+  {
+    throw std::invalid_argument("[FrenkelLadd]: tailCorrection=true is disallowed when writing FL force-field files");
+  }
+
+  std::set<std::string> bondStyles;
+  for (const auto& [_, b] : ff.bonds)
+  {
+    if (b.style == FLBondStyle::Harmonic)
+      bondStyles.insert("harmonic");
+    else if (b.style == FLBondStyle::Morse)
+      bondStyles.insert("morse");
+    else
+      bondStyles.insert("class2");
+  }
+  if (bondStyles.empty()) bondStyles.insert("harmonic");
+
+  std::set<std::string> angleStyles;
+  for (const auto& [_, a] : ff.angles)
+  {
+    if (a.style == FLAngleStyle::CosinePeriodic)
+      angleStyles.insert("cosine/periodic");
+    else if (a.style == FLAngleStyle::Fourier)
+      angleStyles.insert("fourier");
+    else
+      angleStyles.insert("harmonic");
+  }
+  if (angleStyles.empty()) angleStyles.insert("cosine/periodic");
+
+  std::set<std::string> dihedralStyles;
+  for (const auto& [_, d] : ff.dihedrals)
+  {
+    dihedralStyles.insert(d.style == FLDihedralStyle::Opls ? "opls" : "harmonic");
+  }
+  if (dihedralStyles.empty()) dihedralStyles.insert("harmonic");
+
+  std::set<std::string> improperStyles;
+  for (const auto& [_, im] : ff.impropers)
+  {
+    improperStyles.insert(im.style == FLImproperStyle::HarmonicAngle ? "oop/harmonic" : "fourier");
+  }
+  if (improperStyles.empty()) improperStyles.insert("fourier");
+
+  const bool hybridBonds = (bondStyles.size() > 1uz);
+  const bool hybridAngles = (angleStyles.size() > 1uz);
+  const bool hybridDihedrals = (dihedralStyles.size() > 1uz);
+  const bool hybridImpropers = (improperStyles.size() > 1uz);
+
+  auto formatStyleLine = [](std::string_view cmd, const std::set<std::string>& styles) -> std::string
+  {
+    if (styles.size() == 1uz)
+    {
+      return std::format("{} {}", cmd, *styles.begin());
+    }
+    std::string line = std::format("{} hybrid", cmd);
+    for (const std::string& st : styles)
+    {
+      line += ' ';
+      line += st;
+    }
+    return line;
+  };
+
+  {
+    std::ofstream sout(stylesPath);
+    if (!sout)
+    {
+      throw std::runtime_error(std::format("[FrenkelLadd]: cannot write styles file '{}'", stylesPath.string()));
+    }
+    std::print(sout, "units real\natom_style full\nboundary p p p\n");
+    std::print(sout, "pair_style lj/cut {:.17g}\n", ff.cutoffA);
+    std::print(sout, "{}\n", formatStyleLine("bond_style", bondStyles));
+    std::print(sout, "{}\n", formatStyleLine("angle_style", angleStyles));
+    std::print(sout, "{}\n", formatStyleLine("dihedral_style", dihedralStyles));
+    std::print(sout, "{}\n", formatStyleLine("improper_style", improperStyles));
+    std::print(sout, "special_bonds lj/coul {:.17g} {:.17g} {:.17g}\n", ff.specialLJ[0], ff.specialLJ[1],
+               ff.specialLJ[2]);
+    std::print(sout, "pair_modify mix {} shift {} tail no\n", ff.geometricMixing ? "geometric" : "arithmetic",
+               ff.shiftPotential ? "yes" : "no");
+  }
+
+  constexpr double kRadToDeg = 180.0 / std::numbers::pi;
+  {
+    std::ofstream cout(coefficientsPath);
+    if (!cout)
+    {
+      throw std::runtime_error(
+          std::format("[FrenkelLadd]: cannot write coefficients file '{}'", coefficientsPath.string()));
+    }
+    for (const auto& [typeId, m] : ff.masses)
+    {
+      std::print(cout, "mass {} {:.17g}\n", typeId, m);
+    }
+    for (const auto& [typeId, b] : ff.bonds)
+    {
+      if (b.style == FLBondStyle::Harmonic)
+      {
+        if (hybridBonds)
+          std::print(cout, "bond_coeff {} harmonic {:.17g} {:.17g}\n", typeId, b.kKcalMolA2, b.r0A);
+        else
+          std::print(cout, "bond_coeff {} {:.17g} {:.17g}\n", typeId, b.kKcalMolA2, b.r0A);
+      }
+      else if (b.style == FLBondStyle::Morse)
+      {
+        if (hybridBonds)
+          std::print(cout, "bond_coeff {} morse {:.17g} {:.17g} {:.17g}\n", typeId, b.kKcalMolA2, b.param3, b.r0A);
+        else
+          std::print(cout, "bond_coeff {} {:.17g} {:.17g} {:.17g}\n", typeId, b.kKcalMolA2, b.param3, b.r0A);
+      }
+      else
+      {
+        if (hybridBonds)
+          std::print(cout, "bond_coeff {} class2 {:.17g} {:.17g} {:.17g} {:.17g}\n", typeId, b.r0A, b.kKcalMolA2,
+                     b.param3, b.param4);
+        else
+          std::print(cout, "bond_coeff {} {:.17g} {:.17g} {:.17g} {:.17g}\n", typeId, b.r0A, b.kKcalMolA2, b.param3,
+                     b.param4);
+      }
+    }
+    for (const auto& [typeId, a] : ff.angles)
+    {
+      if (a.style == FLAngleStyle::CosinePeriodic)
+      {
+        if (hybridAngles)
+          std::print(cout, "angle_coeff {} cosine/periodic {:.17g} {:.17g} {}\n", typeId, a.kOrC, a.c0OrB,
+                     a.periodicityN);
+        else
+          std::print(cout, "angle_coeff {} {:.17g} {:.17g} {}\n", typeId, a.kOrC, a.c0OrB, a.periodicityN);
+      }
+      else if (a.style == FLAngleStyle::Fourier)
+      {
+        if (hybridAngles)
+          std::print(cout, "angle_coeff {} fourier {:.17g} {:.17g} {:.17g} {:.17g}\n", typeId, a.kOrC, a.c0OrB, a.c1,
+                     a.c2);
+        else
+          std::print(cout, "angle_coeff {} {:.17g} {:.17g} {:.17g} {:.17g}\n", typeId, a.kOrC, a.c0OrB, a.c1, a.c2);
+      }
+      else
+      {
+        if (hybridAngles)
+          std::print(cout, "angle_coeff {} harmonic {:.17g} {:.17g}\n", typeId, a.kOrC, a.c0OrB * kRadToDeg);
+        else
+          std::print(cout, "angle_coeff {} {:.17g} {:.17g}\n", typeId, a.kOrC, a.c0OrB * kRadToDeg);
+      }
+    }
+    for (const auto& [typeId, d] : ff.dihedrals)
+    {
+      if (d.style == FLDihedralStyle::Harmonic)
+      {
+        if (hybridDihedrals)
+          std::print(cout, "dihedral_coeff {} harmonic {:.17g} {} {}\n", typeId, d.kKcalMol, d.signD, d.periodicityN);
+        else
+          std::print(cout, "dihedral_coeff {} {:.17g} {} {}\n", typeId, d.kKcalMol, d.signD, d.periodicityN);
+      }
+      else
+      {
+        if (hybridDihedrals)
+          std::print(cout, "dihedral_coeff {} opls {:.17g} {:.17g} {:.17g} {:.17g}\n", typeId, d.kKcalMol, d.k2KcalMol,
+                     d.k3KcalMol, d.k4KcalMol);
+        else
+          std::print(cout, "dihedral_coeff {} {:.17g} {:.17g} {:.17g} {:.17g}\n", typeId, d.kKcalMol, d.k2KcalMol,
+                     d.k3KcalMol, d.k4KcalMol);
+      }
+    }
+    for (const auto& [typeId, im] : ff.impropers)
+    {
+      if (im.style == FLImproperStyle::Fourier)
+      {
+        if (hybridImpropers)
+          std::print(cout, "improper_coeff {} fourier {:.17g} {:.17g} {:.17g} {:.17g} {}\n", typeId, im.kKcalMol, im.c0,
+                     im.c1, im.c2, im.allFlag);
+        else
+          std::print(cout, "improper_coeff {} {:.17g} {:.17g} {:.17g} {:.17g} {}\n", typeId, im.kKcalMol, im.c0, im.c1,
+                     im.c2, im.allFlag);
+      }
+      else
+      {
+        if (hybridImpropers)
+          std::print(cout, "improper_coeff {} oop/harmonic {:.17g} {:.17g}\n", typeId, im.kKcalMol, im.c0 * kRadToDeg);
+        else
+          std::print(cout, "improper_coeff {} {:.17g} {:.17g}\n", typeId, im.kKcalMol, im.c0 * kRadToDeg);
+      }
+    }
+    for (const auto& [typeId, p] : ff.pairSelf)
+    {
+      std::print(cout, "pair_coeff {} {} {:.17g} {:.17g}\n", typeId, typeId, p.epsilonKcalMol, p.sigmaA);
+    }
+    for (const auto& [pairKey, p] : ff.pairCross)
+    {
+      std::print(cout, "pair_coeff {} {} {:.17g} {:.17g}\n", pairKey.first, pairKey.second, p.epsilonKcalMol, p.sigmaA);
+    }
+  }
 }
 
 FLDumpFrame readLammpsDumpFrame(const std::filesystem::path& dumpPath)
@@ -1463,7 +1906,7 @@ struct FLForceFieldEvaluator::ClusterWorkspace
 
   struct FastAngleCoeff
   {
-    std::uint8_t isFourier{0};
+    std::uint8_t style{0};  // 0 = CosinePeriodic, 1 = Fourier, 2 = HarmonicTheta
     int periodicityN{1};
     double c0{0.0};
     double c1{0.0};
@@ -1483,9 +1926,13 @@ struct FLForceFieldEvaluator::ClusterWorkspace
 
   struct FastDihedralCoeff
   {
+    std::uint8_t style{0};  // 0 = Harmonic, 1 = Opls
     int periodicityN{1};
-    double k{0.0};
-    double kd{0.0};
+    double p0{0.0};
+    double p1{0.0};
+    double p2{0.0};
+    double p3{0.0};
+    double p4{0.0};
   };
 
   struct FastDihedralTerm
@@ -2206,6 +2653,10 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
   {
     this->maxAtomType = std::max(this->maxAtomType, typeId);
   }
+  for (const auto& [pairKey, _] : parameters.pairCross)
+  {
+    this->maxAtomType = std::max({this->maxAtomType, pairKey.first, pairKey.second});
+  }
 
   this->typeBySlot.resize(this->atomCount);
   for (std::size_t slot = 0; slot < this->atomCount; ++slot)
@@ -2221,15 +2672,30 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
   const double invRc6 = invRc2 * invRc2 * invRc2;
   for (std::size_t a = 1; a <= this->maxAtomType; ++a)
   {
-    const auto itA = parameters.pairSelf.find(a);
-    if (itA == parameters.pairSelf.end()) continue;
     for (std::size_t b = 1; b <= this->maxAtomType; ++b)
     {
-      const auto itB = parameters.pairSelf.find(b);
-      if (itB == parameters.pairSelf.end()) continue;
-      // Sec. 3.2: BOTH epsilon and sigma use geometric mean (`pair_modify mix geometric`).
-      const double eps = std::sqrt(itA->second.epsilonKcalMol * itB->second.epsilonKcalMol);
-      const double sig = std::sqrt(itA->second.sigmaA * itB->second.sigmaA);
+      double eps = 0.0;
+      double sig = 1.0;
+      bool havePair = false;
+      if (a != b)
+      {
+        const auto itCross = parameters.pairCross.find({std::min(a, b), std::max(a, b)});
+        if (itCross != parameters.pairCross.end())
+        {
+          eps = itCross->second.epsilonKcalMol;
+          sig = itCross->second.sigmaA;
+          havePair = true;
+        }
+      }
+      if (!havePair)
+      {
+        const auto itA = parameters.pairSelf.find(a);
+        const auto itB = parameters.pairSelf.find(b);
+        if (itA == parameters.pairSelf.end() || itB == parameters.pairSelf.end()) continue;
+        eps = std::sqrt(itA->second.epsilonKcalMol * itB->second.epsilonKcalMol);
+        sig = parameters.geometricMixing ? std::sqrt(itA->second.sigmaA * itB->second.sigmaA)
+                                         : (0.5 * (itA->second.sigmaA + itB->second.sigmaA));
+      }
       this->mixedEpsilon[a * stride + b] = eps;
       this->mixedSigma[a * stride + b] = sig;
 
@@ -2256,6 +2722,23 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
     flatVec.assign(maxId + 1, typename std::remove_reference_t<decltype(flatVec)>::value_type{});
     for (const auto& [k, v] : mapObj) flatVec[k] = v;
   };
+  for (const auto& [typeId, a] : parameters.angles)
+  {
+    if (a.style == FLAngleStyle::CosinePeriodic && a.periodicityN < 1)
+    {
+      throw std::invalid_argument(std::format(
+          "[FrenkelLadd]: cosine/periodic angle type {} has invalid periodicity n={}", typeId, a.periodicityN));
+    }
+  }
+  for (const auto& [typeId, d] : parameters.dihedrals)
+  {
+    if (d.style == FLDihedralStyle::Harmonic && ((d.signD != -1 && d.signD != 1) || d.periodicityN < 0))
+    {
+      throw std::invalid_argument(std::format("[FrenkelLadd]: harmonic dihedral type {} has invalid d={} or n={}",
+                                              typeId, d.signD, d.periodicityN));
+    }
+  }
+
   buildFlatMap(parameters.bonds, this->bondCoeffsFlat);
   buildFlatMap(parameters.angles, this->angleCoeffsFlat);
   buildFlatMap(parameters.dihedrals, this->dihedralCoeffsFlat);
@@ -2549,15 +3032,21 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
     dst.periodicityN = src.periodicityN;
     if (src.style == FLAngleStyle::Fourier)
     {
-      dst.isFourier = 1;
+      dst.style = 1u;
       dst.c0 = src.kOrC * (src.c0OrB - src.c2);
       dst.c1 = src.kOrC * src.c1;
       dst.c2 = 2.0 * src.kOrC * src.c2;
       dst.d2 = 4.0 * src.kOrC * src.c2;
     }
+    else if (src.style == FLAngleStyle::HarmonicTheta)
+    {
+      dst.style = 2u;
+      dst.c0 = src.kOrC;
+      dst.c1 = src.c0OrB;
+    }
     else
     {
-      dst.isFourier = 0;
+      dst.style = 0u;
       const double nReal = static_cast<double>(std::max(1, src.periodicityN));
       const double invN2 = 1.0 / (nReal * nReal);
       const double parity = (src.periodicityN % 2 == 0) ? 1.0 : -1.0;
@@ -2571,8 +3060,20 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
   for (std::size_t k = 0; k < this->dihedralCoeffsFlat.size(); ++k)
   {
     const FLDihedralCoeff& src = this->dihedralCoeffsFlat[k];
-    cw.fastDihedralCoeffs[k] = ClusterWorkspace::FastDihedralCoeff{src.periodicityN, src.kKcalMol,
-                                                                   src.kKcalMol * static_cast<double>(src.signD)};
+    if (src.style == FLDihedralStyle::Opls)
+    {
+      const double k1 = src.kKcalMol;
+      const double k2 = src.k2KcalMol;
+      const double k3 = src.k3KcalMol;
+      const double k4 = src.k4KcalMol;
+      cw.fastDihedralCoeffs[k] = ClusterWorkspace::FastDihedralCoeff{
+          1u, 1, 0.5 * k1 + k2 + 0.5 * k3, 0.5 * k1 - 1.5 * k3, -k2 + 4.0 * k4, 2.0 * k3, -4.0 * k4};
+    }
+    else
+    {
+      cw.fastDihedralCoeffs[k] = ClusterWorkspace::FastDihedralCoeff{
+          0u, src.periodicityN, src.kKcalMol, src.kKcalMol * static_cast<double>(src.signD), 0.0, 0.0, 0.0};
+    }
   }
 
   cw.fastBonds.reserve(this->bonds.size());
@@ -3815,16 +4316,33 @@ void FLForceFieldEvaluator::executeBondedTask(std::size_t taskIdx, std::size_t t
       }
       const double r = std::sqrt(rSq);
       const double diff = r - coeff.r0A;
-      if (computeEnergy)
+      double dUdr = 0.0;
+      if (coeff.style == FLBondStyle::Harmonic)
       {
-        eBondBlk += coeff.kKcalMolA2 * diff * diff;
-        if (((idx - beg + 1uz) & 15uz) == 0uz)
-        {
-          eBondAcc.add(eBondBlk);
-          eBondBlk = 0.0;
-        }
+        if (computeEnergy) eBondBlk += coeff.kKcalMolA2 * diff * diff;
+        dUdr = 2.0 * coeff.kKcalMolA2 * diff;
       }
-      const double3 g = ((2.0 * coeff.kKcalMolA2 * diff) / r) * u;
+      else if (coeff.style == FLBondStyle::Morse)
+      {
+        const double ex = std::exp(-coeff.param3 * diff);
+        const double oneMinusEx = 1.0 - ex;
+        if (computeEnergy) eBondBlk += coeff.kKcalMolA2 * oneMinusEx * oneMinusEx;
+        dUdr = 2.0 * coeff.kKcalMolA2 * coeff.param3 * ex * oneMinusEx;
+      }
+      else
+      {
+        if (computeEnergy)
+        {
+          eBondBlk += diff * diff * (coeff.kKcalMolA2 + diff * (coeff.param3 + coeff.param4 * diff));
+        }
+        dUdr = diff * (2.0 * coeff.kKcalMolA2 + diff * (3.0 * coeff.param3 + 4.0 * coeff.param4 * diff));
+      }
+      if (computeEnergy && ((idx - beg + 1uz) & 15uz) == 0uz)
+      {
+        eBondAcc.add(eBondBlk);
+        eBondBlk = 0.0;
+      }
+      const double3 g = (dUdr / r) * u;
       if (computeVirial)
       {
         accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s1, u, g);
@@ -3865,13 +4383,39 @@ void FLForceFieldEvaluator::executeBondedTask(std::size_t taskIdx, std::size_t t
       }
 
       double dEdCos = 0.0;
-      if (coeff.isFourier != 0u)
+      if (coeff.style == 1u)
       {
         if (computeEnergy)
         {
           eAngleBlk += coeff.c0 + cd.cosAngle * (coeff.c1 + coeff.c2 * cd.cosAngle);
         }
         dEdCos = coeff.c1 + coeff.d2 * cd.cosAngle;
+      }
+      else if (coeff.style == 2u)
+      {
+        const double theta = std::acos(cd.cosAngle);
+        const double dTheta = theta - coeff.c1;
+        if (computeEnergy)
+        {
+          eAngleBlk += coeff.c0 * dTheta * dTheta;
+        }
+        const double sinTheta = std::sqrt(std::max(0.0, 1.0 - cd.cosAngle * cd.cosAngle));
+        if (sinTheta > 1.0e-12)
+        {
+          dEdCos = -(2.0 * coeff.c0 * dTheta) / sinTheta;
+        }
+        else if (cd.cosAngle < -0.5 && std::abs(coeff.c1 - std::numbers::pi) < 1.0e-12)
+        {
+          dEdCos = 2.0 * coeff.c0;
+        }
+        else if (cd.cosAngle > 0.5 && std::abs(coeff.c1) < 1.0e-12)
+        {
+          dEdCos = -2.0 * coeff.c0;
+        }
+        else
+        {
+          dEdCos = -(2.0 * coeff.c0 * dTheta) / 1.0e-12;
+        }
       }
       else
       {
@@ -3929,18 +4473,31 @@ void FLForceFieldEvaluator::executeBondedTask(std::size_t taskIdx, std::size_t t
         this->evalErrorCode.store(2, std::memory_order_relaxed);
         return;
       }
-      const auto [tn, dtn] = chebyshevTnAndDerivativeFast(cd.cosAngle, coeff.periodicityN);
-      if (computeEnergy)
+      double factor = 0.0;
+      if (coeff.style == 1u)
       {
-        eDihedBlk += coeff.k + coeff.kd * tn;
-        if (((idx - beg + 1uz) & 15uz) == 0uz)
+        const double c = cd.cosAngle;
+        if (computeEnergy)
         {
-          eDihedAcc.add(eDihedBlk);
-          eDihedBlk = 0.0;
+          eDihedBlk += coeff.p0 + c * (coeff.p1 + c * (coeff.p2 + c * (coeff.p3 + c * coeff.p4)));
         }
+        factor = coeff.p1 + c * (2.0 * coeff.p2 + c * (3.0 * coeff.p3 + 4.0 * coeff.p4 * c));
+      }
+      else
+      {
+        const auto [tn, dtn] = chebyshevTnAndDerivativeFast(cd.cosAngle, coeff.periodicityN);
+        if (computeEnergy)
+        {
+          eDihedBlk += coeff.p0 + coeff.p1 * tn;
+        }
+        factor = coeff.p1 * dtn;
+      }
+      if (computeEnergy && ((idx - beg + 1uz) & 15uz) == 0uz)
+      {
+        eDihedAcc.add(eDihedBlk);
+        eDihedBlk = 0.0;
       }
 
-      const double factor = coeff.kd * dtn;
       const double3 g1 = factor * cd.gradU;
       const double3 g2 = factor * cd.gradV;
       if (computeVirial)
@@ -4015,20 +4572,35 @@ void FLForceFieldEvaluator::executeBondedTask(std::size_t taskIdx, std::size_t t
         const double3 gradN = (hat[i3] - c * nHat) * invN;
         const double3 gradW = (nHat - c * hat[i3]) * invLen[i3];
 
-        const double signS = (double3::dot(vec[i3], hat[i1] + hat[i2]) > 0.0) ? -1.0 : 1.0;
         const double sAbs = std::sqrt(std::max(0.0, 1.0 - c * c));
-        const double s = signS * sAbs;
-        if (computeEnergy)
+        if (coeff.style == FLImproperStyle::HarmonicAngle)
         {
-          eImpBlk += coeff.kKcalMol * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
-        }
-
-        if (sAbs > 1.0e-12)
-        {
-          const double g = -coeff.kKcalMol * (coeff.c1 + 4.0 * coeff.c2 * s) * (c / s);
+          const double chi = std::asin(c);
+          const double dChi = chi - coeff.c0;
+          if (computeEnergy)
+          {
+            eImpBlk += coeff.kKcalMol * dChi * dChi;
+          }
+          const double g = (2.0 * coeff.kKcalMol * dChi) / std::max(sAbs, 1.0e-12);
           fEdge[i1] += g * double3::cross(vec[i2], gradN);
           fEdge[i2] += g * double3::cross(gradN, vec[i1]);
           fEdge[i3] += g * gradW;
+        }
+        else
+        {
+          const double signS = (double3::dot(vec[i3], hat[i1] + hat[i2]) > 0.0) ? -1.0 : 1.0;
+          const double s = signS * sAbs;
+          if (computeEnergy)
+          {
+            eImpBlk += coeff.kKcalMol * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
+          }
+          if (sAbs > 1.0e-12)
+          {
+            const double g = -coeff.kKcalMol * (coeff.c1 + 4.0 * coeff.c2 * s) * (c / s);
+            fEdge[i1] += g * double3::cross(vec[i2], gradN);
+            fEdge[i2] += g * double3::cross(gradN, vec[i1]);
+            fEdge[i3] += g * gradW;
+          }
         }
       }
 
@@ -4083,18 +4655,16 @@ void FLForceFieldEvaluator::executeBondedTask(std::size_t taskIdx, std::size_t t
       this->evalErrorCode.store(2, std::memory_order_relaxed);
       return;
     }
-    const double3 uHat = u / u.length();
-    const double3 vHat = v / v.length();
-    const double signS = (double3::dot(w, uHat + vHat) > 0.0) ? -1.0 : 1.0;
     const double sAbs = std::sqrt(std::max(0.0, 1.0 - cd.cosAngle * cd.cosAngle));
-    const double s = signS * sAbs;
-    if (computeEnergy)
+    if (coeff.style == FLImproperStyle::HarmonicAngle)
     {
-      eImpBlk += coeff.kKcalMol * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
-    }
-    if (sAbs > 1.0e-12)
-    {
-      const double g = -coeff.kKcalMol * (coeff.c1 + 4.0 * coeff.c2 * s) * (cd.cosAngle / s);
+      const double chi = std::asin(cd.cosAngle);
+      const double dChi = chi - coeff.c0;
+      if (computeEnergy)
+      {
+        eImpBlk += coeff.kKcalMol * dChi * dChi;
+      }
+      const double g = (2.0 * coeff.kKcalMol * dChi) / std::max(sAbs, 1.0e-12);
       if (computeVirial)
       {
         accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s1, u,
@@ -4108,6 +4678,35 @@ void FLForceFieldEvaluator::executeBondedTask(std::size_t taskIdx, std::size_t t
         accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s1, g * double3::cross(v, cd.gradU));
         accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s2, g * double3::cross(cd.gradU, u));
         accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s3, g * cd.gradV);
+      }
+    }
+    else
+    {
+      const double3 uHat = u / u.length();
+      const double3 vHat = v / v.length();
+      const double signS = (double3::dot(w, uHat + vHat) > 0.0) ? -1.0 : 1.0;
+      const double s = signS * sAbs;
+      if (computeEnergy)
+      {
+        eImpBlk += coeff.kKcalMol * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
+      }
+      if (sAbs > 1.0e-12)
+      {
+        const double g = -coeff.kKcalMol * (coeff.c1 + 4.0 * coeff.c2 * s) * (cd.cosAngle / s);
+        if (computeVirial)
+        {
+          accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s1, u,
+                                          g * double3::cross(v, cd.gradU));
+          accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s2, v,
+                                          g * double3::cross(cd.gradU, u));
+          accumulateSoAEdgeForceAndVirial(bfx, bfy, bfz, scratch.virial, term.s0, term.s3, w, g * cd.gradV);
+        }
+        else
+        {
+          accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s1, g * double3::cross(v, cd.gradU));
+          accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s2, g * double3::cross(cd.gradU, u));
+          accumulateSoAEdgeForce(bfx, bfy, bfz, term.s0, term.s3, g * cd.gradV);
+        }
       }
     }
   }

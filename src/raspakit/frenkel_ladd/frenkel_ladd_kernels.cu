@@ -26,8 +26,12 @@ struct GPUBondTerm {
 };
 
 struct GPUBondCoeff {
+  int style; // 0 = Harmonic, 1 = Morse, 2 = Quartic
+  int pad;
   double k;
   double r0;
+  double p3;
+  double p4;
 };
 
 struct GPUAngleTerm {
@@ -40,7 +44,7 @@ struct GPUAngleTerm {
 };
 
 struct GPUAngleCoeff {
-  int style; // 0 = CosinePeriodic, 1 = Fourier
+  int style; // 0 = CosinePeriodic, 1 = Fourier, 2 = HarmonicTheta
   int periodicityN;
   double kOrC;
   double c0OrB;
@@ -60,9 +64,15 @@ struct GPUDihedralTerm {
 };
 
 struct GPUDihedralCoeff {
-  double k;
+  int style; // 0 = Harmonic, 1 = Opls
   int signD;
   int periodicityN;
+  int pad;
+  double p0;
+  double p1;
+  double p2;
+  double p3;
+  double p4;
 };
 
 struct GPUImproperGroup {
@@ -86,6 +96,8 @@ struct GPUFallbackImproper {
 };
 
 struct GPUImproperCoeff {
+  int style; // 0 = Fourier, 1 = HarmonicAngle
+  int pad;
   double k;
   double c0;
   double c1;
@@ -919,10 +931,26 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
       } else {
         const double r = sqrt(rSq);
         const double diff = r - coeff.r0;
-        if (computeEnergy) {
-          eLocal = coeff.k * diff * diff;
+        double dUdr = 0.0;
+        if (coeff.style == 0) {
+          if (computeEnergy) {
+            eLocal = coeff.k * diff * diff;
+          }
+          dUdr = 2.0 * coeff.k * diff;
+        } else if (coeff.style == 1) {
+          const double ex = exp(-coeff.p3 * diff);
+          const double oneMinusEx = 1.0 - ex;
+          if (computeEnergy) {
+            eLocal = coeff.k * oneMinusEx * oneMinusEx;
+          }
+          dUdr = 2.0 * coeff.k * coeff.p3 * ex * oneMinusEx;
+        } else {
+          if (computeEnergy) {
+            eLocal = diff * diff * (coeff.k + diff * (coeff.p3 + coeff.p4 * diff));
+          }
+          dUdr = diff * (2.0 * coeff.k + diff * (3.0 * coeff.p3 + 4.0 * coeff.p4 * diff));
         }
-        const double fac = (2.0 * coeff.k * diff) / r;
+        const double fac = dUdr / r;
         const double gx = fac * ux, gy = fac * uy, gz = fac * uz;
         dAddAtomForce(fx, fy, fz, term.s0, gx, gy, gz);
         dAddAtomForce(fx, fy, fz, term.s1, -gx, -gy, -gz);
@@ -959,6 +987,23 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
             eLocal = coeff.kOrC * (coeff.c0OrB + coeff.c1 * cosAng + coeff.c2 * (2.0 * cosAng * cosAng - 1.0));
           }
           dEdCos = coeff.kOrC * (coeff.c1 + 4.0 * coeff.c2 * cosAng);
+        } else if (coeff.style == 2) {
+          const double theta = acos(cosAng);
+          const double dTheta = theta - coeff.c0OrB;
+          if (computeEnergy) {
+            eLocal = coeff.kOrC * dTheta * dTheta;
+          }
+          const double rem = 1.0 - cosAng * cosAng;
+          const double sinTheta = sqrt(rem > 0.0 ? rem : 0.0);
+          if (sinTheta > 1.0e-12) {
+            dEdCos = -(2.0 * coeff.kOrC * dTheta) / sinTheta;
+          } else if (cosAng < -0.5 && fabs(coeff.c0OrB - 3.14159265358979323846) < 1.0e-12) {
+            dEdCos = 2.0 * coeff.kOrC;
+          } else if (cosAng > 0.5 && fabs(coeff.c0OrB) < 1.0e-12) {
+            dEdCos = -2.0 * coeff.kOrC;
+          } else {
+            dEdCos = -(2.0 * coeff.kOrC * dTheta) / 1.0e-12;
+          }
         } else {
           double tn, dtn;
           dChebyshev(cosAng, coeff.periodicityN, tn, dtn);
@@ -1011,13 +1056,20 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
       if (!dCosineWithGrad(uvx, uvy, uvz, vwx, vwy, vwz, cosAng, gux, guy, guz, gvx, gvy, gvz)) {
         atomicExch(errorCode, 2);
       } else {
-        double tn, dtn;
-        dChebyshev(cosAng, coeff.periodicityN, tn, dtn);
-        const double dSign = (double)coeff.signD;
-        if (computeEnergy) {
-          eLocal = coeff.k * (1.0 + dSign * tn);
+        double factor = 0.0;
+        if (coeff.style == 1) {
+          if (computeEnergy) {
+            eLocal = coeff.p0 + cosAng * (coeff.p1 + cosAng * (coeff.p2 + cosAng * (coeff.p3 + cosAng * coeff.p4)));
+          }
+          factor = coeff.p1 + cosAng * (2.0 * coeff.p2 + cosAng * (3.0 * coeff.p3 + 4.0 * coeff.p4 * cosAng));
+        } else {
+          double tn, dtn;
+          dChebyshev(cosAng, coeff.periodicityN, tn, dtn);
+          if (computeEnergy) {
+            eLocal = coeff.p0 + coeff.p1 * tn;
+          }
+          factor = coeff.p1 * dtn;
         }
-        const double factor = coeff.k * dSign * dtn;
         const double g1x = factor * gux, g1y = factor * guy, g1z = factor * guz;
         const double g2x = factor * gvx, g2y = factor * gvy, g2z = factor * gvz;
 
@@ -1108,22 +1160,38 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
           const double gwy = (nhy - c * hy[i3]) * invLen[i3];
           const double gwz = (nhz - c * hz[i3]) * invLen[i3];
 
-          const double dotW = vx[i3] * (hx[i1] + hx[i2]) + vy[i3] * (hy[i1] + hy[i2]) + vz[i3] * (hz[i1] + hz[i2]);
-          const double signS = (dotW > 0.0) ? -1.0 : 1.0;
           const double rem = 1.0 - c * c;
           const double sAbs = sqrt(rem > 0.0 ? rem : 0.0);
-          const double s = signS * sAbs;
-          if (computeEnergy) {
-            eLocal += coeff.k * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
-          }
-          if (sAbs > 1.0e-12) {
-            const double g = -coeff.k * (coeff.c1 + 4.0 * coeff.c2 * s) * (c / s);
+          if (coeff.style == 1) {
+            const double chi = asin(c);
+            const double dChi = chi - coeff.c0;
+            if (computeEnergy) {
+              eLocal += coeff.k * dChi * dChi;
+            }
+            const double denom = (sAbs > 1.0e-12) ? sAbs : 1.0e-12;
+            const double g = (2.0 * coeff.k * dChi) / denom;
             double c1x, c1y, c1z, c2x, c2y, c2z;
             dCross(vx[i2], vy[i2], vz[i2], gnx, gny, gnz, c1x, c1y, c1z);
             dCross(gnx, gny, gnz, vx[i1], vy[i1], vz[i1], c2x, c2y, c2z);
             fEx[i1] += g * c1x; fEy[i1] += g * c1y; fEz[i1] += g * c1z;
             fEx[i2] += g * c2x; fEy[i2] += g * c2y; fEz[i2] += g * c2z;
             fEx[i3] += g * gwx; fEy[i3] += g * gwy; fEz[i3] += g * gwz;
+          } else {
+            const double dotW = vx[i3] * (hx[i1] + hx[i2]) + vy[i3] * (hy[i1] + hy[i2]) + vz[i3] * (hz[i1] + hz[i2]);
+            const double signS = (dotW > 0.0) ? -1.0 : 1.0;
+            const double s = signS * sAbs;
+            if (computeEnergy) {
+              eLocal += coeff.k * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
+            }
+            if (sAbs > 1.0e-12) {
+              const double g = -coeff.k * (coeff.c1 + 4.0 * coeff.c2 * s) * (c / s);
+              double c1x, c1y, c1z, c2x, c2y, c2z;
+              dCross(vx[i2], vy[i2], vz[i2], gnx, gny, gnz, c1x, c1y, c1z);
+              dCross(gnx, gny, gnz, vx[i1], vy[i1], vz[i1], c2x, c2y, c2z);
+              fEx[i1] += g * c1x; fEy[i1] += g * c1y; fEz[i1] += g * c1z;
+              fEx[i2] += g * c2x; fEy[i2] += g * c2y; fEz[i2] += g * c2z;
+              fEx[i3] += g * gwx; fEy[i3] += g * gwy; fEz[i3] += g * gwz;
+            }
           }
         }
 
@@ -1169,21 +1237,16 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
       if (!dCosineWithGrad(uvx, uvy, uvz, wx, wy, wz, cosAng, gux, guy, guz, gvx, gvy, gvz)) {
         atomicExch(errorCode, 2);
       } else {
-        const double invULen = 1.0 / sqrt(ux * ux + uy * uy + uz * uz);
-        const double invVLen = 1.0 / sqrt(vx * vx + vy * vy + vz * vz);
-        const double dotW = wx * (ux * invULen + vx * invVLen) +
-                            wy * (uy * invULen + vy * invVLen) +
-                            wz * (uz * invULen + vz * invVLen);
-        const double signS = (dotW > 0.0) ? -1.0 : 1.0;
         const double rem = 1.0 - cosAng * cosAng;
         const double sAbs = sqrt(rem > 0.0 ? rem : 0.0);
-        const double s = signS * sAbs;
-        if (computeEnergy) {
-          eLocal = coeff.k * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
-        }
-
-        if (sAbs > 1.0e-12) {
-          const double g = -coeff.k * (coeff.c1 + 4.0 * coeff.c2 * s) * (cosAng / s);
+        if (coeff.style == 1) {
+          const double chi = asin(cosAng);
+          const double dChi = chi - coeff.c0;
+          if (computeEnergy) {
+            eLocal = coeff.k * dChi * dChi;
+          }
+          const double denom = (sAbs > 1.0e-12) ? sAbs : 1.0e-12;
+          const double g = (2.0 * coeff.k * dChi) / denom;
           double c1x, c1y, c1z, c2x, c2y, c2z;
           dCross(vx, vy, vz, gux, guy, guz, c1x, c1y, c1z);
           dCross(gux, guy, guz, ux, uy, uz, c2x, c2y, c2z);
@@ -1198,6 +1261,36 @@ __global__ void __launch_bounds__(128) kEvalAllBonded(
             dAccumVirialLocal(vLoc, ux, uy, uz, f1x, f1y, f1z);
             dAccumVirialLocal(vLoc, vx, vy, vz, f2x, f2y, f2z);
             dAccumVirialLocal(vLoc, wx, wy, wz, f3x, f3y, f3z);
+          }
+        } else {
+          const double invULen = 1.0 / sqrt(ux * ux + uy * uy + uz * uz);
+          const double invVLen = 1.0 / sqrt(vx * vx + vy * vy + vz * vz);
+          const double dotW = wx * (ux * invULen + vx * invVLen) +
+                              wy * (uy * invULen + vy * invVLen) +
+                              wz * (uz * invULen + vz * invVLen);
+          const double signS = (dotW > 0.0) ? -1.0 : 1.0;
+          const double s = signS * sAbs;
+          if (computeEnergy) {
+            eLocal = coeff.k * (coeff.c0 + coeff.c1 * s + coeff.c2 * (2.0 * s * s - 1.0));
+          }
+
+          if (sAbs > 1.0e-12) {
+            const double g = -coeff.k * (coeff.c1 + 4.0 * coeff.c2 * s) * (cosAng / s);
+            double c1x, c1y, c1z, c2x, c2y, c2z;
+            dCross(vx, vy, vz, gux, guy, guz, c1x, c1y, c1z);
+            dCross(gux, guy, guz, ux, uy, uz, c2x, c2y, c2z);
+            const double f1x = g * c1x, f1y = g * c1y, f1z = g * c1z;
+            const double f2x = g * c2x, f2y = g * c2y, f2z = g * c2z;
+            const double f3x = g * gvx, f3y = g * gvy, f3z = g * gvz;
+            dAddAtomForce(fx, fy, fz, term.s0, f1x + f2x + f3x, f1y + f2y + f3y, f1z + f2z + f3z);
+            dAddAtomForce(fx, fy, fz, term.s1, -f1x, -f1y, -f1z);
+            dAddAtomForce(fx, fy, fz, term.s2, -f2x, -f2y, -f2z);
+            dAddAtomForce(fx, fy, fz, term.s3, -f3x, -f3y, -f3z);
+            if (computeVirial) {
+              dAccumVirialLocal(vLoc, ux, uy, uz, f1x, f1y, f1z);
+              dAccumVirialLocal(vLoc, vx, vy, vz, f2x, f2y, f2z);
+              dAccumVirialLocal(vLoc, wx, wy, wz, f3x, f3y, f3z);
+            }
           }
         }
       }

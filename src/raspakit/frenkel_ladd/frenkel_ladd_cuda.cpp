@@ -127,8 +127,12 @@ struct GPUBondTermHost
 
 struct GPUBondCoeffHost
 {
+  int style{};
+  int pad{};
   double k{};
   double r0{};
+  double p3{};
+  double p4{};
 };
 
 struct GPUAngleTermHost
@@ -165,9 +169,15 @@ struct GPUDihedralTermHost
 
 struct GPUDihedralCoeffHost
 {
-  double k{};
+  int style{};
   int signD{};
   int periodicityN{};
+  int pad{};
+  double p0{};
+  double p1{};
+  double p2{};
+  double p3{};
+  double p4{};
 };
 
 struct GPUImproperGroupHost
@@ -194,6 +204,8 @@ struct GPUFallbackImproperHost
 
 struct GPUImproperCoeffHost
 {
+  int style{};
+  int pad{};
   double k{};
   double c0{};
   double c1{};
@@ -903,7 +915,8 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
     std::vector<GPUBondCoeffHost> bondCoeffsHost(cpu.bondCoeffsFlat.size());
     for (std::size_t k = 0; k < cpu.bondCoeffsFlat.size(); ++k)
     {
-      bondCoeffsHost[k] = GPUBondCoeffHost{cpu.bondCoeffsFlat[k].kKcalMolA2, cpu.bondCoeffsFlat[k].r0A};
+      const FLBondCoeff& bc = cpu.bondCoeffsFlat[k];
+      bondCoeffsHost[k] = GPUBondCoeffHost{static_cast<int>(bc.style), 0, bc.kKcalMolA2, bc.r0A, bc.param3, bc.param4};
     }
     uploadVec(this->d_bonds, bondsHost);
     uploadVec(this->d_bondCoeffs, bondCoeffsHost);
@@ -925,8 +938,7 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
     for (std::size_t k = 0; k < cpu.angleCoeffsFlat.size(); ++k)
     {
       const FLAngleCoeff& c = cpu.angleCoeffsFlat[k];
-      angleCoeffsHost[k] =
-          GPUAngleCoeffHost{c.style == FLAngleStyle::Fourier ? 1 : 0, c.periodicityN, c.kOrC, c.c0OrB, c.c1, c.c2};
+      angleCoeffsHost[k] = GPUAngleCoeffHost{static_cast<int>(c.style), c.periodicityN, c.kOrC, c.c0OrB, c.c1, c.c2};
     }
     uploadVec(this->d_angles, anglesHost);
     uploadVec(this->d_angleCoeffs, angleCoeffsHost);
@@ -950,7 +962,20 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
     for (std::size_t k = 0; k < cpu.dihedralCoeffsFlat.size(); ++k)
     {
       const FLDihedralCoeff& c = cpu.dihedralCoeffsFlat[k];
-      dihedralCoeffsHost[k] = GPUDihedralCoeffHost{c.kKcalMol, c.signD, c.periodicityN};
+      if (c.style == FLDihedralStyle::Opls)
+      {
+        const double k1 = c.kKcalMol;
+        const double k2 = c.k2KcalMol;
+        const double k3 = c.k3KcalMol;
+        const double k4 = c.k4KcalMol;
+        dihedralCoeffsHost[k] = GPUDihedralCoeffHost{
+            1, 1, 1, 0, 0.5 * k1 + k2 + 0.5 * k3, 0.5 * k1 - 1.5 * k3, -k2 + 4.0 * k4, 2.0 * k3, -4.0 * k4};
+      }
+      else
+      {
+        dihedralCoeffsHost[k] = GPUDihedralCoeffHost{
+            0, c.signD, c.periodicityN, 0, c.kKcalMol, c.kKcalMol * static_cast<double>(c.signD), 0.0, 0.0, 0.0};
+      }
     }
     uploadVec(this->d_dihedrals, dihedralsHost);
     uploadVec(this->d_dihedralCoeffs, dihedralCoeffsHost);
@@ -1033,7 +1058,7 @@ struct FLCudaForceFieldBackend final : FLForceFieldEvaluator::FLDeviceBackend
     for (std::size_t k = 0; k < cpu.improperCoeffsFlat.size(); ++k)
     {
       const FLImproperCoeff& c = cpu.improperCoeffsFlat[k];
-      improperCoeffsHost[k] = GPUImproperCoeffHost{c.kKcalMol, c.c0, c.c1, c.c2};
+      improperCoeffsHost[k] = GPUImproperCoeffHost{static_cast<int>(c.style), 0, c.kKcalMol, c.c0, c.c1, c.c2};
     }
     uploadVec(this->d_impGroups, impGroupsHost);
     uploadVec(this->d_fallbackImpropers, fallbackImpHost);
