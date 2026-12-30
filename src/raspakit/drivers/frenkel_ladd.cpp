@@ -578,16 +578,27 @@ FrenkelLaddDriverSettings FrenkelLaddDriver::parseSettingsJson(const nlohmann::j
              caseInSensStringCompare(thStr, "COMProjectedLangevin"))
     {
       cfg.thermostatKind = 1;
-      if (!cfg.modelExplicitlySet)
-      {
-        cfg.model = std::string(FrenkelLadd::kProjectedLangevinModelId);
-      }
     }
     else
     {
       throw std::invalid_argument(
           std::format("[FrenkelLadd]: unknown Thermostat '{}' (expected GlobalCSVR or ProjectedLangevin)", thStr));
     }
+  }
+  // Old input files can specify the baseline method ID without naming its thermostat.
+  else if (cfg.model == FrenkelLadd::kBaselineCsvrModelId)
+  {
+    cfg.thermostatKind = 0;
+  }
+  if (!cfg.modelExplicitlySet)
+  {
+    cfg.model = std::string(cfg.thermostatKind == 1 ? FrenkelLadd::kProjectedLangevinModelId
+                                                    : FrenkelLadd::kBaselineCsvrModelId);
+  }
+  else if ((cfg.thermostatKind == 0 && cfg.model == FrenkelLadd::kProjectedLangevinModelId) ||
+           (cfg.thermostatKind == 1 && cfg.model == FrenkelLadd::kBaselineCsvrModelId))
+  {
+    throw std::invalid_argument("[FrenkelLadd]: Thermostat and Model identify different switching protocols");
   }
 
   if (flBlock.contains("MsdThermostat"))

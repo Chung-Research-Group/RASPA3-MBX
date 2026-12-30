@@ -32,6 +32,39 @@ std::optional<std::filesystem::path> findReferenceArchiveRoot()
 }
 }  // namespace
 
+TEST(FrenkelLadd, default_fire_projected_langevin_and_explicit_overrides)
+{
+  using namespace FrenkelLadd;
+  const FLSwitchingSettings defaults{};
+  EXPECT_EQ(defaults.optimizer, FLOptimizerKind::FIRE);
+  EXPECT_EQ(defaults.thermostat, FLThermostatKind::ProjectedLangevin);
+  EXPECT_EQ(defaults.model, kProjectedLangevinModelId);
+
+  for (const auto* mode : {"FullPipeline", "FixedCellFromReference"})
+  {
+    const auto parse = [mode](nlohmann::json cfg)
+    {
+      cfg["Mode"] = mode;
+      return FrenkelLaddDriver::parseSettingsJson(cfg, std::filesystem::current_path());
+    };
+    const auto opts = parse(nlohmann::json::object());
+    EXPECT_EQ(opts.optimizerKind, 0);
+    EXPECT_EQ(opts.thermostatKind, 1);
+    EXPECT_EQ(opts.msdThermostatKind, 0);
+    EXPECT_EQ(opts.model, kProjectedLangevinModelId);
+    EXPECT_EQ(parse({{"MsdThermostat", "Match"}}).msdThermostatKind, 1);
+    const auto legacy = parse({{"Thermostat", "GlobalCSVR"}, {"Optimizer", "LBFGS"}, {"MsdThermostat", "Match"}});
+    EXPECT_EQ(legacy.thermostatKind, 0);
+    EXPECT_EQ(legacy.msdThermostatKind, 0);
+    EXPECT_EQ(legacy.model, kBaselineCsvrModelId);
+    EXPECT_EQ(legacy.optimizerKind, 1);
+    EXPECT_EQ(parse({{"Model", "R2-P-v1-cp01"}}).thermostatKind, 0);
+    EXPECT_EQ(parse({{"Thermostat", "ProjectedLangevin"}}).model, opts.model);
+    EXPECT_THROW(parse({{"Thermostat", "ProjectedLangevin"}, {"Model", "R2-P-v1-cp01"}}), std::invalid_argument);
+    EXPECT_THROW(parse({{"Thermostat", "CSVR"}, {"Model", "R2-P-v1-langevin-comproj"}}), std::invalid_argument);
+  }
+}
+
 TEST(FrenkelLadd, sha256_matches_standard_vectors)
 {
   EXPECT_EQ(FrenkelLadd::sha256HexString(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -759,6 +792,7 @@ TEST(FrenkelLadd, r2p_replication_7680_stored_reference_smoke_md_and_preparation
   smokeCfg.seed = 29511403ull;
   smokeCfg.monitorStride = 20uz;
   smokeCfg.runPostSwitchQuench = true;
+  smokeCfg.thermostat = FLThermostatKind::GlobalCSVR;
   smokeCfg.model = "R2-P-v1-cp01";
 
   const FLSwitchingRunOutput smokeOut = runFixedCellSwitchingFromStoredReference(pair1Dir, tmpSmokeDir, smokeCfg);
@@ -945,6 +979,7 @@ TEST(FrenkelLadd, cuda_gpu_single_point_gate_and_resident_switching_equivalence)
     cpuCfg.runPostSwitchQuench = true;
     cpuCfg.numThreads = 8uz;
     cpuCfg.useGPU = false;
+    cpuCfg.thermostat = FLThermostatKind::GlobalCSVR;
     cpuCfg.model = "R2-P-v1-cp01";
 
     FLSwitchingSettings gpuCfg = cpuCfg;
@@ -1850,6 +1885,102 @@ TEST(FrenkelLadd, workflow_gpu_resident_fire_lbfgs_nph_msd_and_full_pipeline)
   }
 }
 
+TEST(FrenkelLadd, hmof_amide_ether_and_terminal_fluoride)
+{
+  using namespace FrenkelLadd;
+  const std::string cif = R"(data_fragments
+_cell_length_a 35
+_cell_length_b 35
+_cell_length_c 35
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_Cartn_x
+_atom_site_Cartn_y
+_atom_site_Cartn_z
+C1 C 10 10 10
+O1 O 11.22 10 10
+N1 N 9.32 11.17 10
+H1 H 9.45 9.06 10
+H2 H 9.83 12.05 10
+H3 H 8.3 11.17 10
+C2 C 20 10 10
+O2 O 21.42 10 10
+C3 C 21.9 11.34 10
+Cr1 Cr 10 20 10
+F1 F 11.91 20 10
+loop_
+_geom_bond_atom_site_label_1
+_geom_bond_atom_site_label_2
+_geom_bond_distance
+C1 O1 1.22
+C1 N1 1.35
+C1 H1 1.09
+N1 H2 1.02
+N1 H3 1.02
+C2 O2 1.42
+O2 C3 1.42
+Cr1 F1 1.91
+)";
+  FLCifBuildOptions opts{};
+  opts.overrides = {{"hmof_typing", true}, {"CO", {{"q0", 1.26}}}, {"atom_type_overrides", {{"Cr1", "Cr6f3"}}}};
+  const auto f = buildFrameworkFromCIFString(cif, opts, "fragments.cif");
+  ASSERT_EQ(f.siteTypeNames.size(), 11uz);
+  EXPECT_EQ(f.siteTypeNames[0], "C_2");
+  EXPECT_EQ(f.siteTypeNames[1], "O_2");
+  EXPECT_EQ(f.siteTypeNames[2], "N_R");
+  EXPECT_EQ(f.siteTypeNames[7], "O_3");
+  bool amide = false, fluoride = false;
+  for (const auto& [id, bond] : f.ffParams.bonds)
+  {
+    if (std::abs(bond.r0A - 1.2194547241544) < 1.0e-10) amide = true;
+    const double rCrF =
+        1.28 + 0.668 -
+        1.28 * 0.668 * std::pow(std::sqrt(3.415) - std::sqrt(10.874), 2) / (1.28 * 3.415 + 0.668 * 10.874);
+    if (std::abs(bond.r0A - rCrF) < 1.0e-10) fluoride = true;
+  }
+  EXPECT_TRUE(amide);
+  EXPECT_TRUE(fluoride);
+}
+
+TEST(FrenkelLadd, terminal_carbonyl_keeps_uff_bond_under_carboxylate_fit)
+{
+  using namespace FrenkelLadd;
+  const std::string cif = R"(data_carbonyl
+_cell_length_a 30
+_cell_length_b 30
+_cell_length_c 30
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_Cartn_x
+_atom_site_Cartn_y
+_atom_site_Cartn_z
+C1 C 10.0 10.0 10.0
+O1 O 11.22 10.0 10.0
+H1 H 9.45 10.94 10.0
+H2 H 9.45 9.06 10.0
+)";
+  FLCifBuildOptions fitted{};
+  fitted.overrides = nlohmann::json::object();
+  fitted.overrides["CO"] = {{"q0", 1.26163}, {"scale", 1.3}};
+  const auto regular = buildFrameworkFromCIFString(cif, {}, "carbonyl.cif");
+  const auto edited = buildFrameworkFromCIFString(cif, fitted, "carbonyl.cif");
+  ASSERT_EQ(regular.data.bonds.size(), 3uz);
+  ASSERT_EQ(regular.ffParams.bonds.size(), edited.ffParams.bonds.size());
+  for (const auto& [id, coeff] : regular.ffParams.bonds)
+  {
+    EXPECT_DOUBLE_EQ(coeff.r0A, edited.ffParams.bonds.at(id).r0A);
+    EXPECT_DOUBLE_EQ(coeff.kKcalMolA2, edited.ffParams.bonds.at(id).kKcalMolA2);
+  }
+}
+
 TEST(FrenkelLadd, cif_uff4mof_default_r2p_oracle_symmetry_and_full_pipeline)
 {
   using namespace FrenkelLadd;
@@ -1927,6 +2058,17 @@ TEST(FrenkelLadd, cif_uff4mof_default_r2p_oracle_symmetry_and_full_pipeline)
       buildOpts.overrides = nlohmann::json::parse(fitIn);
     }
     const FLCifBuildResult cifBuilt = buildFrameworkFromCIF(cifPath, buildOpts);
+
+    // Isostructural TiMg2 trimers must keep the UFF4MOF framework Mg radius.
+    std::string mgCif = cifOut.str();
+    for (std::size_t pos = 0; (pos = mgCif.find(" Co ", pos)) != std::string::npos; pos += 4)
+      mgCif.replace(pos, 4, " Mg ");
+    const auto mgNode = buildFrameworkFromCIFString(mgCif, buildOpts, "TiMg2.cif");
+    EXPECT_EQ(std::ranges::count(mgNode.siteTypeNames, "Mg6f3"), 48);
+    auto explicitMg = buildOpts;
+    explicitMg.overrides["atom_type_overrides"]["element:Mg"] = "Mg6";
+    const auto genericMg = buildFrameworkFromCIFString(mgCif, explicitMg, "Mg_override.cif");
+    EXPECT_EQ(std::ranges::count(genericMg.siteTypeNames, "Mg6"), 48);
 
     ASSERT_EQ(cifBuilt.data.atoms.size(), 960uz);
     EXPECT_EQ(cifBuilt.data.atomTypes, 6uz);

@@ -68,11 +68,11 @@ export struct FrenkelLaddDriverSettings
   bool threadsExplicitlySet{false};
   bool useGPU{false};
   bool deviceExplicitlySet{false};
-  std::uint8_t thermostatKind{0};     // 0 = GlobalCSVR, 1 = ProjectedLangevin
+  std::uint8_t thermostatKind{1};     // 0 = GlobalCSVR, 1 = ProjectedLangevin
   std::uint8_t msdThermostatKind{0};  // 0 = GlobalCSVR, 1 = ProjectedLangevin
   bool matchMsdThermostat{false};
   std::uint8_t barostatMode{0};   // 0 = Triclinic, 1 = Anisotropic, 2 = Isotropic, 3 = FixedCell
   std::uint8_t optimizerKind{0};  // 0 = FIRE (LAMMPS default), 1 = LBFGS
   bool modelExplicitlySet{false};
-  std::string model{"R2-P-v1-cp01"};
+  std::string model{"R2-P-v1-langevin-comproj"};
 };

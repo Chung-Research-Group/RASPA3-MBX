@@ -1053,6 +1053,10 @@ FLSwitchingSession::FLSwitchingSession(const FLEinsteinAnchor& anchor, const FLS
   {
     throw std::invalid_argument("[FrenkelLadd]: invalid FLSwitchingSettings");
   }
+  if (settings.thermostat == FLThermostatKind::GlobalCSVR && settings.model == kProjectedLangevinModelId)
+  {
+    throw std::invalid_argument("[FrenkelLadd]: GlobalCSVR cannot use the ProjectedLangevin method ID");
+  }
   if (settings.thermostat == FLThermostatKind::ProjectedLangevin &&
       (settings.model.empty() || settings.model == kBaselineCsvrModelId))
   {
@@ -2086,6 +2090,7 @@ FLSwitchingRunOutput runFixedCellSwitchingFromStoredReference(const std::filesys
     if (cond.contains("model") && cond["model"].is_string())
     {
       settings.model = cond["model"].get<std::string>();
+      if (settings.model == kBaselineCsvrModelId) settings.thermostat = FLThermostatKind::GlobalCSVR;
     }
     if (cond.contains("replication") && cond["replication"].contains("nrep"))
     {

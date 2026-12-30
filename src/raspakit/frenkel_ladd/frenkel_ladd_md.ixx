@@ -157,9 +157,9 @@ struct FLSwitchingSettings
   bool runPostSwitchQuench{true};
   std::size_t numThreads{1};
   bool useGPU{false};
-  FLThermostatKind thermostat{FLThermostatKind::GlobalCSVR};
+  FLThermostatKind thermostat{FLThermostatKind::ProjectedLangevin};
   FLOptimizerKind optimizer{FLOptimizerKind::FIRE};
-  std::string model{"R2-P-v1-cp01"};
+  std::string model{kProjectedLangevinModelId};
 };
 
 struct FLCOMCheckSummary

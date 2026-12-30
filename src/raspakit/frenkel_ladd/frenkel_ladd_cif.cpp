@@ -1552,6 +1552,27 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
     }
   }
 
+  // Detect R2-P fit block (either top-level dry_fit.json keys or nested under "r2p_fit").
+  const nlohmann::json* r2pFit = nullptr;
+  if (ov.is_object())
+  {
+    if (ov.contains("r2p_fit") && ov.at("r2p_fit").is_object())
+    {
+      r2pFit = &ov.at("r2p_fit");
+    }
+    else if (ov.contains("Ti_mu3") || ov.contains("Ti_carboxylate") || ov.contains("MII_mu3") ||
+             ov.contains("MII_carboxylate") || ov.contains("CO") || ov.contains("O_C_O"))
+    {
+      r2pFit = &ov;
+    }
+  }
+
+  // The hMOF library uses lammps-interface UFF4MOF terms with the node and
+  // linker bond orders of its building blocks. The same typing can be requested
+  // without fitting any terms, e.g. for Cr3F controls.
+  const bool nodeFit = r2pFit != nullptr && r2pFit->contains("Ti_mu3") && r2pFit->contains("MII_mu3");
+  const bool hmof = ov.is_object() && ov.value("hmof_typing", nodeFit);
+
   // 3. Perceive <= 10-membered aromatic organic cycles, hybridizations, and bond orders.
   std::vector<bool> inAromaticCycle(nAtoms, false);
   for (std::size_t eIdx = 0; eIdx < edges.size(); ++eIdx)
@@ -1624,6 +1645,45 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
             }
           }
         }
+      }
+    }
+  }
+
+  // A bounded ring search misses the meso bridges of a porphyrin. Each
+  // sp2 bridge connects two pyrrole alpha carbons through conjugated bonds.
+  std::vector<bool> porphyrinN(nAtoms, false);
+  if (hmof)
+  {
+    auto pyrroleN = [&](std::size_t alpha)
+    {
+      if (sites[alpha].atomicNumber == 6 && inAromaticCycle[alpha] && adjEdges[alpha].size() == 3uz)
+      {
+        for (std::size_t e : adjEdges[alpha])
+        {
+          const std::size_t n = otherEndpoint(e, alpha);
+          if (edges[e].aromaticRing && sites[n].atomicNumber == 7) return n;
+        }
+      }
+      return nAtoms;
+    };
+    for (std::size_t i = 0; i < nAtoms; ++i)
+    {
+      if (inAromaticCycle[i] || sites[i].atomicNumber != 6 || adjEdges[i].size() != 3uz) continue;
+      std::array<std::size_t, 3> links{}, nitrogens{};
+      std::size_t count = 0;
+      for (std::size_t e : adjEdges[i])
+      {
+        const std::size_t n = pyrroleN(otherEndpoint(e, i));
+        if (n == nAtoms) continue;
+        links[count] = e;
+        nitrogens[count++] = n;
+      }
+      if (count != 2uz || nitrogens[0] == nitrogens[1]) continue;
+      inAromaticCycle[i] = true;
+      for (std::size_t j = 0; j < count; ++j)
+      {
+        edges[links[j]].aromaticRing = true;
+        porphyrinN[nitrogens[j]] = true;
       }
     }
   }
@@ -1855,6 +1915,40 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
     }
   }
 
+  // The hMOF CIFs may encode delocalized rings as alternating single
+  // and double bonds. Recover the building-block orders before generating
+  // any terms. Preserve explicit atom types and subsequent user overrides.
+  if (hmof)
+  {
+    for (auto& edge : edges)
+    {
+      if (edge.aromaticRing) edge.order = 1.5;
+      const bool carbonFirst = sites[edge.u].atomicNumber == 6;
+      const std::size_t c = carbonFirst ? edge.u : edge.v;
+      const std::size_t o = carbonFirst ? edge.v : edge.u;
+      if (sites[c].atomicNumber != 6 || sites[o].atomicNumber != 8 || adjEdges[c].size() != 3uz) continue;
+      if (adjEdges[o].size() == 1uz)
+      {
+        // Keep the amide C-N resonance, but use a localized C=O bond.
+        for (std::size_t e : adjEdges[c])
+        {
+          const std::size_t n = otherEndpoint(e, c);
+          if (sites[n].atomicNumber != 7) continue;
+          hyb[c] = hyb[o] = Hybridization::Sp2;
+          hyb[n] = Hybridization::Aromatic;
+          edge.order = 2.0;
+          edges[e].order = 1.5;
+        }
+      }
+      else if (adjEdges[o].size() == 2uz &&
+               std::ranges::any_of(adjEdges[o], [&](std::size_t e)
+                                   { return isMetalAtomicNumber(sites[otherEndpoint(e, o)].atomicNumber); }))
+      {
+        edge.order = 1.5;
+      }
+    }
+  }
+
   // 4. Assign UFF4MOF atom types (non-metals first so metal SBU rules can inspect neighboring O_2_z / O_3_f types).
   std::vector<std::string> siteTypes(nAtoms);
   for (std::size_t i = 0; i < nAtoms; ++i)
@@ -1884,6 +1978,7 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
       bool allMetals = (deg > 0uz);
       bool allMetalsOrH = (deg > 0uz);
       bool allMetalsOrC = (deg > 0uz);
+      bool anyMetal = false;
       bool allSiOrAl = (deg > 0uz);
       bool allZrOrHf = (deg > 0uz);
       for (std::size_t eIdx : adjEdges[i])
@@ -1891,6 +1986,7 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
         const std::size_t nbZ = sites[otherEndpoint(eIdx, i)].atomicNumber;
         const bool nbMetal = isMetalAtomicNumber(nbZ);
         if (!nbMetal) allMetals = false;
+        if (nbMetal) anyMetal = true;
         if (!nbMetal && nbZ != 1) allMetalsOrH = false;
         if (!nbMetal && nbZ != 6) allMetalsOrC = false;
         if (nbZ != 14 && nbZ != 13) allSiOrAl = false;
@@ -1929,7 +2025,7 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
         {
           siteTypes[i] = "O_3_z";
         }
-        else if (allMetalsOrC)
+        else if (allMetalsOrC && (anyMetal || !hmof))
         {
           siteTypes[i] = "O_2";
         }
@@ -2019,7 +2115,10 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
       const std::size_t nb = otherEndpoint(eIdx, i);
       if (siteTypes[nb] == "O_2_z") hasMu3Oxo = true;
       if (siteTypes[nb] == "O_3_f") hasMu4Oxo = true;
-      if (!edges[eIdx].orderFromCif)
+      // The hMOF Cr3F building block has a terminal Cr-F single bond.
+      if (hmof && z == 24 && sites[nb].atomicNumber == 9 && adjEdges[nb].size() == 1uz)
+        edges[eIdx].order = 1.0;
+      else if (!edges[eIdx].orderFromCif || (hmof && sites[nb].atomicNumber == 8))
       {
         const std::size_t nbZ = sites[nb].atomicNumber;
         if (isMetalAtomicNumber(nbZ))
@@ -2035,6 +2134,13 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
     const std::string& el = sites[i].element;
     const std::size_t deg = adjEdges[i].size();
 
+    if (el == "Zn" && deg == 4uz &&
+        std::ranges::all_of(adjEdges[i], [&](std::size_t e) { return porphyrinN[otherEndpoint(e, i)]; }))
+    {
+      siteTypes[i] = "Zn4+2";
+      for (std::size_t e : adjEdges[i]) edges[e].order = 1.0;
+      continue;
+    }
     if (el == "Zn" && deg == 4uz && hasMu4Oxo)
     {
       siteTypes[i] = "Zn3f2";  // Zn4O tetrahedral SBU (e.g. IRMOF-1 / MOF-5)
@@ -2050,7 +2156,23 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
       }
       if (el == "Mg" && uffDb.contains("Mg6"))
       {
-        siteTypes[i] = "Mg6";
+        // TiMg2(mu3-O) carboxylate nodes use the framework Mg6f3 radius.
+        // Preserve the generic Mg type for other environments and honor CIF types.
+        bool tiMg2 = false;
+        for (std::size_t eIdx : adjEdges[i])
+        {
+          const std::size_t oxo = otherEndpoint(eIdx, i);
+          if (siteTypes[oxo] != "O_2_z" || adjEdges[oxo].size() != 3uz) continue;
+          std::size_t nTi = 0, nMg = 0;
+          for (std::size_t mEdge : adjEdges[oxo])
+          {
+            const std::size_t zMetal = sites[otherEndpoint(mEdge, oxo)].atomicNumber;
+            if (zMetal == 22) ++nTi;
+            if (zMetal == 12) ++nMg;
+          }
+          if (nTi == 1uz && nMg == 2uz) tiMg2 = true;
+        }
+        siteTypes[i] = (tiMg2 && uffDb.contains("Mg6f3")) ? "Mg6f3" : "Mg6";
         continue;
       }
     }
@@ -2360,18 +2482,26 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
     data.atoms.push_back(atom);
   }
 
-  // Detect R2-P fit block (either top-level dry_fit.json keys or nested under "r2p_fit").
-  const nlohmann::json* r2pFit = nullptr;
-  if (ov.is_object())
+  // O_2 also labels terminal carbonyl oxygen. Only an O-C(-O)-C group
+  // with both oxygens bridging to metals belongs to the fitted carboxylate.
+  std::vector<bool> carboxylateO(nAtoms, false);
+  if (r2pFit != nullptr)
   {
-    if (ov.contains("r2p_fit") && ov.at("r2p_fit").is_object())
+    for (std::size_t i = 0; i < nAtoms; ++i)
     {
-      r2pFit = &ov.at("r2p_fit");
-    }
-    else if (ov.contains("Ti_mu3") || ov.contains("Ti_carboxylate") || ov.contains("MII_mu3") ||
-             ov.contains("MII_carboxylate") || ov.contains("CO") || ov.contains("O_C_O"))
-    {
-      r2pFit = &ov;
+      if (sites[i].atomicNumber != 6 || adjEdges[i].size() != 3uz) continue;
+      std::array<std::size_t, 3> oxygens{};
+      std::size_t nO = 0, nC = 0;
+      for (std::size_t ce : adjEdges[i])
+      {
+        const std::size_t o = otherEndpoint(ce, i);
+        if (sites[o].atomicNumber == 6) ++nC;
+        if (sites[o].atomicNumber != 8 || adjEdges[o].size() != 2uz) continue;
+        if (std::ranges::any_of(adjEdges[o], [&](std::size_t oe)
+                                { return isMetalAtomicNumber(sites[otherEndpoint(oe, o)].atomicNumber); }))
+          oxygens[nO++] = o;
+      }
+      if (nO == 2uz && nC == 1uz) carboxylateO[oxygens[0]] = carboxylateO[oxygens[1]] = true;
     }
   }
 
@@ -2463,13 +2593,13 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
 
       if (matchPair(isTi, isO2z))
         applyR2PBond("Ti_mu3");
-      else if (matchPair(isTi, isO2))
+      else if (matchPair(isTi, isO2) && (carboxylateO[edge.u] || carboxylateO[edge.v]))
         applyR2PBond("Ti_carboxylate");
       else if (matchPair(isDivalentMIIUffType, isO2z))
         applyR2PBond("MII_mu3");
-      else if (matchPair(isDivalentMIIUffType, isO2))
+      else if (matchPair(isDivalentMIIUffType, isO2) && (carboxylateO[edge.u] || carboxylateO[edge.v]))
         applyR2PBond("MII_carboxylate");
-      else if (matchPair(isCarboxC, isO2))
+      else if (matchPair(isCarboxC, isO2) && (carboxylateO[edge.u] || carboxylateO[edge.v]))
         applyR2PBond("CO");
     }
 
@@ -2708,11 +2838,11 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
             applyR2PAngle("mu_Ti_O");
           else if (isDivalentMIIUffType(tB) && matchOuter(isO2z, isO2))
             applyR2PAngle("mu_MII_O");
-          else if (isO2(tB) && matchOuter(isTi, isCarboxC))
+          else if (carboxylateO[b] && isO2(tB) && matchOuter(isTi, isCarboxC))
             applyR2PAngle("Ti_O_C");
-          else if (isO2(tB) && matchOuter(isDivalentMIIUffType, isCarboxC))
+          else if (carboxylateO[b] && isO2(tB) && matchOuter(isDivalentMIIUffType, isCarboxC))
             applyR2PAngle("MII_O_C");
-          else if (isCarboxC(tB) && isO2(tA) && isO2(tC))
+          else if (carboxylateO[a] && carboxylateO[c] && isCarboxC(tB) && isO2(tA) && isO2(tC))
             applyR2PAngle("O_C_O");
         }
 
@@ -3249,6 +3379,7 @@ FLCifBuildResult buildFrameworkFromCIFString(std::string_view cifContent, const 
                      {"net_charge_e", netChargeE},
                      {"special_lj", ff.specialLJ},
                      {"special_coul", ff.specialCoulomb},
+                     {"hmof_typing", hmof},
                      {"r2p_fit_applied", r2pFit != nullptr},
                      {"atom_types", std::move(atomTypesSummary)}};
 
