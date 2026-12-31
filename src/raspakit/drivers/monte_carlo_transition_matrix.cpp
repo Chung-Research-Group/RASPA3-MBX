@@ -15,6 +15,7 @@ import stringutils;
 import hardware_info;
 import archive;
 import mbx_restart;
+import mbx_engine;
 import graceful_shutdown;
 import system;
 import framework;

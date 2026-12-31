@@ -73,6 +73,7 @@ extern "C" unsigned long long raspa_generated_pip_gradient_calls() noexcept __at
 #include "gpu-pme/molecular_pcg.h"
 #if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
 extern "C" __attribute__((weak)) double* mbx_gpu_co2_exchange_field_split(double*) noexcept;
+extern "C" __attribute__((weak)) double* mbx_gpu_water_exchange_field_split(double*) noexcept;
 extern "C" __attribute__((weak)) void mbx_gpu_full_scf_counters(unsigned long long*, unsigned long long*) noexcept;
 #endif
 #include "gpu-pme/solver_switches.h"
@@ -1146,17 +1147,18 @@ struct FieldSplitScope
   double* previous{};
   bool cpuDipolesSafe{true};
 
-  explicit FieldSplitScope([[maybe_unused]] bool requested, [[maybe_unused]] bool mayUseCUDA)
+  explicit FieldSplitScope([[maybe_unused]] bool requested, [[maybe_unused]] bool mayUseCUDA,
+                           [[maybe_unused]] bool water)
   {
 #if defined(BUILD_MBX_GPU_PME) && defined(MBX_HAS_RASPA_MC_ELECTROSTATICS)
     if (!requested || !mayUseCUDA) return;
     cpuDipolesSafe = false;
 #if defined(__ELF__) && !defined(RASPA_MBX_DEVICE_ELECTROSTATICS)
-    if (mbx_gpu_co2_exchange_field_split)
+    exchange = water ? mbx_gpu_water_exchange_field_split : mbx_gpu_co2_exchange_field_split;
+    if (exchange)
     {
-      exchange = mbx_gpu_co2_exchange_field_split;
       previous = exchange(values);
-      cpuDipolesSafe = true;  // A full CO2 solve now always reports its own scalar.
+      cpuDipolesSafe = true;  // A supported full solve reports its scalar in values.
     }
 #endif
 #endif
@@ -2677,7 +2679,7 @@ MBXEngine::Terms MBXEngine::energy(const std::string& settings, const Host& host
     if (raspa_packed_terms_counters) raspa_packed_terms_counters(beginPacked.data());
     if (mbx_gpu_solver_diagnostic_counters) mbx_gpu_solver_diagnostic_counters(beginSolver.data());
     const FrameworkRequest request{options.reuseSiteFields, systemAtFault, capture};
-    FieldSplitScope fieldScope(splitFields, options.gpuPME && !slot.genericElectrostatics);
+    FieldSplitScope fieldScope(splitFields, options.gpuPME && !slot.genericElectrostatics, capabilities.water);
     terms = evaluate(*this, slot, bareHostEnergy, {}, nullptr, options.guestEwaldPermanent,
                      hostMode == Slot::HostMode::Field && gpuFramework ? &request : nullptr);
     if (raspa_mbx_local_real_dispersion_counts)
