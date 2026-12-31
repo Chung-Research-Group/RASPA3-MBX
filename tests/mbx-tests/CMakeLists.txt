@@ -133,6 +133,9 @@ if(Python3_Interpreter_FOUND)
     # (on the CPU; with --cuda the script also compares the device with it)
     add_test(NAME MBX.FrameworkTholeChargeDipole
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_framework_thole_cd.py" $<TARGET_FILE:raspa3>)
+    # The settings in effect for representative systems on the CPU, against effective_settings.json.
+    add_test(NAME MBX.EffectiveSettings
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_effective_settings.py" $<TARGET_FILE:raspa3>)
     if(RASPA_MBX_DEVICE_ELECTROSTATICS)
       # (the comparisons of unit_tests_mbx_device; the scripts below are those of the CUDA companion library)
     elseif(BUILD_MBX_GPU_PME)
