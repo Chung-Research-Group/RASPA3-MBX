@@ -55,6 +55,23 @@ jobs:
           # Check formatting of Python files in raspa/ directory
           black -l 120 --check raspa/
 
+  # The inventory of the MBX switches (docs/mbx-acceleration-audit.csv and .md) must agree with the sources.
+  # To fix a failure: python -B tools/mbx/audit_acceleration.py, then commit the files it writes.
+  mbx-switch-inventory:
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.x"
+      - name: check-mbx-switch-inventory
+        run: python -B tools/mbx/audit_acceleration.py --check
+
   test-cpp:
     permissions:
       contents: read
