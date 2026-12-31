@@ -156,7 +156,11 @@ void prepareWaterWindow(WaterRun& run)
   w.blocks.open("matrix-blocks.csv");
   w.exchanges.open("exchanges.csv");
   w.samples << "phase,cycle,N,volume_A3,U_kcal_mol,host_kcal_mol,hgLJ_kcal_mol,MBX_kcal_mol,"
-               "tail_kcal_mol,wwLJ_kcal_mol,charge_kcal_mol\n";
+               "tail_kcal_mol,wwLJ_kcal_mol,charge_kcal_mol,"
+               "MBX_1B_kcal_mol,MBX_2B_kcal_mol,MBX_3B_kcal_mol,MBX_4B_kcal_mol,MBX_disp_kcal_mol,"
+               "MBX_perm_kcal_mol,MBX_ind_kcal_mol,MBX_residual_kcal_mol,"
+               "MBX_perm_hw_kcal_mol,MBX_perm_ww_kcal_mol,MBX_ind_host_field_kcal_mol,"
+               "MBX_ind_water_field_kcal_mol,MBX_ind_solver_kcal_mol,field_split_valid\n";
   w.blocks << "phase,cycle,N,down,stay,up,hist,bias\n";
   w.exchanges << "cycle,step,old_N,new_N\n";
   if (!w.samples || !w.blocks || !w.exchanges) throw std::runtime_error("Cannot open water window logs");
@@ -182,10 +186,34 @@ void sampleWaterWindow(WaterRun& run)
   const auto charge =
       e.frameworkMoleculeCharge + e.moleculeMoleculeCharge + e.ewald_fourier + e.ewald_self + e.ewald_exclusion;
   const double cv = Units::EnergyToKCalPerMol;
+  // Rejected exchanges, HMC trajectories and strains can leave a trial as the last
+  // MBX evaluation. Query the retained coordinates and cell, never the last trial.
+  // Terms already use kcal/mol. Rigid windows omit the constant monomer energy.
+  MBXEngine::Terms terms{};
+  MBXEngine::FieldSplit fields{};
+  if (n == 0)
+    fields.valid = true;
+  else
+    (void)sys.mbxEnergyPrepared(0, {}, {}, &terms, false, nullptr, nullptr, nullptr, &fields);
+  terms[MBXEngine::OneBody] = 0.0;
+  const double residual = e.mbxEnergy * cv - MBXEngine::retainedEnergy(terms);
+  if (!std::isfinite(residual)) throw std::runtime_error("Nonfinite retained MBX water energy");
+
   w.samples << std::setprecision(16) << phase << ',' << cycle << ',' << n << ',' << sys.simulationBox.volume << ','
             << e.potentialEnergy() * cv << ',' << e.frameworkInternal * cv << ',' << e.frameworkMoleculeVDW * cv << ','
-            << e.mbxEnergy * cv << ',' << e.tail * cv << ',' << e.moleculeMoleculeVDW * cv << ',' << charge * cv
-            << '\n';
+            << e.mbxEnergy * cv << ',' << e.tail * cv << ',' << e.moleculeMoleculeVDW * cv << ',' << charge * cv;
+  for (const double value : terms) w.samples << ',' << value;
+  w.samples << ',' << residual;
+  if (fields.valid)
+  {
+    w.samples << ',' << fields.permanentHostGuest << ','
+              << terms[MBXEngine::PermanentElectrostatics] - fields.permanentHostGuest << ','
+              << fields.inducedByHostField << ','
+              << terms[MBXEngine::InducedElectrostatics] - fields.inducedByHostField - fields.solverCorrection << ','
+              << fields.solverCorrection << ",1\n";
+  }
+  else
+    w.samples << ",,,,,,0\n";  // Backend without field attribution. All seven terms are still available.
   if (cycle == 1 || cycle % 100 == 0 ||
       cycle == (prod ? run.numberOfProductionCycles : run.numberOfEquilibrationCycles))
   {

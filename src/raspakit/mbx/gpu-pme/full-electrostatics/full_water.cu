@@ -117,7 +117,8 @@ void check(cudaError_t status, const char* context) {
 using full_electrostatics::Buffer;
 
 struct TensorPair { double3 r; double radial, iso; int source; };
-struct Steps { double r2, next_r2, pap, ep, ei, ext, xr; induction_checks::State convergence; };
+static thread_local double* fieldSplit = nullptr;
+struct Steps { double r2, next_r2, pap, ep, ei, ext, xr, hostDot; induction_checks::State convergence; };
 
 // The four periodic indices are distinguished even when H1 and H2 match.
 struct DampingTable {
@@ -677,6 +678,12 @@ void matvec(Work& w,int n,double self,const double* v,cudaStream_t mainStream=nu
 #include "water_predictor_step.cuh"
 }  // namespace water_full
 
+extern "C" double* mbx_gpu_water_exchange_field_split(double* output) noexcept {
+    double* previous = water_full::fieldSplit;
+    water_full::fieldSplit = output;
+    return previous;
+}
+
 extern "C" int mbx_gpu_framework_water_caches_v1(int incremental) noexcept {
     const bool old=water_full::incrementalCellsRequested;
     water_full::incrementalCellsRequested=incremental!=0;
@@ -1002,13 +1009,28 @@ static void solveWater(bool withFramework,int nmol,const double* xyz,const doubl
     // MBX counts the first half of q * phi_host in ep. Report the other
     // half separately, independent of the induced dipole energy.
     if(withFramework) dot(w,n,w.charge.p,cell.phi,&s->ext);
+    // Attribute the mutual response using the same physical dipoles as the
+    // total induction energy. This diagnostic does not require a second SCF.
+    const bool split=withFramework && fieldSplit;
+    if(split) {
+        if(!variational) check(cudaMemset(&s->xr,0,sizeof(double)),"clear water variational correction");
+        dot(w,dims,exact?w.physical.p:w.mu.p,reinterpret_cast<const double*>(cell.field),&s->hostDot);
+    }
     finish_energy<<<1,1>>>(s,coulomb,withFramework);
     // (a kernel above that did not start leaves the energies of an earlier call in its buffers)
     check(cudaGetLastError(),"launch water electrostatic kernels");
     static_assert(offsetof(Steps,ext)==offsetof(Steps,ep)+2*sizeof(double));
     static_assert(offsetof(Steps,xr)==offsetof(Steps,ep)+3*sizeof(double));
-    double result[4];
-    check(cudaMemcpy(result,&s->ep,(variational ? 4 : withFramework ? 3 : 2)*sizeof(double),cudaMemcpyDeviceToHost),"water electrostatic energies");
+    static_assert(offsetof(Steps,hostDot)==offsetof(Steps,ep)+4*sizeof(double));
+    double result[5];
+    const int outputs=split ? 5 : variational ? 4 : withFramework ? 3 : 2;
+    check(cudaMemcpy(result,&s->ep,outputs*sizeof(double),cudaMemcpyDeviceToHost),"water electrostatic energies");
+    if(split) {
+        fieldSplit[0]=-0.5*coulomb*result[4];
+        fieldSplit[1]=-0.5*coulomb*result[3];
+        if(!std::isfinite(fieldSplit[0]) || !std::isfinite(fieldSplit[1]))
+            throw std::runtime_error("nonfinite MBX CUDA water field decomposition");
+    }
     *eperm=result[0]; *eind=result[1];
     if(withFramework) *eperm_ext=result[2];
     if(trialPCG) {

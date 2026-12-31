@@ -47,7 +47,7 @@ Keep each segment in a fresh directory with the same input, topology, executable
 
 To continue, unset the old stop condition and set `RASPA_WT_RESUME` to the absolute path of the numbered `.bin` file. Keep `RASPA_WT_SAVE=1`. Do not use the ordinary binary restart switch. The driver checks the saved window, counters, model options and recomputed energy before sampling. This format is for continuation within the same build.
 
-- `water-tmmc.csv` records energy components in kcal/mol and volume in Å³.
+- `water-tmmc.csv` records each retained configuration after guest, host and optional strain moves, in equilibration and production. Energies are in kcal/mol of simulation cells and the volume is in Å³. The first 11 columns are unchanged. Read columns by name.
 - `matrix-blocks.csv` records cumulative down, stay and up counts by stage. Use production increments for analysis. `exchanges.csv` contains only the starting occupancy.
 - `uff-hmc.csv` records trial and acceptance diagnostics when tracing is enabled. `uff-cell.csv` records strain trials when enabled.
 
@@ -60,3 +60,21 @@ python3 tests/mbx-tests/verify_water_checkpoint.py full first resumed
 ```
 
 For the last command, run the same seed continuously and in two segments. Stop the first segment partway into production and resume in a new directory with tracing enabled. Compare the time series, HMC and cell decisions, and checkpoint counters. The standalone shell test requires a C++20 compiler. The damping test can also run on CPU by omitting `--cuda`.
+
+
+### Fixed-loading energy log
+
+The driver appends the following columns whenever it writes a water window. No additional input flag is needed. The normal energy log and the binary checkpoint format are unchanged.
+
+| Columns (energy suffix _kcal_mol) | Meaning |
+| --- | --- |
+| MBX_1B, MBX_2B, MBX_3B, MBX_4B | Retained monomer term (zero for rigid water), short-range two-, three- and four-body terms. The MB-pol model has no explicit four-body polynomial. |
+| MBX_disp, MBX_perm, MBX_ind | Dispersion, permanent electrostatics and induction of the interacting system. |
+| MBX_residual | Running MBX energy minus the sum of these seven terms. Check this signed discrepancy before averaging. |
+| MBX_perm_hw, MBX_perm_ww | Framework–water and water–water contributions to permanent electrostatics. |
+| MBX_ind_host_field, MBX_ind_water_field, MBX_ind_solver | Induction attributed to each permanent field and the variational correction, if present. |
+| field_split_valid (no suffix) | 1 for available subcomponents. With 0 the five field entries are empty and the main terms remain available. |
+
+The subcomponents sum to their respective totals. Do not add them again. The induction contributions use the same induced dipoles in the combined field, with the host share given by −½ Σ μᵢ · Eᵢ(host) in consistent units. Removing the host and solving for new dipoles answers a different question. The short-range polynomials alone do not give the complete two- or three-body interaction. Framework internal energy and framework–water LJ remain in their original columns.
+
+The retained-state query uses an exact cache entry when available. A missing decomposition may require another energy evaluation. Use the updated CUDA companion for water field attribution. Check the validity flag when using another backend or an older companion. Divide extensive energies by N only for nonempty cells and multiply by 4.184 to convert kcal to kJ.
