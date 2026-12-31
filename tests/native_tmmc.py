@@ -747,6 +747,7 @@ def check_fractional_exchange(binary, deck, work, env):
     assert stats == continued
     counts = stats["fractionalIdentityExchange"]
     assert len(counts) == 4
+    assert sum(count["accepted"] for count in counts) > 0
     for walker, count in enumerate(counts):
         def trace(directory, start):
             data = (directory / "tmmc" / f"fractional_w{walker}_from{start}.bin").read_bytes()
@@ -756,7 +757,12 @@ def check_fractional_exchange(binary, deck, work, env):
         assert len(rows) == 1 + 200 * 25 and rows[0][2] == 0
         events = [row[2] for row in rows]
         assert count["trials"] == events.count(4) + events.count(5)
-        assert count["accepted"] == events.count(5) > 0
+        assert count["accepted"] == events.count(5)
+        # The exchange needs an integer molecule as its partner. The bias of this short equilibration is
+        # not converged and can keep a walker at N = 0, where every trial is refused.
+        assert not any(row[0] == 0 and row[2] == 5 for row in rows)
+        with_partner = sum(row[0] > 0 and row[2] in (4, 5) for row in rows)
+        assert count["accepted"] > 0 or with_partner < 20, (walker, count, with_partner)
         assert 2 not in events and 3 not in events
         for old, new in zip(rows, rows[1:]):
             if new[2] in (2, 3, 4, 5):
