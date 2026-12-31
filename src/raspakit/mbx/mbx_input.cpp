@@ -19,6 +19,7 @@ import interpolation_energy_grid;
 import cbmc_external_energy;
 import mc_moves_move_types;
 import mbx_engine;
+import mbx_system_description;
 import system;
 
 #include "mbx/acceleration_plan.inc"
@@ -519,6 +520,9 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
       throw std::invalid_argument("PrintHostGuestTerms requires an oriented MBX Monte Carlo framework");
     execution.requested.emplace("PrintHostGuestTerms", requested);
   }
+  // The declared species and the host, which stay as they are while the options are read. The settings of the
+  // run that a description also holds change below: the plan describes the system again when it resolves.
+  const raspa_mbx::SystemDescriptor kind = describeMBXSystem(current);
   if (enabled)
   {
     // Derive the Hamiltonian marker only from Systems[]. Never allow a settings file
@@ -528,9 +532,8 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
       throw std::invalid_argument("raspa_permanent_only is reserved. Use MBXPolarization in Systems[].");
     if (!polarization.value_or(true))
     {
-      if (!ordinaryMC || run.numberOfSystems != 1 || !current.framework || !current.framework->rigid ||
-          hasExternalField || current.components.size() != 1 || !current.components.front().rigid ||
-          current.components.front().name != "co2" || effectiveBlockLength || flexibleWater)
+      if (!ordinaryMC || run.numberOfSystems != 1 || !kind.rigidFramework() || hasExternalField || !kind.single() ||
+          !kind.guestRigid || !kind.model.co2 || effectiveBlockLength || flexibleWater)
         throw std::invalid_argument(
             "MBXPolarization=false requires single-box Monte Carlo with rigid co2 in a rigid framework, "
             "no external field and MBXCBMCBlockLength=0.");
@@ -570,19 +573,17 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
     // The fixed-population water driver owns its checkpoints.
     const char* saveWindow = std::getenv("RASPA_WT_SAVE");
     if (mbxTMMC && (!saveWindow || std::string_view(saveWindow) != "1" || !run.writeBinaryRestartEvery ||
-                    current.components.size() != 1 || current.components.front().name != "h2o" ||
-                    current.components.front().atoms.size() != 3 || !value.contains("MBXFrameworkMDSteps") ||
-                    !value.contains("MacroStateMinimumNumberOfMolecules") ||
+                    !kind.pureWater() || current.components.front().atoms.size() != 3 ||
+                    !value.contains("MBXFrameworkMDSteps") || !value.contains("MacroStateMinimumNumberOfMolecules") ||
                     !value.contains("MacroStateMaximumNumberOfMolecules") ||
                     value.at("MacroStateMinimumNumberOfMolecules") != value.at("MacroStateMaximumNumberOfMolecules")))
       throw std::invalid_argument(
           "TMMC with MBXFrameworkTopology requires one fixed loading of rigid water, host HMC, "
           "RASPA_WT_SAVE=1 and a positive WriteBinaryRestartEvery");
-    if ((!ordinaryMC && !mbxTMMC) || run.numberOfSystems != 1 || !current.framework || !current.framework->rigid ||
-        current.components.size() != 1 || !current.components.front().rigid || effectiveBlockLength ||
-        hasExternalField || run.restartFromBinary || (!mbxTMMC && run.writeBinaryRestartEvery) || plan->tune ||
-        !value.at("MBXFrameworkTopology").is_string() || !polarization.value_or(true) ||
-        !mutualInduction.value_or(true))
+    if ((!ordinaryMC && !mbxTMMC) || run.numberOfSystems != 1 || !kind.rigidFramework() || !kind.single() ||
+        !kind.guestRigid || effectiveBlockLength || hasExternalField || run.restartFromBinary ||
+        (!mbxTMMC && run.writeBinaryRestartEvery) || plan->tune || !value.at("MBXFrameworkTopology").is_string() ||
+        !polarization.value_or(true) || !mutualInduction.value_or(true))
       throw std::invalid_argument(
           "MBXFrameworkTopology needs one fresh MC or fixed-N water TMMC system, CIF, one rigid "
           "species and mutual induction. For ordinary MC, set WriteBinaryRestartEvery=0. No blocks or AutoTune.");
@@ -687,10 +688,8 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   if (const auto mode = cacheOption("MBXGPUFlexibleWaterPressureVirial"))
   {
     // Rigid bulk water may opt in on the CUDA trial backend. Its default stays the native analytic virial.
-    const bool rigidBulkWater = !flexibleWater && enabled && run.monteCarlo && !current.framework &&
-                                !hasExternalField && current.components.size() == 1 &&
-                                current.components.front().rigid && current.components.front().name == "h2o" &&
-                                (useGPUPME || run.restartFromBinary);
+    const bool rigidBulkWater = !flexibleWater && enabled && run.monteCarlo && !kind.framework && !hasExternalField &&
+                                kind.rigidWater() && (useGPUPME || run.restartFromBinary);
     if (*mode && ((!flexibleWater && !rigidBulkWater) || !enabled || (!run.monteCarlo && !run.energyEvaluation)))
       throw std::invalid_argument(
           "MBXGPUFlexibleWaterPressureVirial requires bulk flexible MB-pol MonteCarlo or EnergyEvaluation, "
@@ -706,19 +705,16 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   if (flexibleElectrostatics) execution.requested.emplace("MBXGPUFlexibleWaterElectrostatics", *flexibleElectrostatics);
   if (requestedGPUPME) execution.requested.emplace("MBXUseGPUPME", *requestedGPUPME);
   const bool mbxScalarEval = enabled && run.energyEvaluation;
-  const bool rigidGuest = (ordinaryMC || mbxTMMC) && current.components.size() == 1 && current.components.front().rigid;
-  const bool rigidSingleSpecies =
-      (ordinaryMC || mbxTMMC || mbxScalarEval) && current.components.size() == 1 && current.components.front().rigid;
-  const auto model = current.components.size() == 1 ? raspa_mbx::modelTraits(current.components.front().name)
-                                                    : raspa_mbx::ModelTraits{};
-  const bool bulkCO2Candidate = rigidSingleSpecies && !current.framework && !hasExternalField && model.carbonDioxide();
-  const bool bulkWater = ordinaryMC && rigidGuest && !current.framework && model.water;
-  const bool flexibleBulkWater =
-      flexibleWater && enabled && !current.framework && model.water && !current.components.front().rigid;
+  const bool rigidGuest = (ordinaryMC || mbxTMMC) && kind.single() && kind.guestRigid;
+  const bool rigidSingleSpecies = (ordinaryMC || mbxTMMC || mbxScalarEval) && kind.single() && kind.guestRigid;
+  const auto model = kind.model;
+  const bool bulkCO2Candidate = rigidSingleSpecies && !kind.framework && !hasExternalField && model.carbonDioxide();
+  const bool bulkWater = ordinaryMC && rigidGuest && !kind.framework && model.water;
+  const bool flexibleBulkWater = flexibleWater && enabled && !kind.framework && model.water && !kind.guestRigid;
   const bool waterTermModel = bulkWater || flexibleBulkWater;
   const bool flexibleSolver = ordinaryMC && flexibleBulkWater && (gpuFlexibleWater || inheritFlexibleDevice);
   const bool inductionModel = bulkWater || flexibleSolver;
-  const bool rigidFrameworkGuest = rigidGuest && current.framework && current.framework->rigid;
+  const bool rigidFrameworkGuest = rigidGuest && kind.rigidFramework();
   const bool frameworkWater = rigidFrameworkGuest && model.water;
   const bool waterClusters = waterTermModel || frameworkWater;
   const bool frameworkCO2 = rigidFrameworkGuest && model.co2;
@@ -915,7 +911,7 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   current.mbx.gpuRigidWaterPressureVirial =
       executionOption("MBXGPURigidWaterPressureVirial", nullptr, false, requireExplicitDevice);
   if (current.mbx.gpuRigidWaterPressureVirial &&
-      (!bulkWater || hasExternalField || current.components.front().swappable || !mutualInduction.value_or(true) ||
+      (!bulkWater || hasExternalField || kind.guestSwappable || !mutualInduction.value_or(true) ||
        execution.genericElectrostatics || execution.mixedMolecularPCG))
     throw std::invalid_argument(
         "MBXGPURigidWaterPressureVirial requires fixed-N rigid bulk water MC with full CUDA induction.");
@@ -1080,7 +1076,7 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   // Auto and AutoTune select the warm start only for a tight solve. An explicit request is honored, but at a looser
   // residual the trial energy depends on the accepted state at the level of the solver tolerance.
   if (execution.gpuInductionWarmStart && value.contains("MBXGPUInductionWarmStart") && !execution.gpuHylleraasEnergy &&
-      !MBXPlanSystem::allowWarmStart(current))
+      !describeMBXSystem(current).tightDipoleTolerance)
     execution.planNotes.emplace_back(
         "MBXGPUInductionWarmStart with MBX.dipole_tolerance above 1e-22: trial energies depend on the accepted "
         "state at the solver tolerance. Tighten dipole_tolerance or enable MBXGPUHylleraasEnergy for detailed "
@@ -1106,7 +1102,7 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
        execution.gpuWaterPolarizableSitesOnly || execution.gpuWaterPCGFusion) &&
       !run.restartFromBinary)
   {
-    if (!inductionModel || current.components.front().swappable || !useGPUPME || !mutualInduction.value_or(true) ||
+    if (!inductionModel || kind.guestSwappable || !useGPUPME || !mutualInduction.value_or(true) ||
         !execution.gpuInductionMolecularPCG)
       throw std::invalid_argument(
           "Water electrostatic acceleration requires fixed-population bulk water MC with full GPU molecular PCG");
@@ -1137,10 +1133,9 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   {
     const bool fullSolver =
         useGPUPME && mutualInduction.value_or(true) && !execution.genericElectrostatics && !execution.mixedMolecularPCG;
-    execution.validateExperimentalSchedules(
-        fullSolver && flexibleSolver && !current.components.front().swappable,
-        fullSolver && (inductionModel || frameworkWater || dedicatedCO2Model),
-        fullSolver && bulkWater && !hasExternalField && !current.components.front().swappable);
+    execution.validateExperimentalSchedules(fullSolver && flexibleSolver && !kind.guestSwappable,
+                                            fullSolver && (inductionModel || frameworkWater || dedicatedCO2Model),
+                                            fullSolver && bulkWater && !hasExternalField && !kind.guestSwappable);
   }
   if (!run.restartFromBinary) execution.validateDimerSearch(useGPUPME || flexibleBulkWater);
   current.forceField.mbxCBMC.profile = execution.profileCBMC;
@@ -1157,7 +1152,7 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
         "Local dispersion requires bulk water, dedicated CUDA CO2, or GPU rigid framework water");
   if (execution.gpuRigidWaterDispersionRebuilds)
   {
-    if (!bulkWater || hasExternalField || current.components.front().swappable ||
+    if (!bulkWater || hasExternalField || kind.guestSwappable ||
         (!execution.gpuLocalRealDispersion &&
          (!run.restartFromBinary || value.contains("MBXGPULocalRealSpaceDispersion"))))
       throw std::invalid_argument(

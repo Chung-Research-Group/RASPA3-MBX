@@ -1,6 +1,7 @@
 // Included in mbx_input.cpp after mbx/acceleration_plan.inc: what the acceleration plan needs of a System.
-// The description of the system and the probe that asks the engine and the environment are made here, and the
-// checks of the trial force field that belong with the plan. The plan itself reads none of these types.
+// The description of the system ('describeMBXSystem', with the kind of run and the trials added) and the probe
+// that asks the engine and the environment are made here, and the checks of the trial force field that belong
+// with the plan. The plan itself reads none of these types.
 struct MBXPlanSystem
 {
   // A missing pair and a deliberately disabled pair both become Type::None.
@@ -51,54 +52,14 @@ struct MBXPlanSystem
             "or explicit BinaryInteractions (type none and parameters [] to disable a pair).");
   }
 
-  // Only an explicit request keeps direct pair sums. An inherited request (PrintEnergyTerms) keeps the previous
-  // behavior: the GPU paths stay on and the component CSV is skipped with a warning at production entry.
-  static bool wantsHostGuestLog(const System& system)
-  {
-    const bool hasAngular =
-        std::ranges::any_of(system.forceField.orientationRows, [](const auto& row) { return row.angular; });
-    if (!hasAngular) return false;
-    const auto option = system.mbx.acceleration.requested.find("PrintHostGuestTerms");
-    return option != system.mbx.acceleration.requested.end() && option->second;
-  }
-
-  // At loose residual thresholds the accepted-state guess can affect the
-  // converged energy. Only opt in automatically for a known tight solve.
-  static bool allowWarmStart(const System& system)
-  {
-    constexpr double maxResidualSquared = 1.0e-22;
-    const auto settings = nlohmann::json::parse(system.mbx.settings, nullptr, false);
-    if (!settings.is_object() || !settings.contains("MBX") || !settings.at("MBX").is_object()) return false;
-    const auto& mbx = settings.at("MBX");
-    const auto tolerance = mbx.find("dipole_tolerance");
-    if (tolerance == mbx.end() || !tolerance->is_number()) return false;
-    const double limit = tolerance->get<double>();
-    return isFiniteValue(limit) && limit > 0.0 && limit <= maxResidualSquared;
-  }
-
   // The description is made when the plan asks: the reader still changes the system between the choice of the host
-  // integrator and the resolution of the plan (the host topology is read in between).
+  // integrator and the resolution of the plan (the host topology is read in between). The plan adds what a System
+  // does not know: the kind of run, and the trials of the scoring backend.
   static raspa_mbx::SystemDescriptor describe(const System& system, bool tmmc, bool binaryRestart)
   {
-    raspa_mbx::SystemDescriptor d;
-    d.components = system.components.size();
-    if (d.single()) d.model = raspa_mbx::modelTraits(system.components.front().name);
-    if (!system.components.empty())
-    {
-      d.guestRigid = system.components.front().rigid;
-      d.guestSwappable = system.components.front().swappable;
-    }
-    d.molecules = system.numberOfIntegerMolecules();
-    d.framework = system.framework.has_value();
-    d.frameworkRigid = system.framework && system.framework->rigid;
-    d.externalField = system.hasExternalField;
+    raspa_mbx::SystemDescriptor d = describeMBXSystem(system);
     d.transitionMatrix = tmmc;
     d.binaryRestart = binaryRestart;
-    d.anisotropicVolumeMoves =
-        !(system.mc_moves_probabilities.getProbability(Move::Types::AnisotropicVolumeChange) == 0.0);
-    d.blockLength = system.mbx.cbmcBlockLength.value_or(0);
-    d.tightDipoleTolerance = allowWarmStart(system);
-    d.hostGuestLog = wantsHostGuestLog(system);
     d.trials.reserve(system.components.size());
     for (const auto& c : system.components)
     {
