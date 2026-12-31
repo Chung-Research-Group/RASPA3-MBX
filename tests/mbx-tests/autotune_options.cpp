@@ -11,6 +11,7 @@ import input_reader;
 import system;
 import mbx_state;
 import mbx_restart;
+import mbx_system_description;
 import forcefield;
 import component;
 import simulationbox;
@@ -554,4 +555,65 @@ TEST(mbx_autotune_options, the_status_and_the_execution_report_carry_what_the_pl
   EXPECT_EQ(report.at("MBXSwitchesLeftOff")[0].at("switches"),
             nlohmann::json({"MBXGPUInductionGraph", "MBXGPUWaterPCGFusion"}));
   EXPECT_EQ(report.at("MBXSwitchesLeftOff")[1].at("switches"), nlohmann::json({"MBXGPUWaterPairTensorReuse"}));
+}
+
+TEST(mbx_autotune_options, one_description_of_a_system_for_the_plan_the_pilot_the_reader_and_a_continuation)
+{
+  TemporaryDirectory dir;
+  writeRigidWaterFixture(dir);
+  nlohmann::json sim = baseSimulationJson();
+  sim["Systems"][0]["MBXAcceleration"] = "Auto";
+  dir.write("simulation.json", sim.dump(2));
+
+  ScopedCurrentPath cwd(dir.path());
+  InputReader reader("simulation.json");
+  ASSERT_EQ(reader.systems.size(), 1u);
+  auto& sys = reader.systems.front();
+
+  // Two rigid molecules of water in a box, with the dipole tolerance of the fixture.
+  auto kind = describeMBXSystem(sys);
+  EXPECT_EQ(kind.components, 1u);
+  EXPECT_TRUE(kind.model.water);
+  EXPECT_FALSE(kind.model.carbonDioxide());
+  EXPECT_TRUE(kind.guestRigid);
+  EXPECT_FALSE(kind.guestSwappable);
+  EXPECT_EQ(kind.molecules, 2u);
+  EXPECT_FALSE(kind.framework || kind.frameworkRigid || kind.externalField);
+  EXPECT_FALSE(kind.anisotropicVolumeMoves);
+  EXPECT_EQ(kind.blockLength, 0u);
+  EXPECT_TRUE(kind.tightDipoleTolerance);
+  EXPECT_FALSE(kind.hostGuestLog);
+  EXPECT_TRUE(kind.pureWater() && kind.rigidWater() && kind.fieldFreeBulk());
+  EXPECT_FALSE(kind.pureCarbonDioxide() || kind.rigidFramework());
+  // What a System does not know stays for the caller to fill in.
+  EXPECT_FALSE(kind.transitionMatrix || kind.binaryRestart);
+  EXPECT_TRUE(kind.trials.empty());
+
+  // The description is of the system as it is when it is asked for.
+  sys.components.front().swappable = true;
+  sys.hasExternalField = true;
+  sys.mbx.cbmcBlockLength = 5;
+  kind = describeMBXSystem(sys);
+  EXPECT_TRUE(kind.guestSwappable && kind.externalField);
+  EXPECT_FALSE(kind.fieldFreeBulk());
+  EXPECT_EQ(kind.blockLength, 5u);
+  sys.components.front().rigid = false;
+  kind = describeMBXSystem(sys);
+  EXPECT_TRUE(kind.pureWater());
+  EXPECT_FALSE(kind.rigidWater());
+
+  // A tolerance above 1e-22, or none that is known, is not a tight one.
+  auto settings = nlohmann::json::parse(sys.mbx.settings);
+  settings.at("MBX")["dipole_tolerance"] = 1.0e-12;
+  sys.mbx.settings = settings.dump();
+  EXPECT_FALSE(describeMBXSystem(sys).tightDipoleTolerance);
+  settings.at("MBX").erase("dipole_tolerance");
+  sys.mbx.settings = settings.dump();
+  EXPECT_FALSE(describeMBXSystem(sys).tightDipoleTolerance);
+
+  // The block length of the description is the option of the input. A block that only RASPA_MBX_CBMC_BLOCK
+  // sets is the block length of the run, and is not in the description.
+  sys.mbx.cbmcBlockLength.reset();
+  ScopedEnvVar block("RASPA_MBX_CBMC_BLOCK", "5");
+  EXPECT_EQ(describeMBXSystem(sys).blockLength, 0u);
 }

@@ -1,5 +1,7 @@
 module;
 
+#include "mbx/system_descriptor.hpp"
+
 module mbx_autotune;
 
 import std;
@@ -28,6 +30,7 @@ import graceful_shutdown;
 import mbx_engine;
 import mbx_state;
 import mbx_monte_carlo;
+import mbx_system_description;
 
 namespace MBXTuning
 {
@@ -51,34 +54,19 @@ struct RouteContext
   bool warmStartEligible{};
 };
 
-bool warmStartToleranceAllowed(const System& system)
-{
-  constexpr double maxResidualSquared = 1.0e-22;
-  const auto settings = JSON::parse(system.mbx.settings, nullptr, false);
-  if (!settings.is_object() || !settings.contains("MBX") || !settings.at("MBX").is_object()) return false;
-  const auto& mbx = settings.at("MBX");
-  const auto tolerance = mbx.find("dipole_tolerance");
-  if (tolerance == mbx.end() || !tolerance->is_number()) return false;
-  const double limit = tolerance->get<double>();
-  return isFiniteValue(limit) && limit > 0.0 && limit <= maxResidualSquared;
-}
-
+// The species and the host come from the description that the acceleration plan reads. What the plan resolved (the
+// device, the solver, the switches) is read from the system: the pilot runs after the plan.
 RouteContext routeContext(const System& system)
 {
   const auto& opt = system.mbx.acceleration;
+  const raspa_mbx::SystemDescriptor kind = describeMBXSystem(system);
   RouteContext ctx{};
   ctx.useGPUPME = system.mbx.useGPUPME;
   ctx.flexibleWater = system.mbx.flexibleWater;
-  const bool singleWater =
-      system.components.size() == 1 && system.components.front().name == "h2o";
-  const bool fixedPopulation =
-      singleWater && !system.components.front().swappable;
-  ctx.rigidBulkWater =
-      !system.mbx.flexibleWater && !system.framework && !system.hasExternalField && singleWater &&
-      system.components.front().rigid;
-  ctx.fixedBulkWater =
-      !system.framework && !system.hasExternalField && fixedPopulation &&
-      (system.mbx.flexibleWater || system.components.front().rigid);
+  const bool singleWater = kind.pureWater();
+  const bool fixedPopulation = singleWater && !kind.guestSwappable;
+  ctx.rigidBulkWater = !system.mbx.flexibleWater && kind.fieldFreeBulk() && kind.rigidWater();
+  ctx.fixedBulkWater = kind.fieldFreeBulk() && fixedPopulation && (system.mbx.flexibleWater || kind.guestRigid);
   const bool fullSolver =
       system.usesMBX() && system.mbx.useGPUPME && system.mbx.mutualInduction && !opt.genericElectrostatics &&
       !opt.mixedMolecularPCG;
@@ -87,24 +75,20 @@ RouteContext routeContext(const System& system)
       opt.gpuInductionMolecularPCG;
   ctx.rigidBulkPCG =
       fullSolver && ctx.rigidBulkWater && fixedPopulation && opt.gpuInductionMolecularPCG;
-  const bool frameworkWater =
-      system.framework && singleWater && system.components.front().rigid;
-  const bool singleCO2 =
-      system.components.size() == 1 && system.components.front().rigid &&
-      (system.components.front().name == "co2" || system.components.front().name == "co2cm590");
+  const bool frameworkWater = kind.framework && kind.rigidWater();
+  const bool singleCO2 = kind.rigidCarbonDioxide();
   const bool dedicatedCO2 =
-      singleCO2 && ((system.framework && system.framework->rigid) ||
-                    (!system.framework && !system.hasExternalField && opt.gpuBulkCO2Electrostatics));
+      singleCO2 && (kind.rigidFramework() || (kind.fieldFreeBulk() && opt.gpuBulkCO2Electrostatics));
   ctx.dedicatedGPU = fullSolver && (ctx.flexibleBulkPCG || ctx.rigidBulkWater || frameworkWater || dedicatedCO2);
   ctx.rigidDispersionBaseSupported =
       ctx.rigidBulkWater && fixedPopulation &&
       MBXEngine::supportsWaterDispersionBase(system.mbx.settings, system.mbxHost());
-  ctx.warmStartEligible =
-      fullSolver && opt.gpuInductionMolecularPCG && !system.hasExternalField &&
-      system.mbx.reuseStateEnergy.value_or(false) && configuredMBXBlockLength(system) == 0 &&
-      !system.mbx.blockGuestEwald.value_or(false) && !opt.gpuFP32DefectCorrection && !opt.gpuHylleraasEnergy &&
-      warmStartToleranceAllowed(system) &&
-      (ctx.flexibleBulkPCG || ctx.rigidBulkPCG || frameworkWater || dedicatedCO2);
+  // (the block length of the run, which RASPA_MBX_CBMC_BLOCK also sets: the description holds the option alone)
+  ctx.warmStartEligible = fullSolver && opt.gpuInductionMolecularPCG && !kind.externalField &&
+                          system.mbx.reuseStateEnergy.value_or(false) && configuredMBXBlockLength(system) == 0 &&
+                          !system.mbx.blockGuestEwald.value_or(false) && !opt.gpuFP32DefectCorrection &&
+                          !opt.gpuHylleraasEnergy && kind.tightDipoleTolerance &&
+                          (ctx.flexibleBulkPCG || ctx.rigidBulkPCG || frameworkWater || dedicatedCO2);
   return ctx;
 }
 
@@ -1151,8 +1135,8 @@ JSON measurePressure(const System& initial, std::size_t printEvery, std::size_t 
     return out;
   }
 
-  const bool bulkWater =
-      !initial.hasExternalField && initial.components.size() == 1 && initial.components.front().name == "h2o";
+  const raspa_mbx::SystemDescriptor kind = describeMBXSystem(initial);
+  const bool bulkWater = !kind.externalField && kind.pureWater();
   if (!bulkWater)
   {
     out["status"] = "skipped";

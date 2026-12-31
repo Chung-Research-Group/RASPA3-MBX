@@ -12,6 +12,8 @@
 // What the MBX acceleration plan reads. The plan takes the input of a system, this description of the system and
 // the answers of a probe, and nothing else: no System, no engine, no environment. With a probe that gives its own
 // answers, every branch of the plan runs on a machine without a device.
+// 'describeMBXSystem' (module mbx_system_description) makes the description of a System. AutoTune, the input
+// reader and the checks of a continuation read the same description for their own cases.
 namespace raspa_mbx
 {
 // One declared component, as a trial of the rigid-molecule scoring backend sees it.
@@ -54,6 +56,18 @@ struct SystemDescriptor
   std::vector<TrialDescriptor> trials{};
 
   constexpr bool single() const noexcept { return components == 1; }
+
+  // Statements about the declared species and the host that the acceleration plan, AutoTune, the input reader
+  // and the checks of a continuation share. What a run adds to them (the kind of simulation, the device, an
+  // option) is said where it is read.
+  constexpr bool pureWater() const noexcept { return single() && model.water; }
+  // co2 or co2cm590
+  constexpr bool pureCarbonDioxide() const noexcept { return single() && model.carbonDioxide(); }
+  constexpr bool rigidWater() const noexcept { return pureWater() && guestRigid; }
+  constexpr bool rigidCarbonDioxide() const noexcept { return pureCarbonDioxide() && guestRigid; }
+  constexpr bool rigidFramework() const noexcept { return framework && frameworkRigid; }
+  // A box without a framework and without an external field.
+  constexpr bool fieldFreeBulk() const noexcept { return !framework && !externalField; }
 };
 
 // The questions of the plan about the build, the device and the environment. System-dependent answers (the MBX

@@ -627,6 +627,49 @@ TEST(mbx_acceleration_plan, flexible_water_without_a_dedicated_route_runs_on_the
   EXPECT_TRUE(plan(flexible, water, absent).plan.routeWhy.empty());
 }
 
+TEST(mbx_acceleration_plan, the_shared_statements_about_the_species_and_the_host)
+{
+  const Descriptor water = bulk("h2o");
+  EXPECT_TRUE(water.pureWater() && water.rigidWater() && water.fieldFreeBulk());
+  EXPECT_FALSE(water.pureCarbonDioxide() || water.rigidCarbonDioxide() || water.rigidFramework());
+
+  Descriptor flexible = water;
+  flexible.guestRigid = false;
+  EXPECT_TRUE(flexible.pureWater());
+  EXPECT_FALSE(flexible.rigidWater());
+
+  Descriptor inField = water;
+  inField.externalField = true;
+  EXPECT_FALSE(inField.fieldFreeBulk());
+
+  for (const char* species : {"co2", "co2cm590"})
+  {
+    const Descriptor guest = adsorbed(species);
+    EXPECT_TRUE(guest.pureCarbonDioxide() && guest.rigidCarbonDioxide() && guest.rigidFramework()) << species;
+    EXPECT_FALSE(guest.pureWater() || guest.rigidWater() || guest.fieldFreeBulk()) << species;
+  }
+
+  // A framework that RASPA moves is a framework, and not a rigid one.
+  Descriptor moving = adsorbed("h2o");
+  moving.frameworkRigid = false;
+  EXPECT_TRUE(moving.framework);
+  EXPECT_FALSE(moving.rigidFramework());
+  // A rigid flag without a framework says nothing.
+  Descriptor noHost = water;
+  noHost.frameworkRigid = true;
+  EXPECT_FALSE(noHost.rigidFramework());
+
+  // A mixture is no pure species, whatever its first component is; neither is a species without a model.
+  Descriptor mixture = water;
+  mixture.components = 2;
+  EXPECT_FALSE(mixture.pureWater() || mixture.rigidWater() || mixture.pureCarbonDioxide());
+  const Descriptor methane = bulk("ch4");
+  EXPECT_FALSE(methane.pureWater() || methane.pureCarbonDioxide() || methane.rigidCarbonDioxide());
+  const Descriptor empty;
+  EXPECT_FALSE(empty.pureWater() || empty.pureCarbonDioxide() || empty.rigidFramework());
+  EXPECT_TRUE(empty.fieldFreeBulk());
+}
+
 TEST(mbx_acceleration_plan, the_registry_is_well_formed)
 {
   const auto& gates = MBXPlan::gates();
