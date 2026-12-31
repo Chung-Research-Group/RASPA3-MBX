@@ -95,12 +95,27 @@ std::string mbxMinimizationHeader(const System& system)
                      system.mbx.minimizationGPUWaterTrimerCalls ? "CUDA MB-pol water trimer" : "native CPU");
 }
 
-void removeMBXClusterMotion(const System& system, const MinimizationDofLayout& layout, GeneralizedHessian& hessian)
+void removeMBXClusterMotion(const System& system, const MinimizationDofLayout& layout, GeneralizedHessian& hessian,
+                            std::span<double> gradient)
 {
   if (!system.usesMBX() || !system.mbx.minimizationCluster) return;
   // An isolated cluster turns freely. Away from the minimum the turns have a small curvature, proportional to
   // the gradient: above the threshold of the zero modes the step followed them, which lowers no energy.
-  projectOutModes(hessian.positionPosition(), rigidBodyModes(system, layout));
+  const std::vector<std::vector<double>> modes = rigidBodyModes(system, layout);
+  projectOutModes(hessian.positionPosition(), modes);
+  // The energy does not change with these motions, so the gradient along them is the rounding of MBX. The Baker
+  // step leaves a mode without curvature out only while the gradient along it is below a tenth of the tolerance.
+  // Near the minimum that rounding is above it: the step followed the turns again, and the trimer of the test
+  // took two thousand steps. The gradient is taken without these components (the modes are orthonormal).
+  for (const std::vector<double>& mode : modes)
+  {
+    if (mode.size() != gradient.size())
+    {
+      throw std::invalid_argument("removeMBXClusterMotion: gradient and mode extents do not match");
+    }
+    const double along = std::inner_product(mode.begin(), mode.end(), gradient.begin(), 0.0);
+    for (std::size_t i = 0; i < mode.size(); ++i) gradient[i] -= along * mode[i];
+  }
 }
 
 double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, const MinimizationOptions& options,

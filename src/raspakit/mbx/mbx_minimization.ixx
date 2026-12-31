@@ -23,9 +23,10 @@ export void setupMBXMinimization(System& system, const MinimizationOptions& opti
 /// The start of the output file.
 export std::string mbxMinimizationHeader(const System& system);
 
-/// Take the translation and rotation of an isolated cluster as a whole out of the Hessian of the Baker step.
+/// Take the translation and rotation of an isolated cluster as a whole out of the Hessian and of the gradient of
+/// the Baker step.
 export void removeMBXClusterMotion(const System& system, const MinimizationDofLayout& layout,
-                                   GeneralizedHessian& hessian);
+                                   GeneralizedHessian& hessian, std::span<double> gradient);
 
 /// Take the Baker step as far as it lowers the energy, or along the gradient if it does not. Returns the fraction
 /// taken.
