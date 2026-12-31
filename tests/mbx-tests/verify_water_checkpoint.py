@@ -33,6 +33,32 @@ def check_marker(root, total, row):
     return steps
 
 
+TERMS = ["MBX_" + name + "_kcal_mol" for name in ("1B","2B","3B","4B","disp","perm","ind")]
+FIELDS = ["MBX_" + name + "_kcal_mol" for name in
+          ("perm_hw", "perm_ww", "ind_host_field", "ind_water_field", "ind_solver")]
+
+
+def check_components(row):
+    """All terms are extensive energies of the retained state, in kcal/mol."""
+    total = float(row["MBX_kcal_mol"])
+    terms = [float(row[key]) for key in TERMS]
+    error = total - math.fsum(terms)
+    check(all(map(math.isfinite, terms)) and terms[0] == 0, "Invalid rigid-water terms")
+    check(abs(error) < 1e-6 and abs(error - float(row["MBX_residual_kcal_mol"])) < 1e-8,
+          f"MBX decomposition at {row['phase']} cycle {row['cycle']}: {error}")
+    check(row["field_split_valid"] in ("0", "1"), "Missing field status")
+    if row["field_split_valid"] == "1":
+        parts = [float(row[key]) for key in FIELDS]
+        check(all(map(math.isfinite, parts)), "Nonfinite field components")
+        check(abs(sum(parts[:2]) - terms[-2]) < 1e-8, "Permanent field sum")
+        check(abs(sum(parts[2:]) - terms[-1]) < 1e-8, "Induction field sum")
+    else:
+        check(all(row[key] == "" for key in FIELDS), "Unavailable contributions must be blank")
+    if int(row["N"]) == 0:
+        check(all(x == 0.0 for x in terms), "Nonzero empty-cell MBX term")
+    return abs(error)
+
+
 def compare(full, first, resumed):
     name = "water-tmmc.csv"
     ref, a, b = (rows(root, name) for root in (full, first, resumed))
@@ -40,6 +66,7 @@ def compare(full, first, resumed):
     check_marker(first, len(a), a[-1])
     check(check_marker(resumed, len(ref), b[-1]) == check_marker(full, len(ref), ref[-1]), "Step count changed")
     check(len({row["N"] for row in ref}) == 1, "Expected a fixed-N window")
+    closure = max(check_components(row) for row in ref + a + b)
     energy_error = 0.0
     fields = {"water-tmmc.csv": ["phase", "cycle", "N"],
               "uff-hmc.csv": ["phase", "cycle", "N", "MD_steps", "dt_fs", "attempt", "keep", "overlap"]}
@@ -53,12 +80,14 @@ def compare(full, first, resumed):
             for field in columns:
                 check(x[field] == y[field], f"{file} row {index} differs in {field}")
             if file == name:
-                for field in ("U_kcal_mol", "host_kcal_mol", "hgLJ_kcal_mol", "MBX_kcal_mol", "tail_kcal_mol"):
+                check(x["field_split_valid"] == y["field_split_valid"], "Field availability changed")
+                energies = ["U_kcal_mol", "host_kcal_mol", "hgLJ_kcal_mol", "MBX_kcal_mol", "tail_kcal_mol"]
+                for field in energies + TERMS + (FIELDS if x["field_split_valid"] == "1" else []):
                     delta = abs(float(x[field]) - float(y[field]))
                     check(math.isfinite(delta) and delta < 1e-6, f"{field} mismatch at cycle {index}")
                     energy_error = max(energy_error, delta)
                 check(abs(float(x["volume_A3"]) - float(y["volume_A3"])) < 1e-7, f"Volume mismatch at {index}")
-    print(f"{len(ref)} cycles, maximum absolute energy difference {energy_error:.4g} kcal/mol")
+    print(f"{len(ref)} cycles, maximum absolute energy difference {energy_error:.4g} kcal/mol, closure {closure:.4g} kcal/mol")
 
 
 if __name__ == "__main__":
