@@ -2959,7 +2959,7 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
   {
     this->typeBySlot[slot] = static_cast<std::uint16_t>(initial.atoms[slot].type);
     const double q = initial.atoms[slot].charge;
-    if (!std::isfinite(q))
+    if (!isFiniteValue(q))
     {
       throw std::invalid_argument("[FrenkelLadd]: non-finite partial charge in input atoms");
     }
@@ -2974,8 +2974,8 @@ FLForceFieldEvaluator::FLForceFieldEvaluator(const FLLammpsDataFile& data, const
   }
   for (std::size_t m = 0; m < 3; ++m)
   {
-    if (!std::isfinite(parameters.specialLJ[m]) || parameters.specialLJ[m] < 0.0 || parameters.specialLJ[m] > 1.0 ||
-        !std::isfinite(parameters.specialCoulomb[m]) || parameters.specialCoulomb[m] < 0.0 ||
+    if (!isFiniteValue(parameters.specialLJ[m]) || parameters.specialLJ[m] < 0.0 || parameters.specialLJ[m] > 1.0 ||
+        !isFiniteValue(parameters.specialCoulomb[m]) || parameters.specialCoulomb[m] < 0.0 ||
         parameters.specialCoulomb[m] > 1.0)
     {
       throw std::invalid_argument("[FrenkelLadd]: specialLJ and specialCoulomb weights must lie in [0, 1]");
