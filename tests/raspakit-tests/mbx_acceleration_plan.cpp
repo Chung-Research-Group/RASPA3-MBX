@@ -593,6 +593,38 @@ TEST(mbx_acceleration_plan, flexible_water_without_a_dedicated_route_runs_on_the
   const Planned host = plan(flexible, inFlexibleHost);
   EXPECT_FALSE(host.plan.gpu);
   EXPECT_EQ(host.plan.routeWhy, "the framework is flexible (flexible water then runs on the CPU)");
+
+  // The device is given up earlier when its electrostatics are not switched on in the environment, or when the
+  // input turns the device electrostatics of flexible water off. The reason says which.
+  Device noElectrostatics;
+  noElectrostatics.environmentOn.erase("MBX_GPU_ELECTROSTATICS");
+  const Planned early = plan(flexible, water, noElectrostatics);
+  EXPECT_FALSE(early.plan.gpu);
+  EXPECT_EQ(early.input.at("MBXUseGPUPME"), false);
+  EXPECT_EQ(early.plan.routeWhy, "MBX_GPU_ELECTROSTATICS is not 1 (flexible water then runs on the CPU)");
+  EXPECT_TRUE(early.plan.leftOff.empty());
+  EXPECT_THROW(plan(required, water, noElectrostatics), std::invalid_argument);
+
+  nlohmann::json offInTheInput = flexible;
+  offInTheInput["MBXGPUFlexibleWaterElectrostatics"] = false;
+  const Planned byInput = plan(offInTheInput, water);
+  EXPECT_FALSE(byInput.plan.gpu);
+  EXPECT_EQ(byInput.plan.routeWhy,
+            "the device electrostatics of flexible water are off "
+            "(MBXGPUFlexibleWaterElectrostatics) (flexible water then runs on the CPU)");
+
+  Descriptor inHost = adsorbed("h2o");
+  inHost.guestRigid = false;
+  Device noHostField;
+  noHostField.environmentOn.erase("MBX_GPU_FRAMEWORK_FIELD");
+  const Planned noField = plan(flexible, inHost, noHostField);
+  EXPECT_FALSE(noField.plan.gpu);
+  EXPECT_EQ(noField.plan.routeWhy, "MBX_GPU_FRAMEWORK_FIELD is not 1 (flexible water then runs on the CPU)");
+
+  // Without a device there is nothing to give up, and no reason.
+  Device absent;
+  absent.present = false;
+  EXPECT_TRUE(plan(flexible, water, absent).plan.routeWhy.empty());
 }
 
 TEST(mbx_acceleration_plan, the_registry_is_well_formed)

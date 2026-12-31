@@ -141,8 +141,12 @@ struct MBXPlan
     {
       if (explicitGPU || (strict && gpu)) throw std::invalid_argument("Flexible GPU water requires MBX_GPU_ELECTROSTATICS=1");
       if (gpu)
+      {
         notes.emplace_back("MBXDevice Auto kept flexible water on CPU Native MBX: the full CUDA water electrostatics "
                            "needs MBX_GPU_ELECTROSTATICS=1");
+        // The reason of the report, as when the plan finds the dedicated route missing later.
+        routeWhy = std::string(fullWhy) + " (flexible water then runs on the CPU)";
+      }
       gpu = false;
     }
     if (esp && !full)
