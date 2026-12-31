@@ -292,7 +292,7 @@ def references(key, reader, plan, reader_name=READER):
     matches = []
     for name, text in chunks:
         # Prefer the actual parse to an earlier eligibility allow-list or the registry.
-        hit = re.search(r'(?:executionOption|cacheOption|choice|positiveNumberOption|integerOption|flag)'
+        hit = re.search(r'\b(?:executionOption|cacheOption|choice|positiveNumberOption|integerOption|flag|on|unlessOff)'
                         r'\(\s*(?:input,\s*)?' + quoted, text)
         if not hit:
             hit = re.search(r'(?:contains|at|integer)\(' + quoted, text)
@@ -303,9 +303,77 @@ def references(key, reader, plan, reader_name=READER):
     return " / ".join(matches)
 
 
+def braced(text, start):
+    """The entries of the braced list that opens at text[start], each without its own braces."""
+    assert text[start] == "{", text[start:start + 40]
+    depth, items, begin, quote, i = 0, [], None, False, start
+    while True:
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quote = False
+        elif c == '"':
+            quote = True
+        elif c == "/" and text[i + 1] == "/":
+            i = text.index("\n", i)
+        elif c == "{":
+            depth += 1
+            if depth == 2:
+                begin = i + 1
+        elif c == "}":
+            depth -= 1
+            if depth == 1:
+                items.append(text[begin:i])
+            if depth == 0:
+                return items
+        i += 1
+
+
+@cache
+def registry(plan):
+    """The rows of the switch registry of the plan: (key, value, gate, own requirements as written).
+
+    None for a plan without a registry, as that of the reference commit, whose presets are nested conditions.
+    """
+    marker = "static const std::vector<Row> table = "
+    if marker not in plan:
+        return None
+    rows = []
+    for item in braced(plan, plan.index(marker) + len(marker)):
+        head = re.match(r'\s*"(MBX\w+)",\s*(On|Off|\d+),\s*G::(\w+)\s*(?:,(.*))?$', item, re.S)
+        if not head:
+            raise ValueError(f"Unreadable registry row {item[:60]!r}")
+        rows.append((head[1], head[2], head[3], head[4] or ""))
+    gates = {}
+    marker = "static const std::vector<Gate> table = "
+    for item in braced(plan, plan.index(marker) + len(marker)):
+        head = re.match(r'\s*G::(\w+),\s*G::(\w+),(.*)$', item, re.S)
+        if not head:
+            raise ValueError(f"Unreadable registry gate {item[:60]!r}")
+        gates[head[1]] = head[2]
+    unknown = {gate for _, _, gate, _ in rows} - gates.keys()
+    if unknown:
+        raise ValueError(f"Registry rows under unknown gates {sorted(unknown)}")
+    return tuple(rows), gates
+
+
+def under(gates, gate, ancestor):
+    while True:
+        if gate == ancestor:
+            return True
+        if gates[gate] == gate:
+            return False
+        gate = gates[gate]
+
+
 def route(key, reader, plan):
     if key not in entries(reader):
         return "absent"
+    table = registry(plan)
+    if table:
+        return registry_route(key, reader, plan, *table)
     if key == "MBXAcceleration" and '"AutoTune"' in plan:
         return "selector incl. tuning"
     if key == "MBXGPUInductionDeviceConvergence" and '!polling && !flag(input,"MBXGPUInductionBatchedChecks")' in plan:
@@ -337,6 +405,45 @@ def route(key, reader, plan):
         return "preset guarded polling"
     writes = re.findall(r'(?:enable\(\{([^}]+)\}|set\(input,\s*"(\w+)")', plan)
     if any(f'"{key}"' in names or key == direct for names, direct in writes):
+        return "preset bulk water" if key in BULK else "preset"
+    if key in ("MBXDelayedAcceptance", "MBXPolarization", "MBXMutualInduction", "MBXPerformanceSummary",
+               "MBXGPUWaterTwoBodyRebuilds", "MBXGPUMixedDipoleField"):
+        return "reader default"
+    return "outside preset"
+
+
+def registry_route(key, reader, plan, rows, gates):
+    """The policy of a switch, read from the registry. The labels are those of the nested conditions."""
+    mine = [row for row in rows if row[0] == key]
+    if key == "MBXAcceleration" and '"AutoTune"' in plan:
+        return "selector incl. tuning"
+    # (the convergence test on the device is not selected with a fixed polling interval or with batched checks)
+    if key == "MBXGPUInductionDeviceConvergence" and any(
+            "noPolling" in needs and "noBatchedChecks" in needs for _, _, _, needs in mine):
+        return "preset guarded batching"
+    # (the fixed interval of two is not selected with batched checks)
+    if key == "MBXGPUInductionPollInterval" and any(
+            value == "2" and all(need in needs for need in ("pcg", "rigid", "noBatchedChecks"))
+            for _, value, _, needs in mine):
+        return "preset guarded batching"
+    if key in SELECTORS:
+        return "selector"
+    if key in ADDITIONS:
+        return "tuning input"
+    if key in ("MBXGPUWaterESP", "MBXGPUCO2ESP"):
+        return "explicit operator"
+    if key == "MBXMixtureClusterCache":
+        return ("explicit + implicit native ledger" if re.search(r"plan(?:\.|->)nativeClusters \|\| mixtureCache", reader)
+                else "explicit / native ledger")
+    if key == "MBXMolecularPCG":
+        return "requested solver"
+    if key in BULK and mine and all(under(gates, gate, "FlexibleBulkWater") or "flexible" in needs
+                                    for _, _, gate, needs in mine):
+        return "preset flexible only"
+    if key == "MBXGPUInductionBatchedChecks":
+        return "preset guarded polling"
+    direct = re.findall(r'set\(input,\s*"(\w+)"', plan)
+    if mine or key in direct:
         return "preset bulk water" if key in BULK else "preset"
     if key in ("MBXDelayedAcceptance", "MBXPolarization", "MBXMutualInduction", "MBXPerformanceSummary",
                "MBXGPUWaterTwoBodyRebuilds", "MBXGPUMixedDipoleField"):

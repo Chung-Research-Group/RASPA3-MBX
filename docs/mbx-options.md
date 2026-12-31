@@ -140,6 +140,19 @@ Run `python3 tests/mbx_autotune_replay.py /path/to/raspa3 /path/to/prepared/inpu
 | Other rigid single species | Native MBX with eligible GPU reciprocal terms. A bounded 2B/3B cache uses native MBX 1.4.0 scalar polynomials for eligible built-in models. |
 | Mixtures | Native MBX cross terms and eligible reciprocal acceleration, even if a species is temporarily absent. |
 
+#### What the plan left off, and why
+
+A system on the device that gets fewer switches than another one is told so. The header of the run and `output.MBXMCExecution` carry two entries. Both are absent for a run that selects the CPU (`MBXDevice CPU`) or finds no device:
+
+| Entry | Content |
+|---|---|
+| `MBXNoDedicatedRoute` | The reason that a system on the device runs native MBX with the eligible reciprocal terms only, for example `the framework is flexible`, `bulk water with a variable number of molecules (swap moves or a transition matrix)` or `MBX_GPU_FRAMEWORK_FIELD is not 1`. Flexible water has no device route other than the dedicated one: `Auto` then runs it on the CPU, and the reason ends with `(flexible water then runs on the CPU)`. |
+| `MBXSwitchesLeftOff` | For a system with a dedicated route: the switches that `Auto` would turn on for another system of the same species and did not turn on here, grouped by the requirement that did not hold, for example `not selected automatically for water in a framework`. A switch that the input sets, either way, is not listed, and neither is a switch for another species or another kind of run. |
+
+The list states what the plan selects, not what the device kernels can do: a switch listed for water in a framework has no automatic selection for that system yet.
+
+The automatic switches of the dedicated routes are rows of one table in [`acceleration_plan.inc`](../src/raspakit/mbx/acceleration_plan.inc). A row names the switch, its value, the gate it stands under and its own requirements; a requirement carries the sentence that is reported when it does not hold. The plan reads the input, a description of the system ([`system_descriptor.hpp`](../src/raspakit/mbx/system_descriptor.hpp)) and the answers of a probe about the build, the device and the environment, so [`mbx_acceleration_plan.cpp`](../tests/raspakit-tests/mbx_acceleration_plan.cpp) runs every route with a described device on a machine without one. [`verify_effective_settings.py`](../tests/mbx-tests/verify_effective_settings.py) keeps the settings in effect for representative systems on the CPU.
+
 ### Water adsorption with transition-matrix Monte Carlo
 
 Use the options above with "SimulationType" set to "MonteCarloTransitionMatrix" for one simulation box. Rebuild both MBX and the CUDA companion with the framework-field hooks. The full scalar solver requires built-in MB-pol, mutual induction, sixth-order PME, an X-aligned periodic cell and cutoffs shorter than half each cell height. The classical force field must specify all CBMC pairs, including guest–framework pairs. Declare deliberately absent interactions as described below.
@@ -154,7 +167,7 @@ Inspect `output.MBXMCExecution.TMMCRunTotals` for device and cache counts. `RASP
 
 The model must be supplied by MBX. The native cache checks its first nonempty sum against full MBX (absolute tolerance `1e-8` kcal/mol), keys terms by all participating coordinates, and resets on cell or model changes. For validation, set `MBX_VERIFY_NATIVE_CLUSTERS=1` to compare every eligible sum. Unsupported local terms use the native calculation. Unsupported ESP and incompatible solver requests are rejected.
 
-Inspect `output.MBXMCExecution` for `MBXAccelerationPlan`, `MBXAutomaticOptions`, and `MBXNativeClusterTotals` (2B followed by 3B). Check actual device counters in `MBXPerformanceSummary`. Use `prepare_gpu_npt.py DEST --preset esp --auto` in the flexible W512 example to generate a compact input.
+Inspect `output.MBXMCExecution` for `MBXAccelerationPlan`, `MBXAutomaticOptions`, `MBXSwitchesLeftOff` and `MBXNativeClusterTotals` (2B followed by 3B). Check actual device counters in `MBXPerformanceSummary`. Use `prepare_gpu_npt.py DEST --preset esp --auto` in the flexible W512 example to generate a compact input.
 
 ### Molecular PCG and mixed species
 
