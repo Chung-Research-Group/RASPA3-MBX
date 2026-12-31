@@ -1,5 +1,7 @@
 module;
 
+#include "mbx/system_descriptor.hpp"
+
 module mbx_restart;
 
 import std;
@@ -13,6 +15,7 @@ import mbx_block_clock;
 import system;
 import mbx_state;
 import mbx_monte_carlo;
+import mbx_system_description;
 
 namespace
 {
@@ -135,31 +138,27 @@ void restoreAutoTune(System& system, const MBXMCAcceleration& stored, bool monte
     if (selected && !system.mbx.useGPUPME && std::string_view(key).starts_with("MBXGPU")) continue;
     parsedOverrides.emplace(key, *parsed);
   }
-  const bool rigidWater = !system.mbx.flexibleWater && !system.framework && system.components.size() == 1 &&
-                          system.components.front().rigid && system.components.front().name == "h2o";
+  // The species and the host, as the acceleration plan and the pilot read them.
+  const raspa_mbx::SystemDescriptor kind = describeMBXSystem(system);
+  const bool rigidWater = !system.mbx.flexibleWater && !kind.framework && kind.rigidWater();
   const bool bulkWaterCont =
       monteCarlo && (system.mbx.flexibleWater ? system.mbx.gpuFlexibleWaterElectrostatics : rigidWater);
-  const bool frameworkWaterCont = system.framework && system.components.size() == 1 &&
-                                  system.components.front().name == "h2o" && system.components.front().rigid;
-  const bool frameworkCO2Cont =
-      system.framework && system.framework->rigid && system.components.size() == 1 && system.components.front().rigid &&
-      (system.components.front().name == "co2" || system.components.front().name == "co2cm590");
-  const bool bulkCO2Cont = !system.framework && !system.hasExternalField && system.components.size() == 1 &&
-                           system.components.front().rigid &&
-                           (system.components.front().name == "co2" || system.components.front().name == "co2cm590");
+  const bool frameworkWaterCont = kind.framework && kind.rigidWater();
+  const bool frameworkCO2Cont = kind.rigidFramework() && kind.rigidCarbonDioxide();
+  const bool bulkCO2Cont = kind.fieldFreeBulk() && kind.rigidCarbonDioxide();
   const bool fullSolverCont = system.usesMBX() && system.mbx.useGPUPME && system.mbx.mutualInduction &&
                               !resumed.genericElectrostatics && !resumed.mixedMolecularPCG;
-  const bool rigidDispSupported = rigidWater && !system.hasExternalField && !system.components.front().swappable &&
+  const bool rigidDispSupported = rigidWater && !kind.externalField && !kind.guestSwappable &&
                                   MBXEngine::supportsWaterDispersionBase(system.mbx.settings, system.mbxHost());
   std::string reason;
-  if (!resumed.applyTunedOverrides(parsedOverrides, system.mbx.useGPUPME, system.mbx.flexibleWater,
-                                   fullSolverCont && bulkWaterCont && system.mbx.flexibleWater && !system.framework &&
-                                       system.components.size() == 1 && !system.components.front().swappable,
-                                   fullSolverCont && (bulkWaterCont || frameworkWaterCont || frameworkCO2Cont ||
-                                                      (bulkCO2Cont && resumed.gpuBulkCO2Electrostatics)),
-                                   fullSolverCont && bulkWaterCont && rigidWater && !system.hasExternalField &&
-                                       !system.components.front().swappable,
-                                   rigidDispSupported, &reason))
+  if (!resumed.applyTunedOverrides(
+          parsedOverrides, system.mbx.useGPUPME, system.mbx.flexibleWater,
+          fullSolverCont && bulkWaterCont && system.mbx.flexibleWater && !kind.framework && kind.single() &&
+              !kind.guestSwappable,
+          fullSolverCont && (bulkWaterCont || frameworkWaterCont || frameworkCO2Cont ||
+                             (bulkCO2Cont && resumed.gpuBulkCO2Electrostatics)),
+          fullSolverCont && bulkWaterCont && rigidWater && !kind.externalField && !kind.guestSwappable,
+          rigidDispSupported, &reason))
     throw std::invalid_argument("Incompatible AutoTune continuation option: " + reason);
   resumed.tuneSnapshot = stored.tuneSnapshot;
   snapshot["status"] = "restored";
@@ -297,12 +296,14 @@ void MBXRestart::merge(System& system, const InputOptions& options, std::size_t 
     if (options.minimizationGPUWaterTrimer || options.minimizationGPUWater)
       system.mbx.minimizationGPUWaterTrimerCalls = std::make_shared<std::atomic_size_t>(0);
   }
+  // The species and the host of the checkpoint, as the acceleration plan and the pilot read them. Merging the
+  // options of the input changes neither.
+  const raspa_mbx::SystemDescriptor kind = describeMBXSystem(system);
   const bool storedPCG = system.mbx.acceleration.gpuInductionMolecularPCG;
   const bool nativeCM590CG =
       !storedPCG &&
-      ((system.framework && system.framework->rigid) ||
-       (!system.framework && !system.hasExternalField && system.mbx.acceleration.gpuBulkCO2Electrostatics)) &&
-      system.components.size() == 1 && system.components.front().rigid && system.components.front().name == "co2cm590";
+      (kind.rigidFramework() || (kind.fieldFreeBulk() && system.mbx.acceleration.gpuBulkCO2Electrostatics)) &&
+      kind.single() && kind.guestRigid && kind.model.cm590;
   const bool storedWaterCache = system.mbx.acceleration.waterTrimerCache;
   // Buffered transfers are written with the GPU trial scoring enabled only.
   const bool storedBufferedCBMC = system.forceField.mbxCBMC.gpuBufferedTransfers;
@@ -527,42 +528,34 @@ void MBXRestart::merge(System& system, const InputOptions& options, std::size_t 
   const auto& accel = system.mbx.acceleration;
   if ((accel.gpuWaterESP || accel.gpuWaterIncrementalField || accel.gpuWaterPMEFirst ||
        accel.gpuWaterPolarizableSitesOnly || accel.gpuWaterPCGFusion) &&
-      (!system.usesMBX() || system.framework || system.components.size() != 1 || system.components.front().swappable ||
-       !system.mbx.useGPUPME || !system.mbx.mutualInduction || !accel.gpuInductionMolecularPCG ||
+      (!system.usesMBX() || kind.framework || !kind.single() || kind.guestSwappable || !system.mbx.useGPUPME ||
+       !system.mbx.mutualInduction || !accel.gpuInductionMolecularPCG ||
        (system.mbx.flexibleWater && (!system.mbx.gpuFlexibleWaterElectrostatics ||
                                      (accel.gpuWaterESP && !system.mbx.gpuFlexibleWaterPressureVirial)))))
     throw std::runtime_error("Archived water acceleration requires compatible solver and pressure settings.");
   // (as at the start of a run, see System::validateMBX: the pressure of water ESP is not there with a field)
-  if (accel.gpuWaterESP && system.hasExternalField)
+  if (accel.gpuWaterESP && kind.externalField)
     throw std::runtime_error("Archived MBXGPUWaterESP requires bulk water without an external field.");
   const bool waterPCGSchedules = accel.gpuInductionBlockCache || accel.gpuWaterElectrostaticNeighborList ||
                                  accel.gpuOptimizedPMEInterpolation || accel.gpuWaterConcurrentPIP ||
                                  accel.gpuWaterDimerWarps;
-  const bool rigidBulkWater = !system.mbx.flexibleWater && !system.framework && system.components.size() == 1 &&
-                              system.components.front().rigid && system.components.front().name == "h2o";
+  const bool rigidBulkWater = !system.mbx.flexibleWater && !kind.framework && kind.rigidWater();
   const bool bulkWaterRestart =
       monteCarlo && (system.mbx.flexibleWater ? system.mbx.gpuFlexibleWaterElectrostatics : rigidBulkWater);
-  const bool frameworkCO2Restart =
-      system.framework && system.framework->rigid && system.components.size() == 1 && system.components.front().rigid &&
-      (system.components.front().name == "co2" || system.components.front().name == "co2cm590");
-  const bool bulkCO2Restart = !system.framework && !system.hasExternalField && system.components.size() == 1 &&
-                              system.components.front().rigid &&
-                              (system.components.front().name == "co2" || system.components.front().name == "co2cm590");
+  const bool frameworkCO2Restart = kind.rigidFramework() && kind.rigidCarbonDioxide();
+  const bool bulkCO2Restart = kind.fieldFreeBulk() && kind.rigidCarbonDioxide();
   const bool fullSolver = system.usesMBX() && system.mbx.useGPUPME && system.mbx.mutualInduction &&
                           !accel.genericElectrostatics && !accel.mixedMolecularPCG;
-  const bool frameworkWaterExtensions = system.framework && system.components.size() == 1 &&
-                                        system.components.front().name == "h2o" && system.components.front().rigid;
+  const bool frameworkWaterExtensions = kind.framework && kind.rigidWater();
   accel.validateExperimentalSchedules(
-      fullSolver && bulkWaterRestart && system.mbx.flexibleWater && !system.framework &&
-          system.components.size() == 1 && !system.components.front().swappable,
+      fullSolver && bulkWaterRestart && system.mbx.flexibleWater && !kind.framework && kind.single() &&
+          !kind.guestSwappable,
       fullSolver && (bulkWaterRestart || frameworkWaterExtensions || frameworkCO2Restart ||
                      (bulkCO2Restart && accel.gpuBulkCO2Electrostatics)),
-      fullSolver && bulkWaterRestart && rigidBulkWater && !system.hasExternalField &&
-          !system.components.front().swappable);
+      fullSolver && bulkWaterRestart && rigidBulkWater && !kind.externalField && !kind.guestSwappable);
   if (accel.gpuRigidWaterDispersionRebuilds &&
-      (!system.usesMBX() || !rigidBulkWater || system.hasExternalField || system.components.front().swappable ||
-       !system.mbx.useGPUPME || !accel.gpuLocalRealDispersion ||
-       !MBXEngine::supportsWaterDispersionBase(system.mbx.settings, system.mbxHost())))
+      (!system.usesMBX() || !rigidBulkWater || kind.externalField || kind.guestSwappable || !system.mbx.useGPUPME ||
+       !accel.gpuLocalRealDispersion || !MBXEngine::supportsWaterDispersionBase(system.mbx.settings, system.mbxHost())))
     throw std::runtime_error(
         "Archived MBXGPURigidWaterDispersionRebuilds requires fixed-N rigid bulk MB-pol water with "
         "MBXUseGPUPME, MBXGPULocalRealSpaceDispersion and full-state GPU dispersion support.");
@@ -597,8 +590,7 @@ void MBXRestart::merge(System& system, const InputOptions& options, std::size_t 
   if (waterPCGSchedules &&
       (!bulkWaterRestart || !system.mbx.mutualInduction || !system.mbx.useGPUPME || !accel.gpuInductionMolecularPCG))
     throw std::invalid_argument("Water PCG optimizations require a compatible bulk-water GPU restart");
-  const bool frameworkWaterRestart = system.framework && system.framework->rigid && system.components.size() == 1 &&
-                                     system.components.front().rigid && system.components.front().name == "h2o";
+  const bool frameworkWaterRestart = kind.rigidFramework() && kind.rigidWater();
   if (accel.gpuIncrementalCellList && !options.mc.requested.contains("MBXGPURealSpaceCellList"))
     system.mbx.acceleration.gpuRealSpaceCellList = true;
   if ((accel.gpuIncrementalCellList || (system.framework && accel.gpuWaterPairTensorReuse)) &&
@@ -637,8 +629,7 @@ void MBXRestart::merge(System& system, const InputOptions& options, std::size_t 
         "MBXMutualInduction in the input does not match the energy model in the binary "
         "restart");
   if (options.cacheHost) system.mbx.cacheFrameworkField = options.cacheHost;
-  if ((storedPCG || accel.gpuInductionStreamOverlap) && system.framework && system.components.size() == 1 &&
-      system.components.front().name == "h2o")
+  if ((storedPCG || accel.gpuInductionStreamOverlap) && kind.framework && kind.pureWater())
   {
     const char* hostCache = std::getenv("RASPA_MBX_HOST_CACHE");
     if (!system.mbx.cacheFrameworkField.value_or(hostCache && std::string_view(hostCache) == "1"))
