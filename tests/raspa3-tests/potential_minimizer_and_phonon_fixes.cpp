@@ -107,12 +107,25 @@ TEST(POTENTIAL_MINIMIZER_AND_PHONON_FIXES, a_baker_step_beyond_the_root_of_the_l
   const std::array<double, 4> hessian = {-1.0, 0.0, 0.0, 2.0};
   // 1e-150: a step of 1e150, whose square is a number still; 1e-158: one of 1e158, with a shift 1e-316 below the
   // eigenvalue, a number without a reciprocal
+  // (A Linux build with -ffast-math links the start-up code that makes the processor flush the numbers below
+  // the smallest normal one to nought. The shift of 1e-316 is then nought, and the mode takes no step, as for the
+  // gradient of 1e-170 below: the escape of the driver takes the mode on.)
+  volatile double smallestNormal = std::numeric_limits<double>::min();
+  volatile double quarter = smallestNormal / 4.0;
+  const bool subnormalNumbers = quarter != 0.0;
   for (const double along : {1.0e-150, 1.0e-158, -1.0e-158})
   {
     const std::array<double, 2> gradient = {along, 0.0};
     const BakerStep step = computeBakerStep(hessian, gradient, options);
     ASSERT_EQ(step.negativeModes, 1u) << along;
     ASSERT_TRUE(isFiniteValue(step.unclampedStepNorm)) << along;
+    if (!subnormalNumbers && std::abs(along) < 1.0e-154)
+    {
+      EXPECT_EQ(step.unclampedStepNorm, 0.0) << along;
+      EXPECT_EQ(step.displacement[0], 0.0) << along;
+      EXPECT_EQ(step.displacement[1], 0.0) << along;
+      continue;
+    }
     EXPECT_GT(step.unclampedStepNorm, 0.5 / std::abs(along)) << along;
     EXPECT_NEAR(step.stepNorm, 0.25, 1.0e-12) << along;
     EXPECT_NEAR(step.displacement[0], along > 0.0 ? -0.25 : 0.25, 1.0e-12) << along;

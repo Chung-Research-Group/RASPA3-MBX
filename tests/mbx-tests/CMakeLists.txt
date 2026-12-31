@@ -109,6 +109,10 @@ if(Python3_Interpreter_FOUND)
   endif()
   add_test(NAME MBX.GrandBlockDetailedBalance
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/grand_block_balance.py")
+  # The 10-14 A host-water shell and its tail, in a fixture that the script compiles: no MBX and no device.
+  add_test(NAME MBX.WaterCrossShell
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_water_cross_shell.py")
+  set_tests_properties(MBX.WaterCrossShell PROPERTIES ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
   if(BUILD_APP)
     add_test(NAME MBX.CBMCInverseProposalSupport
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_cbmc_retrace_support.py" $<TARGET_FILE:raspa3>)
@@ -126,6 +130,9 @@ if(Python3_Interpreter_FOUND)
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_variable_cell.py" --binary $<TARGET_FILE:raspa3>)
     add_test(NAME MBX.DefaultReuseAndPMESettings
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_default_reuse_and_pme_settings.py" $<TARGET_FILE:raspa3>)
+    # (on the CPU; with --cuda the script also compares the device with it)
+    add_test(NAME MBX.FrameworkTholeChargeDipole
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verify_framework_thole_cd.py" $<TARGET_FILE:raspa3>)
     if(RASPA_MBX_DEVICE_ELECTROSTATICS)
       # (the comparisons of unit_tests_mbx_device; the scripts below are those of the CUDA companion library)
     elseif(BUILD_MBX_GPU_PME)

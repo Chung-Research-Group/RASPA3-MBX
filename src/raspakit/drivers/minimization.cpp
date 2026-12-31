@@ -905,7 +905,7 @@ void Minimization::runPhase()
       {
         throw std::runtime_error(std::format("Minimization system {} produced a non-finite energy", systemIndex));
       }
-      if (!useLBFGS) removeMBXClusterMotion(system, layout, hessian);
+      if (!useLBFGS) removeMBXClusterMotion(system, layout, hessian, gradient);
       BakerStep step =
           useLBFGS ? lbfgs->step(gradient, options) : computeBakerStep(hessian.positionPosition(), gradient, options);
       // also for a fixed cell: at a symmetric saddle the gradient has no component along the negative mode, the

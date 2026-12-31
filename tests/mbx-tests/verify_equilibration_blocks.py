@@ -32,7 +32,9 @@ def check_endpoints(blocks, beta):
 def check(binary, root):
     fixture = Path(__file__).resolve().parents[2] / "examples/raspa3_mbx/6_gcmc_co2_mg_mof74"
     switch = "MBXBlockDuringEquilibration"
-    controls = dict(NumberOfEquilibrationCycles=5, OptimizeMCMovesEvery=3, WriteBinaryRestartEvery=3,
+    # The move sizes are adjusted after the cycles 2 and 4, and a block is completed before that: the cycles 2,
+    # 4 and 5 (the last one) take extra selections. The checkpoint after cycle 3 then has a pending proposal.
+    controls = dict(NumberOfEquilibrationCycles=5, OptimizeMCMovesEvery=2, WriteBinaryRestartEvery=3,
                     WriteRestartEvery=1, PrintEvery=1)
 
     def simulation(name, option=None, checkpoint=None):
@@ -48,10 +50,10 @@ def check(binary, root):
     assert not rows(root/"default", "MBX_EQUIL_BLOCK")
     eq = rows(root/"enabled", "MBX_EQUIL_BLOCK")
     clocks = [list(map(int, r)) for r in rows(root/"enabled", "MBX_EQUIL_BLOCK_CLOCK")]
-    assert [r[1] for r in clocks] == [21, 20, 20, 23, 21], clocks
-    assert [r[2] for r in clocks] == [21, 41, 61, 84, 105]
-    assert [r[5] for r in clocks] == [0, 6, 5, 0, 0]
-    assert [r[6] for r in clocks] == [1, 0, 0, 3, 1]
+    assert [r[1] for r in clocks] == [20, 22, 20, 22, 21], clocks
+    assert [r[2] for r in clocks] == [20, 42, 62, 84, 105]
+    assert [r[5] for r in clocks] == [6, 0, 6, 0, 0]
+    assert [r[6] for r in clocks] == [0, 2, 0, 2, 1]
     assert len(eq) == 15 and all(int(b[0]) == i and int(b[1]) == 7 for i,b in enumerate(eq))
     assert len(production) == len(wr) == 2 and [int(b[0]) for b in production] == [0, 1]
     assert output["MBXBlockWasteRecycling"]["completedBlockSamples"] == 2
@@ -65,7 +67,7 @@ def check(binary, root):
     assert eq[-1][14] == production[0][12]
     assert abs(output["drift"]["Total potential energy [K]"]) < 1e-6
 
-    # Three cycles into equilibration there are five inner selections pending in block nine.
+    # Three cycles into equilibration there are six inner selections pending in block nine.
     checkpoint = root / "enabled/restart_data.bin"
     resumed = simulation("inherit", checkpoint=checkpoint)
     assert resumed[1:] == (coords, production, wr)
