@@ -1,5 +1,6 @@
 module;
 #include "mbx/gpu-pme/electrostatics_dispatch.h"
+#include "mbx/system_descriptor.hpp"
 
 module mbx_input;
 
@@ -21,6 +22,7 @@ import mbx_engine;
 import system;
 
 #include "mbx/acceleration_plan.inc"
+#include "mbx/acceleration_plan_system.inc"
 
 using namespace std::string_view_literals;
 
@@ -308,7 +310,8 @@ void MBXSystemInput::parse(MBXInputJSON& value, const MBXRunDescription& run, co
   ordinaryMC = enabled && run.monteCarlo;
   mbxTMMC = enabled && run.numberOfSystems == 1 && run.transitionMatrix;
   plan = std::make_shared<MBXPlan>();
-  plan->prepare(value, ordinaryMC || mbxTMMC, caseInSensStringCompare(value["Type"].get<std::string>(), "Framework"));
+  plan->prepare(value, ordinaryMC || mbxTMMC, caseInSensStringCompare(value["Type"].get<std::string>(), "Framework"),
+                MBXPlanSystem::EngineProbe());
   flexibleWater = cacheOption("MBXFlexibleWater").value_or(false);
   if (flexibleWater && mbxTMMC) throw std::invalid_argument("MBX MonteCarloTransitionMatrix requires rigid guests");
   if (flexibleWater && !enabled) throw std::invalid_argument("MBXFlexibleWater requires UseMBX");
@@ -619,7 +622,7 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
         value[key] = false;
       }
     }
-    plan->selectFramework(value, current, doMD);
+    MBXPlanSystem::selectFramework(*plan, value, current, mbxTMMC, run.restartFromBinary, doMD);
     current.uffGPUIntegrate = cacheOption("MBXGPUJointIntegration").value_or(false);
     current.uffReuseEnergy = cacheOption("MBXHMCReuseUFFEnergy").value_or(false);
     current.uffRollback = cacheOption("MBXHMCRollback").value_or(false);
@@ -657,7 +660,7 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
            value.contains("MBXGPUFrameworkInternal") || value.contains("MBXFrameworkAttempts") ||
            value.contains("MBXFrameworkMaxDisplacement") || value.contains("MBXFrameworkVerify"))
     throw std::invalid_argument("MBX framework options require MBXFrameworkTopology");
-  plan->resolve(value, current, mbxTMMC, useChargesFrom, run.restartFromBinary);
+  MBXPlanSystem::resolve(*plan, value, current, mbxTMMC, useChargesFrom, run.restartFromBinary);
   // The plan can move automatic flexible water back to the CPU after the input system was built.
   // Reread the resolved device choice, so that later checks, defaults and the restart record
   // describe the system that runs.
@@ -1074,7 +1077,7 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   // Auto and AutoTune select the warm start only for a tight solve. An explicit request is honored, but at a looser
   // residual the trial energy depends on the accepted state at the level of the solver tolerance.
   if (execution.gpuInductionWarmStart && value.contains("MBXGPUInductionWarmStart") && !execution.gpuHylleraasEnergy &&
-      !MBXPlan::allowWarmStart(current))
+      !MBXPlanSystem::allowWarmStart(current))
     execution.planNotes.emplace_back(
         "MBXGPUInductionWarmStart with MBX.dipole_tolerance above 1e-22: trial energies depend on the accepted "
         "state at the solver tolerance. Tighten dipole_tolerance or enable MBXGPUHylleraasEnergy for detailed "

@@ -1,9 +1,19 @@
 // Included in mbx_input.cpp after the module imports. Resolve once at startup,
 // from the *declared* species, never from the instantaneous GCMC population.
+//
+// The plan reads the input of the system, a description of the system and the answers of a probe to its questions
+// about the build, the device and the environment (mbx/system_descriptor.hpp), and nothing else. The description of
+// a System and the probe that asks the engine are in mbx/acceleration_plan_system.inc. With a probe that gives its
+// own answers every branch runs on a machine without a device: tests/mbx-tests/acceleration_plan.cpp.
 struct MBXPlan
 {
+  using Descriptor = raspa_mbx::SystemDescriptor;
+  using Probe = raspa_mbx::AccelerationProbe;
+
   bool enabled{}, strict{}, gpu{}, local{}, cache{}, full{}, esp{}, nativeClusters{}, generic{}, requireDevice{};
   bool tune{}, tunePressure{};
+  // resolve() moved automatic flexible water back to the CPU: the system that was built before it follows.
+  bool flexibleWaterOnCPU{};
   std::size_t steps{128}, repeats{2};
   double minGain{0.02};
   std::string solver, route;
@@ -24,13 +34,7 @@ struct MBXPlan
     return input.at(key).template get<bool>();
   }
 
-  static bool environment(const char* name)
-  {
-    const char* value = std::getenv(name);
-    return value && std::string_view(value) == "1";
-  }
-
-  void prepare(auto& input, bool mc, bool framework)
+  void prepare(auto& input, bool mc, bool framework, const Probe& probe)
   {
     const bool wantAutoTunePressure = flag(input, "MBXAutoTunePressure", false);
     const bool tuneControls = input.contains("MBXAutoTuneSteps") || input.contains("MBXAutoTuneRepeats") ||
@@ -103,8 +107,8 @@ struct MBXPlan
     if (gpu)
     {
       // (a build with the portable device backend picks among Metal, CUDA and OpenCL; an explicit CUDA is held to)
-      if (device == "CUDA") MBXEngine::requestCUDADevice();
-      try { MBXEngine::requireGPUPME(); }
+      if (device == "CUDA") probe.requestCUDA();
+      try { probe.requireDevice(); }
       catch (const std::exception& e)
       {
         if (explicitGPU || strict) throw;
@@ -113,8 +117,8 @@ struct MBXPlan
       }
     }
     const bool flexible = flag(input, "MBXFlexibleWater");
-    full = gpu && environment("MBX_GPU_ELECTROSTATICS") &&
-           (!framework || environment("MBX_GPU_FRAMEWORK_FIELD")) &&
+    full = gpu && probe.environment("MBX_GPU_ELECTROSTATICS") &&
+           (!framework || probe.environment("MBX_GPU_FRAMEWORK_FIELD")) &&
            (!flexible || flag(input, "MBXGPUFlexibleWaterElectrostatics", true));
     if (flexible && !full)
     {
@@ -138,71 +142,12 @@ struct MBXPlan
     }
   }
 
-  // A missing pair and a deliberately disabled pair both become Type::None.
-  // Check the original declarations once for every CBMC guest, even at N=0.
-  static bool usesCBMC(const Component& c)
-  {
-    for (auto m : {Move::Types::SwapCBMC, Move::Types::ReinsertionCBMC, Move::Types::PartialReinsertionCBMC,
-                   Move::Types::SwapMultiTrialCBMC, Move::Types::ReinsertionMultiTrialCBMC,
-                   Move::Types::FractionalReinsertionCBMC,
-                   Move::Types::GibbsSwapCBMC, Move::Types::PairSwapCBMC, Move::Types::GroupSwapCBMC, Move::Types::Widom})
-      if (c.mc_moves_probabilities.getProbability(m) > 0) return true;
-    return false;
-  }
-
-  static void checkProposalParameters(const System& system, const Component& c, bool requireHostCharges)
-  {
-    const auto& ff = system.forceField;
-    // A non-regrown guest still contributes to the trial's real-space Coulomb energy.
-    // Component-level charges override the pseudoatom defaults.
-    auto requireCharge = [&](const Component& partner)
-    {
-      if (ff.useCharge && partner.missingChargeType)
-        throw std::invalid_argument("CBMC requires a charge on " + ff.pseudoAtoms.at(*partner.missingChargeType).name +
-                                    " in force_field.json or the component, including explicit zero (component " +
-                                    partner.name + ", trial " + c.name + ")");
-    };
-    if (ff.omitInterInteractions) requireCharge(c);
-    else
-      for (const auto& partner : system.components) requireCharge(partner);
-    if (requireHostCharges && ff.useCharge && !ff.declaredCharge.empty())
-      for (const auto& site : system.spanOfFrameworkAtoms())
-        if (!ff.declaredCharge.at(site.type))
-          throw std::invalid_argument("CBMC requires a charge on " + ff.pseudoAtoms.at(site.type).name +
-                                      " in force_field.json, including explicit zero (framework, trial " + c.name + ")");
-    if (ff.declaredVDW.empty()) return;  // Programmatically constructed table.
-    const auto n = ff.numberOfPseudoAtoms;
-    std::set<std::size_t> sources, partners;
-    for (const auto& site : c.atoms) sources.insert(site.type);
-    if (!ff.omitInterInteractions)
-      for (const auto& other : system.components)
-        for (const auto& site : other.atoms) partners.insert(site.type);
-    for (const auto& site : system.spanOfFrameworkAtoms()) partners.insert(site.type);
-    for (auto i : sources)
-      for (auto j : partners)
-        if (!ff.declaredVDW.at(i * n + j))
-          throw std::invalid_argument("Missing CBMC pair " + ff.pseudoAtoms.at(i).name + " / " +
-            ff.pseudoAtoms.at(j).name + " for " + c.name + " in force_field.json. Provide self interactions and mixing, "
-            "or explicit BinaryInteractions (type none and parameters [] to disable a pair).");
-  }
-
-  // Only an explicit request keeps direct pair sums. An inherited request (PrintEnergyTerms) keeps the previous
-  // behavior: the GPU paths stay on and the component CSV is skipped with a warning at production entry.
-  static bool wantsHostGuestLog(const System& system)
-  {
-    const bool hasAngular =
-        std::ranges::any_of(system.forceField.orientationRows, [](const auto& row) { return row.angular; });
-    if (!hasAngular) return false;
-    const auto option = system.mbx.acceleration.requested.find("PrintHostGuestTerms");
-    return option != system.mbx.acceleration.requested.end() && option->second;
-  }
-
-  void selectFramework(auto& input, const System& system, bool doMD)
+  void selectFramework(auto& input, const Descriptor& d, const Probe& probe, bool doMD)
   {
     if (!enabled) return;
     // Local host MC evaluates one atom per trial: keep its CPU evaluator. HMC requires the CUDA evaluator.
     if (!doMD) return;
-    const bool uffGPU = gpu && System::uffCudaAvailable();
+    const bool uffGPU = gpu && probe.hostIntegrator();
     if (uffGPU) set(input, "MBXGPUFrameworkInternal", true);
     set(input, "MBXHMCReuseUFFEnergy", true);
     set(input, "MBXHMCRollback", true);
@@ -214,7 +159,7 @@ struct MBXPlan
     if (uffGPU)
     {
       set(input, "MBXGPUJointIntegration", true);
-      if (!wantsHostGuestLog(system))
+      if (!d.hostGuestLog)
         set(input, "MBXGPUHMCHostGuest", true);
       else
         notes.emplace_back(
@@ -222,23 +167,21 @@ struct MBXPlan
     }
   }
 
-  void selectTrials(auto& input, const System& system)
+  void selectTrials(auto& input, const Descriptor& d)
   {
-    if (!gpu || system.hasExternalField || (system.framework && !system.framework->rigid)) return;
-    const bool keepDirectPairs = wantsHostGuestLog(system);
+    if (!gpu || d.externalField || (d.framework && !d.frameworkRigid)) return;
+    const bool keepDirectPairs = d.hostGuestLog;
     // Enable the backend for the system if any trial can use it. The scoring path
     // rechecks each actual component and box, also after an NPT volume change.
     bool trialGPU = false;
-    for (const auto& c : system.components)
+    for (const auto& c : d.trials)
     {
-      if (!CBMC::rigidTrialGPUCompatible(system.forceField, c, system.simulationBox)) continue;
-      if (std::ranges::any_of(c.atoms, [&](const auto& site)
-          { return site.type < system.interpolationGrids.size() && system.interpolationGrids[site.type].has_value(); }))
-        continue;
-      if (system.framework && !keepDirectPairs) set(input,"MBXGPUFrameworkPairDifference",true);
-      if (!usesCBMC(c)) continue;
+      if (!c.deviceCompatible) continue;
+      if (c.gridded) continue;
+      if (d.framework && !keepDirectPairs) set(input,"MBXGPUFrameworkPairDifference",true);
+      if (!c.usesCBMC) continue;
       if (!keepDirectPairs) trialGPU = true;
-      if (CBMC::rigidCO2Composition(system.forceField, c)) set(input,"MBXParallelCO2CBMC",true);
+      if (c.rigidCO2) set(input,"MBXParallelCO2CBMC",true);
     }
     if (keepDirectPairs)
     {
@@ -256,42 +199,36 @@ struct MBXPlan
     }
   }
 
-  void resolve(auto& input, System& system, bool tmmc, CIFReader::UseChargesFrom charges, bool binaryRestart)
+  void resolve(auto& input, const Descriptor& d, const Probe& probe)
   {
-    // TMMC collects transition probabilities even for rejected trials. Check
-    // the proposal force field also when individual options bypass Auto.
-    if (enabled || tmmc)
-      for (const auto& component : system.components)
-        if (usesCBMC(component))
-          checkProposalParameters(system, component, tmmc && charges == CIFReader::UseChargesFrom::PseudoAtoms);
     if (!enabled) return;
-    const bool single = system.components.size() == 1;
-    const bool framework = system.framework.has_value();
+    const bool tmmc = d.transitionMatrix, binaryRestart = d.binaryRestart;
+    const bool single = d.single();
+    const bool framework = d.framework;
     const bool flexible = flag(input, "MBXFlexibleWater");
-    const auto model = single ? raspa_mbx::modelTraits(system.components.front().name) : raspa_mbx::ModelTraits{};
+    const auto model = d.model;
     // An empty adsorption box can acquire this species on the first insertion.
-    const auto n = std::max(std::size_t{1}, system.numberOfIntegerMolecules());
+    const auto n = std::max(std::size_t{1}, d.molecules);
     const bool wantBulkCO2 = flag(input, "MBXGPUBulkCO2Electrostatics");
     if (wantBulkCO2 &&
-        (framework || system.hasExternalField || !single || !model.carbonDioxide() || !system.components.front().rigid))
+        (framework || d.externalField || !single || !model.carbonDioxide() || !d.guestRigid))
       throw std::invalid_argument(
           "MBXGPUBulkCO2Electrostatics requires single-component rigid CO2 or co2cm590 in a bulk box");
     if (wantBulkCO2 && (flag(input, "MBXMolecularPCG") || !gpu))
       throw std::invalid_argument(
           "MBXGPUBulkCO2Electrostatics requires CUDA execution and conflicts with generic MBXMolecularPCG");
     const auto cap = raspa_mbx::electrostaticsCapabilities(model, n, framework, wantBulkCO2);
-    const bool compatible = single && (!framework || (system.framework->rigid && flag(input,"MBXCacheFrameworkField"))) &&
-                            (system.components.front().rigid || flexible) && flag(input, "MBXMutualInduction", true);
+    const bool compatible = single && (!framework || (d.frameworkRigid && flag(input,"MBXCacheFrameworkField"))) &&
+                            (d.guestRigid || flexible) && flag(input, "MBXMutualInduction", true);
     // The automatic bulk preset uses fixed-population caches. Only the
     // framework preset selects the insertion/deletion cache policy.
     const bool frameworkWater = framework && model.water;
-    const bool variableBulkWater = cap.water && !framework && (tmmc || system.components.front().swappable);
+    const bool variableBulkWater = cap.water && !framework && (tmmc || d.guestSwappable);
     // The water kernel also accepts the same site fields from the CPU cache.
-    const bool solverGPU = full || (frameworkWater && gpu && environment("MBX_GPU_ELECTROSTATICS"));
+    const bool solverGPU = full || (frameworkWater && gpu && probe.environment("MBX_GPU_ELECTROSTATICS"));
     const bool exactGPU = !flag(input, "MBXMolecularPCG") && solverGPU && compatible && !variableBulkWater &&
                           (cap.water || cap.carbonDioxide()) &&
-                          MBXEngine::supportsClusterDefault(system.mbx.settings, system.mbxHost(), framework,
-                                                            cap.cm590, frameworkWater, cap.bulkCO2);
+                          probe.dedicatedElectrostatics(framework, cap.cm590, frameworkWater, cap.bulkCO2);
     const bool polarization = flag(input, "MBXPolarization", true);
     if (!polarization && !exactGPU)
       throw std::invalid_argument(
@@ -303,12 +240,13 @@ struct MBXPlan
     if (flexible && gpu && !exactGPU)
     {
       if (requireDevice) throw std::invalid_argument("This flexible water configuration has no full CUDA implementation");
-      input["MBXUseGPUPME"] = system.mbx.useGPUPME = false;
-      input["MBXGPUFlexibleWaterElectrostatics"] = system.mbx.gpuFlexibleWaterElectrostatics = false;
+      input["MBXUseGPUPME"] = false;
+      input["MBXGPUFlexibleWaterElectrostatics"] = false;
       gpu = false;
+      flexibleWaterOnCPU = true;
     }
     generic = !exactGPU;
-    if (gpu && local && MBXEngine::supportsReciprocalDispersion())
+    if (gpu && local && probe.reciprocalDispersion())
       set(input,"MBXGPUReciprocalDispersion",true);
     if (strict && gpu && !exactGPU) throw std::invalid_argument("No dedicated CUDA electrostatics for this system");
     // A full CUDA kernel is optional. Generic molecular PCG preconditions
@@ -324,7 +262,7 @@ struct MBXPlan
     if ((solver != "Auto" && pcg != wantPCG) || (pcg && !(exactGPU && cap.molecularPCG)))
       throw std::invalid_argument("Requested molecular PCG is unavailable or conflicts with the explicit solver");
     // (water ESP with an external field too: its pressure estimator refuses the field, see System::validateMBX)
-    if (esp && (!exactGPU || !cap.supportsESP(pcg) || (cap.water && system.hasExternalField)))
+    if (esp && (!exactGPU || !cap.supportsESP(pcg) || (cap.water && d.externalField)))
       throw std::invalid_argument("Requested ESP is unsupported for the model, ensemble or solver");
     if (input.contains("MBXElectrostatics") || esp)
     {
@@ -332,7 +270,7 @@ struct MBXPlan
       if (flag(input,key,esp) != esp) throw std::invalid_argument("Conflicting ESP switch");
       set(input,key,esp);
     }
-    nativeClusters = local && single && !model.known() && system.components.front().rigid &&
+    nativeClusters = local && single && !model.known() && d.guestRigid &&
                      flag(input, "MBXMixtureClusterCache", true);
     route = !gpu ? "Native MBX" : !exactGPU ? "Native MBX + eligible reciprocal PME" :
             frameworkWater ? "Water in framework CUDA" : cap.water ? "Water CUDA" :
@@ -346,7 +284,7 @@ struct MBXPlan
         set(input,k,false);
     }
     // Classical trial scoring does not depend on the MBX induction solver.
-    selectTrials(input, system);
+    selectTrials(input, d);
     if (!exactGPU) return;
     const auto enable = [&](std::initializer_list<const char*> keys)
     {
@@ -360,28 +298,28 @@ struct MBXPlan
     if (!frameworkWater && (pcg || cap.cm590))
     {
       enable({"MBXGPUInductionStreamOverlap", "MBXGPUInductionGraph"});
-      if (rigidBulkWater && !binaryRestart && !strict && !esp && !system.hasExternalField &&
-          system.mbx.cbmcBlockLength.value_or(0) == 0 && !flag(input,"MBXBlockGuestEwald") &&
+      if (rigidBulkWater && !binaryRestart && !strict && !esp && !d.externalField &&
+          d.blockLength == 0 && !flag(input,"MBXBlockGuestEwald") &&
           !flag(input,"MBXGPUFP32DefectCorrection") && !flag(input,"MBXGPUHylleraasEnergy"))
       {
-        if (cache && flag(input,"MBXReuseStateEnergy") && allowWarmStart(system)) enable({"MBXGPUInductionWarmStart"});
-        if (system.mc_moves_probabilities.getProbability(Move::Types::AnisotropicVolumeChange) == 0.0)
+        if (cache && flag(input,"MBXReuseStateEnergy") && d.tightDipoleTolerance) enable({"MBXGPUInductionWarmStart"});
+        if (!d.anisotropicVolumeMoves)
           enable({"MBXGPURigidWaterPressureVirial"});
         if (flag(input,"MBXGPUInductionGraph") && flag(input,"MBXGPUInductionConditionalGraph",true) &&
             flag(input,"MBXGPUInductionDeviceConvergence",true) && !flag(input,"MBXGPUInductionBatchedChecks") &&
             (!input.contains("MBXGPUInductionPollInterval") || input.at("MBXGPUInductionPollInterval") == 0) &&
-            !environment("MBX_PROFILE_INDUCTION_STREAMS") && MBXEngine::supportsConditionalWaterGraph())
+            !probe.environment("MBX_PROFILE_INDUCTION_STREAMS") && probe.conditionalWaterGraph())
         {
           enable({"MBXGPUInductionConditionalGraph", "MBXGPUInductionDeviceConvergence"});
           set(input,"MBXGPUInductionPollInterval",0);
           set(input,"MBXGPUInductionBatchedChecks",false);
         }
       }
-      if (rigidBulkWater && !binaryRestart && !strict && esp && !system.hasExternalField &&
-          system.mbx.cbmcBlockLength.value_or(0) == 0 && !flag(input,"MBXBlockGuestEwald") &&
+      if (rigidBulkWater && !binaryRestart && !strict && esp && !d.externalField &&
+          d.blockLength == 0 && !flag(input,"MBXBlockGuestEwald") &&
           !flag(input,"MBXGPUFP32DefectCorrection") && !flag(input,"MBXGPUHylleraasEnergy"))
       {
-        if (cache && flag(input,"MBXReuseStateEnergy") && allowWarmStart(system)) enable({"MBXGPUInductionWarmStart"});
+        if (cache && flag(input,"MBXReuseStateEnergy") && d.tightDipoleTolerance) enable({"MBXGPUInductionWarmStart"});
         const bool positivePoll =
             input.contains("MBXGPUInductionPollInterval") &&
             (!input.at("MBXGPUInductionPollInterval").is_number_integer() ||
@@ -417,7 +355,7 @@ struct MBXPlan
         // As for rigid water: only a fresh run with a known tight dipole tolerance opts in. Strict selects
         // the dedicated device route, not a tolerance-dependent initial iterate. A continuation inherits the
         // archived choice instead of a new automatic request (see MBXRestart).
-        if (cache && !binaryRestart && flag(input,"MBXReuseStateEnergy") && allowWarmStart(system))
+        if (cache && !binaryRestart && flag(input,"MBXReuseStateEnergy") && d.tightDipoleTolerance)
           enable({"MBXGPUInductionWarmStart"});
         if (!restorePCGSchedule && !polling && !flag(input,"MBXGPUInductionBatchedChecks"))
           enable({"MBXGPUInductionDeviceConvergence"});
@@ -442,7 +380,7 @@ struct MBXPlan
       // Only the dispersion delta is selected for new rigid-framework water runs.
       // Keep archived choices on restart. Tensor and cell-list reuse remain opt-in.
       if (!strict && !tune && !binaryRestart && !flexible && !input.contains("MBXFrameworkTopology") &&
-          MBXEngine::supportsGPUDispersionBase())
+          probe.dispersionBase())
         enable({"MBXGPULocalRealSpaceDispersion"});
     }
     else
@@ -468,10 +406,10 @@ struct MBXPlan
     if (!flexible && flag(input,"MBXGPUAcceptedDimerCache")) enable({"MBXDimerModelCutoff"});
     // (not with an external field, as for the options above: the input refuses the rebuilds with one, and set here
     // without the test a run with a field that asked for nothing of the kind stopped at its configuration)
-    if (rigidBulkWater && !binaryRestart && esp && !system.hasExternalField &&
+    if (rigidBulkWater && !binaryRestart && esp && !d.externalField &&
         flag(input,"MBXGPULocalRealSpaceDispersion") && !input.contains("MBXGPURigidWaterDispersionRebuilds"))
     {
-      if (MBXEngine::supportsWaterDispersionBase(system.mbx.settings, system.mbxHost()))
+      if (probe.waterDispersionBase())
         set(input, "MBXGPURigidWaterDispersionRebuilds", true);
       else
         notes.emplace_back(
@@ -493,19 +431,5 @@ struct MBXPlan
       enable({"MBXGPUWaterDimerWarps"});
       if (flag(input,"MBXGPUPackedTermResults") && flag(input,"MBXGPUWaterTrimers")) enable({"MBXGPUWaterConcurrentPIP"});
     }
-  }
-
-  // At loose residual thresholds the accepted-state guess can affect the
-  // converged energy. Only opt in automatically for a known tight solve.
-  static bool allowWarmStart(const System& system)
-  {
-    constexpr double maxResidualSquared = 1.0e-22;
-    const auto settings = nlohmann::json::parse(system.mbx.settings, nullptr, false);
-    if (!settings.is_object() || !settings.contains("MBX") || !settings.at("MBX").is_object()) return false;
-    const auto& mbx = settings.at("MBX");
-    const auto tolerance = mbx.find("dipole_tolerance");
-    if (tolerance == mbx.end() || !tolerance->is_number()) return false;
-    const double limit = tolerance->get<double>();
-    return isFiniteValue(limit) && limit > 0.0 && limit <= maxResidualSquared;
   }
 };
