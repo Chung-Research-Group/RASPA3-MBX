@@ -698,6 +698,8 @@ struct MBXPlan
       input["MBXGPUFlexibleWaterElectrostatics"] = false;
       gpu = false;
       flexibleWaterOnCPU = true;
+      // The reason stays: it is why a run that had the device is on the CPU.
+      routeWhy += " (flexible water then runs on the CPU)";
     }
     generic = !exactGPU;
     if (gpu && local && probe.reciprocalDispersion())

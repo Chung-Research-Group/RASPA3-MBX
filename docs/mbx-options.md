@@ -142,11 +142,11 @@ Run `python3 tests/mbx_autotune_replay.py /path/to/raspa3 /path/to/prepared/inpu
 
 #### What the plan left off, and why
 
-A system on the device that gets fewer switches than another one is told so. The header of the run and `output.MBXMCExecution` carry two entries, both absent for a run on the CPU:
+A system on the device that gets fewer switches than another one is told so. The header of the run and `output.MBXMCExecution` carry two entries. Both are absent for a run that selects the CPU (`MBXDevice CPU`) or finds no device:
 
 | Entry | Content |
 |---|---|
-| `MBXNoDedicatedRoute` | The reason that a system on the device runs native MBX with the eligible reciprocal terms only, for example `the framework is flexible`, `bulk water with a variable number of molecules (swap moves or a transition matrix)` or `MBX_GPU_FRAMEWORK_FIELD is not 1`. |
+| `MBXNoDedicatedRoute` | The reason that a system on the device runs native MBX with the eligible reciprocal terms only, for example `the framework is flexible`, `bulk water with a variable number of molecules (swap moves or a transition matrix)` or `MBX_GPU_FRAMEWORK_FIELD is not 1`. Flexible water has no device route other than the dedicated one: `Auto` then runs it on the CPU, and the reason ends with `(flexible water then runs on the CPU)`. |
 | `MBXSwitchesLeftOff` | For a system with a dedicated route: the switches that `Auto` would turn on for another system of the same species and did not turn on here, grouped by the requirement that did not hold, for example `not selected automatically for water in a framework`. A switch that the input sets, either way, is not listed, and neither is a switch for another species or another kind of run. |
 
 The list states what the plan selects, not what the device kernels can do: a switch listed for water in a framework has no automatic selection for that system yet.

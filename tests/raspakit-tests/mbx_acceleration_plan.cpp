@@ -556,6 +556,45 @@ TEST(mbx_acceleration_plan, a_device_that_is_asked_for_and_absent_is_an_error_an
             "bulk water with a variable number of molecules (swap moves or a transition matrix)");
 }
 
+TEST(mbx_acceleration_plan, flexible_water_without_a_dedicated_route_runs_on_the_cpu_and_says_why)
+{
+  const nlohmann::json flexible{{"MBXAcceleration", "Auto"}, {"MBXFlexibleWater", true}};
+  Descriptor water = bulk("h2o");
+  water.guestRigid = false;
+
+  // The device library declines the settings: Auto gives the device up, and the reason is kept.
+  Device declines;
+  declines.dedicated = false;
+  const Planned p = plan(flexible, water, declines);
+  EXPECT_FALSE(p.plan.gpu);
+  EXPECT_TRUE(p.plan.flexibleWaterOnCPU);
+  EXPECT_EQ(p.plan.route, "Native MBX");
+  EXPECT_EQ(p.input.at("MBXUseGPUPME"), false);
+  EXPECT_EQ(p.input.at("MBXGPUFlexibleWaterElectrostatics"), false);
+  EXPECT_EQ(p.plan.routeWhy,
+            "the device library declines these MBX settings or this cell (flexible water then runs on the CPU)");
+  EXPECT_TRUE(p.plan.leftOff.empty());
+
+  // A device that the input asks for is not given up without saying so.
+  nlohmann::json required = flexible;
+  required["MBXDevice"] = "CUDA";
+  EXPECT_THROW(plan(required, water, declines), std::invalid_argument);
+
+  // With the route, flexible water stays on the device and no reason is written.
+  const Planned onDevice = plan(flexible, water);
+  EXPECT_TRUE(onDevice.plan.gpu);
+  EXPECT_FALSE(onDevice.plan.flexibleWaterOnCPU);
+  EXPECT_TRUE(onDevice.plan.routeWhy.empty());
+
+  // Flexible water in a framework that RASPA moves: no dedicated route, so the CPU.
+  Descriptor inFlexibleHost = adsorbed("h2o");
+  inFlexibleHost.guestRigid = false;
+  inFlexibleHost.frameworkRigid = false;
+  const Planned host = plan(flexible, inFlexibleHost);
+  EXPECT_FALSE(host.plan.gpu);
+  EXPECT_EQ(host.plan.routeWhy, "the framework is flexible (flexible water then runs on the CPU)");
+}
+
 TEST(mbx_acceleration_plan, the_registry_is_well_formed)
 {
   const auto& gates = MBXPlan::gates();
