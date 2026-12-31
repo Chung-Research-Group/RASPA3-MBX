@@ -827,16 +827,17 @@ With HybridTM and `TMMCAdaptiveWalkers`, a qualified walker can lend its
 idle thread to a final window that is still exploring or refining.
 If no final window at that temperature can use a new helper, unsplit
 parent windows can receive one. Each helper samples a private copy
-with an independent random stream. After a failed crossing test, every
+with an independent random stream. In a window that has yet to find counts
+on all of its links, and after a failed crossing test, every
 other new helper starts from an adjacent window when its current
 \f$(N,\lambda)\f$ fits the target chain. At the upper wall only the
 decoupled state fits. The driver alternates sides when both neighbours
 qualify and otherwise uses the available neighbour or the target itself.
 All helpers of a failed window start at the same barrier, at which a neighbour
 is often elsewhere in its own window. The driver therefore keeps the last state
-of each adjacent window that fitted the target chain, from the start of the
-first crossing test until the target passes, and uses it when the current state
-does not fit. These states are part of the binary restart file.
+of each adjacent window that fitted the target chain, while the target explores
+and from the start of its first crossing test until it passes, and uses it when
+the current state does not fit. These states are part of the binary restart file.
 A refinement whose batch has waited longer than 40,000 cycles for new counts
 on some link has all of its walkers in one packing. Each of its helpers that
 has run for 40,000 cycles then starts again, in the same way as after a failed
@@ -1081,8 +1082,15 @@ Both pools must support the same direction of change at two successive
 checks. If each misses more of the loading than the limit above,
 the window grows within the Gurvich cap. The measured tail tells by how
 many molecules: with the flatter of its last two steps, as few as leave
-less than the limit to a further extension, and at most four. A tail that
-does not decline adds four. In a full pore each further molecule can be ten
+less than the limit to a further extension, and at most four at first. A tail
+that does not decline adds the most allowed. After an extension that proved
+too short, the next one may be twice as long as that one. A range that starts
+far too low then takes a few extensions, each of which waits for a stable
+bias at the new wall. Beyond four molecules the tail is taken to steepen as
+it did from the mean loading to the wall, which is exact for a Gaussian. For
+CFCMC of argon in MWF at 87 K the scout ended at 598 atoms, while WHAM has up
+to 616 at saturation. In steps of at most four the range had reached 628 atoms
+after 695,000 cycles. In a full pore each further molecule can be ten
 times less probable than the one before, and its insertions are accepted a
 few times in a million attempts. A molecule that is added without need
 lengthens equilibration there, and removing it again restarts the tests of
@@ -1239,8 +1247,9 @@ The first counts of a new wall can put the dense states many orders of
 magnitude too low. With HybridTM they do not overrule earlier checks with
 a stable, well-supported wall until the bias at the present wall is
 stable too: a maximum to which such a check gave a probability above
-\f$10^{-5}\f$ is kept, and one that exceeded the edge limit is not
-returned to.
+\f$10^{-5}\f$ is kept, and one that missed too much of the loading is not
+returned to. If the counts reach up to the new wall, the range also keeps
+the whole extension that such a check asked for.
 For a reversible HybridTM extension the current edge must be below
 \f$10^{-6}\f$, and both the retained edge and extrapolated omitted mass
 must be at most \f$10^{-5}\f$. The previous wall remains the lower limit.
@@ -1386,8 +1395,12 @@ The driver estimates the difficulty of each increment from the least
 mobile hop in its chain, using both directions of the pooled transition
 matrix. Its cost is the inverse square root of twice the geometric mean
 of the forward and reverse probabilities, bounded between 1 and 100.
-A hop with fewer than 32 samples on either side has unit cost. The
-preferred cut divides cumulative cost in proportion to the group counts.
+A hop with fewer than 32 samples on either side is left out. An
+increment without any measured hop gets the average cost of the measured
+increments of its window, or unit cost if there are none: the walkers of
+a wide window have often not reached it yet, which does not make it an
+easy one. The preferred cut divides cumulative cost in proportion to the
+group counts.
 The driver sorts the configurations by molecule count and λ bin, moving
 the cut as needed to keep every configuration inside its new window.
 The children share two increments. If either child would need the full
