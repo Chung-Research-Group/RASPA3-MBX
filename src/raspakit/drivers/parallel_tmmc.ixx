@@ -126,9 +126,11 @@ export std::vector<double> tmmcBETLogAreaGradient(const std::vector<double>& log
                                                   std::span<const double> logFugacityShifts, double saturationPressure,
                                                   const BETSurfaceArea& fit);
 
-/// The range grows when the loadings beyond it would change the mean loading by more than loadingLimit.
+/// The range grows when the loadings beyond it would change the mean loading by more than loadingLimit, by at most
+/// longest loadings at once.
 export std::optional<TMMCCeilingEstimate> tmmcEstimateCeiling(std::size_t lower, std::size_t floor,
-    std::size_t limit, std::span<const double> first, std::span<const double> second, double loadingLimit = 1.0e-4);
+    std::size_t limit, std::span<const double> first, std::span<const double> second, double loadingLimit = 1.0e-4,
+    std::size_t longest = 4);
 
 /// The pooled transitions of one link of the chain, in both directions.
 export struct PooledLink
@@ -613,6 +615,9 @@ export struct ParallelTMMC
   void validateFractionalOptions() const;
   void startFractionalTraces();
   void recordFractionalState(std::size_t walkerId, std::uint32_t event);
+  /// For tests: replaces every Monte Carlo move by one swap attempt of a model with known transition probabilities. It
+  /// records the attempt in the transition matrix as a move does, and returns true. Not part of a restart file.
+  std::function<bool(System&, RandomNumber&)> swapModel;
   /// Returns true for a tracked swap attempt during HybridTM exploration.
   bool performSamplingMove(System& system, RandomNumber& rng, std::size_t selectedComponent,
                            std::size_t& fractionalSystem, std::size_t block, bool production,

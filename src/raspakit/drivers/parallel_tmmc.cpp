@@ -2011,7 +2011,10 @@ void ParallelTMMC::performWalkerCycle(std::size_t walkerId, SimulationStage stag
         MC_Moves::performRandomMovePreInitialization(rng, system, system, selectedComponent, fractionalMoleculeSystem);
         break;
       case SimulationStage::Initialization:
-        MC_Moves::performRandomMoveInitialization(rng, system, system, selectedComponent, fractionalMoleculeSystem);
+        if (swapModel)
+          swapModel(system, rng);
+        else
+          MC_Moves::performRandomMoveInitialization(rng, system, system, selectedComponent, fractionalMoleculeSystem);
         break;
       case SimulationStage::Equilibration:
       {
@@ -2501,14 +2504,30 @@ std::vector<double> windowCosts(std::span<const System> walkers, std::size_t lo,
     }
   }
 
-  std::vector<double> cost(hi - lo, 1.0);
+  std::vector<double> cost(hi - lo, 0.0);
   for (std::size_t i = 0; i < links.size(); ++i)
   {
     const auto& link = links[i];
     if (std::min(link.forward, link.reverse) < 32.0) continue;
     const double overlap = 2.0 * std::sqrt((link.up / link.forward) * (link.down / link.reverse));
-    cost[i / bins] = std::max(cost[i / bins], 1.0 / std::sqrt(std::max(overlap, 1.e-4)));
+    cost[i / bins] = std::max({cost[i / bins], 1.0, 1.0 / std::sqrt(std::max(overlap, 1.e-4))});
   }
+  // An increment that was not sampled costs as much as the measured ones on average. It had the cost of a free one,
+  // the lowest there is, although it is often unsampled because the walkers have yet to get there. The measured part
+  // then took every cut, and the rest stayed a single window. For CBMC of argon in MWF at 87 K a measured increment
+  // costs about 36, and four splits of 0 to 311 atoms left the part from 25 on a single window. After 385,000 cycles
+  // it had no counts above 192 atoms, while 17 of the 18 other windows had passed.
+  double sum = 0.0;
+  std::size_t measured = 0uz;
+  for (const auto x : cost)
+    if (x > 0.0)
+    {
+      sum += x;
+      ++measured;
+    }
+  const double typical = measured ? sum / static_cast<double>(measured) : 1.0;
+  for (auto& x : cost)
+    if (!(x > 0.0)) x = typical;
   std::partial_sum(cost.begin(), cost.end(), cost.begin());
   return cost;
 }
@@ -3205,9 +3224,23 @@ std::pair<double, double> meanAndCeiling(const std::vector<double>& logPi, doubl
 }
 }  // namespace
 
-// A range is extended by at most this number of loadings at once. Each change restarts the tests of the last windows,
+// A range is extended by at most this number of loadings at first. Each change restarts the tests of the last windows,
 // and the next check can add more.
 constexpr std::size_t ceilingExtension = 4uz;
+
+// The most loadings that the next extension may add. An extension that proved too short is followed by one of at most
+// twice its length, so that a range that starts far too low takes a few extensions and not dozens: each of them waits
+// until the bias of the new last window is stable. For CFCMC of argon in MWF at 87 K the scout ended at 598 atoms,
+// while WHAM has up to 616 at P0. The range grew ten times by at most four, every 55,000 to 110,000 cycles, and was at
+// 628 atoms after 695,000 cycles. The measured tail decides how much of this is used, see ceilingGrowth.
+static std::size_t longestExtension(const nlohmann::json& stats)
+{
+  const auto updates = stats.find("ceilingUpdates");
+  if (updates == stats.end() || updates->empty()) return ceilingExtension;
+  const auto previous = updates->back().at("previous").get<std::size_t>();
+  const auto maximum = updates->back().at("maximum").get<std::size_t>();
+  return maximum > previous ? std::max(ceilingExtension, 2uz * (maximum - previous)) : ceilingExtension;
+}
 
 // The relative change of the mean loading when the range is extended once, by ceilingExtension loadings. On a stable
 // part of the isotherm every further loading is less probable by the factor of the last step. The flatter of the last
@@ -3252,15 +3285,23 @@ static bool missesLoading(double missing, double error, double limit) { return m
 // further extension would change the loading by less than the limit, with the same tail. Always adding the most is
 // too much for a full pore, where each loading costs a factor of ten and its insertions are accepted a few times in a
 // million trials: argon in FAU went from 132 to 136 atoms and had to come back to 134.
-static std::size_t ceilingGrowth(double edge, double slope, double upper, double mean, double limit)
+// Beyond the length of a first extension the tail is taken to steepen as it did from the mean loading to the top, which
+// is exact for a Gaussian. With one ratio for all loadings a long extension overshoots: a model with a Gaussian that
+// needs 188 molecules went from 178 to 210, and took 150,000 cycles to come back.
+static std::size_t ceilingGrowth(double edge, double slope, double upper, double mean, double limit,
+                                 std::size_t longest)
 {
-  if (!(slope < 0.0)) return ceilingExtension;
-  for (std::size_t steps = 1uz; steps < ceilingExtension; ++steps)
+  if (!(slope < 0.0)) return longest;
+  const double steepening = upper > mean ? slope / (upper - mean) : 0.0;
+  for (std::size_t steps = 1uz; steps < longest; ++steps)
   {
     const double added = static_cast<double>(steps);
-    if (!(missingLoading(edge * std::exp(added * slope), slope, upper + added, mean) > limit)) return steps;
+    const bool further = steps > ceilingExtension;
+    const double step = slope + (further ? added * steepening : 0.0);
+    const double decline = added * slope + (further ? 0.5 * added * (added + 1.0) * steepening : 0.0);
+    if (!(missingLoading(edge * std::exp(decline), step, upper + added, mean) > limit)) return steps;
   }
-  return ceilingExtension;
+  return longest;
 }
 
 // The ceiling decision is made at the largest requested fugacity. Ratios
@@ -3268,7 +3309,8 @@ static std::size_t ceilingGrowth(double edge, double slope, double upper, double
 // the probability at its upper edge, which is conservative for a contraction.
 template <std::size_t lanes>
 static std::optional<TMMCCeilingEstimate> estimateCeiling(std::size_t lower, std::size_t floor, std::size_t limit,
-    const std::array<std::span<const double>, lanes>& slopes, double contractionLimit, double loadingLimit)
+    const std::array<std::span<const double>, lanes>& slopes, double contractionLimit, double loadingLimit,
+    std::size_t longest = ceilingExtension)
 {
   static_assert(lanes == 1 || lanes == 2);
   const auto size = slopes.front().size();
@@ -3307,7 +3349,7 @@ static std::optional<TMMCCeilingEstimate> estimateCeiling(std::size_t lower, std
   {
     result.contractionStop = "growth";
     result.proposal +=
-        std::min(ceilingGrowth(result.boundaryProbability, flattest, end, mean, loadingLimit), limit - upper);
+        std::min(ceilingGrowth(result.boundaryProbability, flattest, end, mean, loadingLimit, longest), limit - upper);
     return result;
   }
 
@@ -3391,9 +3433,10 @@ std::vector<TMMCPressureBand> tmmcPressureBands(std::span<const double> pressure
 
 std::optional<TMMCCeilingEstimate> tmmcEstimateCeiling(std::size_t lower, std::size_t floor, std::size_t limit,
                                                        std::span<const double> first, std::span<const double> second,
-                                                       double loadingLimit)
+                                                       double loadingLimit, std::size_t longest)
 {
-  return estimateCeiling(lower, floor, limit, std::array{first, second}, 0.5 * maxBoundaryProbability, loadingLimit);
+  return estimateCeiling(lower, floor, limit, std::array{first, second}, 0.5 * maxBoundaryProbability, loadingLimit,
+                         longest);
 }
 
 void ParallelTMMC::prepareCeiling(const System& system)
@@ -4895,8 +4938,9 @@ static bool blockedHopPending(const nlohmann::json& stats, std::size_t cycle)
 }
 
 // The lowest ceiling that agrees with the earlier checks. A ceiling whose stable, well-supported bias gave it a clear
-// probability must be kept, and one that missed too much of the loading must be exceeded.
-static std::size_t lowestMeasuredCeiling(const nlohmann::json& checks, double loadingLimit)
+// probability must be kept, and one that missed too much of the loading must be exceeded. With 'proposed' that is by as
+// much as the check asked for.
+static std::size_t lowestMeasuredCeiling(const nlohmann::json& checks, double loadingLimit, bool proposed = false)
 {
   std::size_t lowest = 0uz;
   for (const auto& check : checks)
@@ -4907,6 +4951,7 @@ static std::size_t lowestMeasuredCeiling(const nlohmann::json& checks, double lo
       continue;
     const bool tooSmall = check.value("missingLoading", 0.0) > loadingLimit;
     lowest = std::max(lowest, check.value("maximum", 0uz) + (tooSmall ? 1uz : 0uz));
+    if (tooSmall && proposed) lowest = std::max(lowest, check.value("tailProposal", 0uz));
   }
   return lowest;
 }
@@ -5505,7 +5550,8 @@ void ParallelTMMC::refineCeiling(std::size_t completedCycles)
     // The end of a range that is shortened has to be this improbable.
     const double negligibleEdge = reversible ? 1.e-6 : 1.e-8;
     const auto estimate =
-        estimateCeiling(anchor, ceilingFloor, ceilingLimit, std::array{tail}, contractionLimit, loadingLimit);
+        estimateCeiling(anchor, ceilingFloor, ceilingLimit, std::array{tail}, contractionLimit, loadingLimit,
+                        longestExtension(stats));
     // The second of two checks that agree shortens the range. An end that the loading needs is not held by the floor
     // of the scouts, once the scout from full pores has run.
     // Such an end is final. The walkers at the new end come from the loadings above it, in packings that take hundreds
@@ -5563,10 +5609,14 @@ void ParallelTMMC::refineCeiling(std::size_t completedCycles)
     }
     // The first counts of a new wall can put the dense states many orders of
     // magnitude too low, because the molecules still have to rearrange. Until
-    // the bias at the wall is stable, they do not overrule earlier checks.
+    // the bias at the wall is stable, they do not overrule earlier checks. Those hold the whole extension that they
+    // asked for: with one loading of it left, the range has to grow again, and waits for a stable bias once more. In
+    // MWF the range went from 623 to 627 atoms and back to 624 within 10,000 cycles, on a probability of 1e-10 for the
+    // new top. The range had to grow to 628 atoms 45,000 cycles later.
     auto target = std::min(upper, estimate->proposal);
     if (hybridTM && !wallStable)
-      target = std::min(upper, std::max(target, lowestMeasuredCeiling(stats["ceilingSafetyChecks"], loadingLimit)));
+      target = std::min(upper,
+                        std::max(target, lowestMeasuredCeiling(stats["ceilingSafetyChecks"], loadingLimit, true)));
     const auto retained = std::span(pooled).first(target * bins);
     const auto retainedSupport = ceilingSupport(retained, bins);
     const auto retainedMass = std::min(retained.back().up, retained.back().down);
@@ -5664,7 +5714,7 @@ void ParallelTMMC::refineCeiling(std::size_t completedCycles)
 
   const double loadingLimit = missingLoadingLimit(*this);
   auto estimate = tmmcEstimateCeiling(anchor, ceilingFloor, ceilingLimit, std::span(slopes[0]).subspan(anchor),
-                                      std::span(slopes[1]).subspan(anchor), loadingLimit);
+                                      std::span(slopes[1]).subspan(anchor), loadingLimit, longestExtension(stats));
   if (!estimate)
   {
     stableCeilingChecks = 0uz;
@@ -6450,6 +6500,12 @@ std::size_t refinementWait(const WindowTravelTest& test, std::size_t cycle)
   return cycle - std::min(cycle, std::max(test.batchCycle, test.refinementStart));
 }
 
+// Whether a window has yet to find counts on all of its links. Its own walker extends them from one place. Copies of it
+// start there too, and a wide window filled from one end only: for CBMC of argon in MWF at 87 K all thirteen helpers
+// that a window of 25 to 311 atoms was given started from its walker, which came from the lower end, while the walker
+// of the window above also sampled 309 to 311 atoms.
+bool explores(const WindowTravelTest& test) { return !test.passed && !test.biasHeld && !test.refining; }
+
 struct HelperSource
 {
   std::size_t id{};
@@ -6457,15 +6513,16 @@ struct HelperSource
   bool recorded{};        ///< The state is from an earlier barrier.
 };
 
-// Seed alternate helpers from the overlap during or after a test, and in a
-// refinement that waits for counts. Prefer the upper neighbour first, then
-// alternate sides when both states fit. Use the last state of a neighbour in
-// the overlap if it is elsewhere at this barrier.
+// Seed alternate helpers from the overlap during or after a test, in a window
+// that is still exploring, and in a refinement that waits for counts. Prefer
+// the upper neighbour first, then alternate sides when both states fit. Use
+// the last state of a neighbour in the overlap if it is elsewhere at this
+// barrier.
 HelperSource helperSource(const ParallelTMMC& driver, std::size_t target, std::size_t load, std::size_t cycle)
 {
   const auto& test = driver.windowTravelTests[target];
   const bool waits = refinementWait(test, cycle) > maximumRefinementBatchCycles;
-  if (!(test.failedTests || test.biasHeld || waits) || load % 2uz) return {target};
+  if (!(test.failedTests || test.biasHeld || waits || explores(test)) || load % 2uz) return {target};
   const auto& m = driver.systems[target].tmmc;
   for (bool upper : {load % 4uz == 0uz, load % 4uz != 0uz})
   {
@@ -6479,12 +6536,13 @@ HelperSource helperSource(const ParallelTMMC& driver, std::size_t target, std::s
   return {target};
 }
 
-// The windows whose neighbours are followed: those that can take helpers from another packing, during a test and after
-// a failed one, or soon because their refinement waits for counts.
+// The windows whose neighbours are followed: those that can take helpers from another packing, while they explore,
+// during a test and after a failed one, or soon because their refinement waits for counts.
 bool needsOverlapStates(const WindowTravelTest& test, std::size_t cycle)
 {
   return !test.passed &&
-         (test.biasHeld || test.failedTests || refinementWait(test, cycle) > maximumRefinementBatchCycles / 2uz);
+         (test.biasHeld || test.failedTests || explores(test) ||
+          refinementWait(test, cycle) > maximumRefinementBatchCycles / 2uz);
 }
 }  // namespace
 
