@@ -6,6 +6,7 @@ import std;
 
 import double3;
 import finite_value;
+import frenkel_ladd_numbers;
 import json;
 import units;
 
@@ -139,28 +140,10 @@ std::string stripHashComment(std::string_view line)
 
 bool parseStrictDouble(const std::string& token, double& out)
 {
-  if (token.empty()) return false;
-  const char* begin = token.data();
-  const char* end = token.data() + token.size();
-  if (*begin == '+')
-  {
-    ++begin;
-    if (begin == end || *begin == '+' || *begin == '-') return false;
-  }
-  double val = 0.0;
-  const auto [ptr, ec] = std::from_chars(begin, end, val);
-  if (ptr != end) return false;
-  if (ec == std::errc::result_out_of_range)
-  {
-    // Subnormal/underflow rounds to +/-0.0 (finite with |val| <= 1.0); overflow yields +/-HUGE_VAL (non-finite).
-    if (!isFiniteValue(val) || std::abs(val) > 1.0) return false;
-  }
-  else if (ec != std::errc{})
-  {
-    return false;
-  }
-  if (!isFiniteValue(val)) return false;
-  out = val;
+  // (a number beyond the largest double is refused: read with std::from_chars alone it came out as zero)
+  const std::optional<double> value = parseStrictNumber(token);
+  if (!value) return false;
+  out = *value;
   return true;
 }
 

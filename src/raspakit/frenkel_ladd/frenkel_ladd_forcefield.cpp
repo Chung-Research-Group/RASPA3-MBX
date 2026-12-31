@@ -16,6 +16,7 @@ import double3;
 import double3x3;
 import finite_value;
 import frenkel_ladd_analysis;
+import frenkel_ladd_numbers;
 import int3;
 import json;
 import simulationbox;
@@ -63,25 +64,13 @@ double parseDoubleChecked(const std::string& token, std::string_view context)
   {
     throw std::invalid_argument(std::format("[FrenkelLadd]: empty floating-point token in {}", context));
   }
-  const char* begin = token.data();
-  const char* end = token.data() + token.size();
-  if (*begin == '+')
-  {
-    ++begin;
-    if (begin == end || *begin == '+' || *begin == '-')
-    {
-      throw std::invalid_argument(std::format("[FrenkelLadd]: invalid floating-point '{}' in {}", token, context));
-    }
-  }
-  double value = 0.0;
-  const auto [ptr, ec] = std::from_chars(begin, end, value);
-  const bool underflowToZero =
-      (ec == std::errc::result_out_of_range && ptr == end && isFiniteValue(value) && std::abs(value) <= 1.0);
-  if (ptr != end || (ec != std::errc{} && !underflowToZero) || !isFiniteValue(value))
+  // (a number beyond the largest double is refused: read with std::from_chars alone it came out as zero)
+  const std::optional<double> value = parseStrictNumber(token);
+  if (!value)
   {
     throw std::invalid_argument(std::format("[FrenkelLadd]: invalid floating-point '{}' in {}", token, context));
   }
-  return value;
+  return *value;
 }
 
 int parseIntChecked(const std::string& token, std::string_view context)

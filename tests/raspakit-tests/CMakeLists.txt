@@ -106,6 +106,7 @@ add_executable(unit_tests_raspakit
   dctst_window.cpp
   dctst_geometry_fixes.cpp
   frenkel_ladd.cpp
+  frenkel_ladd_numbers.cpp
   external_field.cpp
   opencl_device.cpp
   main.cpp)
