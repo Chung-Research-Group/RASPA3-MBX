@@ -671,6 +671,9 @@ void MBXSystemInput::configure(MBXInputJSON& value, System& current, const MBXRu
   execution.accelerationPlan = plan->route;
   execution.automaticOptions = plan->automatic;
   execution.planNotes = plan->notes;
+  execution.planRouteReason = plan->routeWhy;
+  execution.planLeftOff.clear();
+  for (const auto& entry : plan->leftOff) execution.planLeftOff.emplace_back(entry.why, entry.switches);
   execution.autoTune = plan->tune;
   execution.tuneSteps = plan->steps;
   execution.tuneRepeats = plan->repeats;

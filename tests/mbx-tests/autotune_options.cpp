@@ -501,3 +501,57 @@ TEST(mbx_autotune_options, cpu_continuation_drops_buffered_gpu_cbmc_trials)
   EXPECT_FALSE(saved.forceField.mbxCBMC.gpuTrialEnergies);
   EXPECT_FALSE(saved.forceField.mbxCBMC.gpuBufferedTransfers);
 }
+
+TEST(mbx_autotune_options, the_status_and_the_execution_report_carry_what_the_plan_left_off)
+{
+  TemporaryDirectory dir;
+  writeRigidWaterFixture(dir);
+  nlohmann::json sim = baseSimulationJson();
+  sim["Systems"][0]["MBXAcceleration"] = "Auto";
+  dir.write("simulation.json", sim.dump(2));
+
+  ScopedCurrentPath cwd(dir.path());
+  InputReader reader("simulation.json");
+  ASSERT_EQ(reader.systems.size(), 1u);
+  auto& sys = reader.systems.front();
+  auto& plan = sys.mbx.acceleration;
+
+  // On the CPU the plan has nothing to report: the header and the report are as they were.
+  EXPECT_TRUE(plan.planRouteReason.empty());
+  EXPECT_TRUE(plan.planLeftOff.empty());
+  const std::string plain = sys.writeMBXStatus();
+  EXPECT_EQ(plain.find("acceleration plan"), std::string::npos);
+  EXPECT_FALSE(sys.jsonMBXMCExecution().contains("MBXNoDedicatedRoute"));
+  EXPECT_FALSE(sys.jsonMBXMCExecution().contains("MBXSwitchesLeftOff"));
+
+  // A system on the device without a dedicated route: the reason follows the header.
+  plan.accelerationPlan = "Native MBX + eligible reciprocal PME";
+  plan.planRouteReason = "the framework is flexible";
+  EXPECT_EQ(sys.writeMBXStatus(), plain +
+                                      "MBX acceleration plan: Native MBX + eligible reciprocal PME\n"
+                                      "No dedicated device route for this system: the framework is flexible.\n\n");
+  EXPECT_EQ(sys.jsonMBXMCExecution().at("MBXNoDedicatedRoute"), "the framework is flexible");
+
+  // A system with a dedicated route that another system of the species gets more of.
+  plan.accelerationPlan = "Water in framework CUDA PME";
+  plan.planRouteReason.clear();
+  plan.planLeftOff = {
+      {"not selected automatically for water in a framework", {"MBXGPUInductionGraph", "MBXGPUWaterPCGFusion"}},
+      {"the caches are off (MBXCache Off)", {"MBXGPUWaterPairTensorReuse"}}};
+  EXPECT_EQ(sys.writeMBXStatus(),
+            plain +
+                "MBX acceleration plan: Water in framework CUDA PME\n"
+                "Switches of the dedicated route that the plan left off (a switch set in the input is not "
+                "listed):\n"
+                "  - not selected automatically for water in a framework:\n"
+                "      MBXGPUInductionGraph MBXGPUWaterPCGFusion\n"
+                "  - the caches are off (MBXCache Off):\n"
+                "      MBXGPUWaterPairTensorReuse\n\n");
+  const nlohmann::json report = sys.jsonMBXMCExecution();
+  EXPECT_FALSE(report.contains("MBXNoDedicatedRoute"));
+  ASSERT_EQ(report.at("MBXSwitchesLeftOff").size(), 2u);
+  EXPECT_EQ(report.at("MBXSwitchesLeftOff")[0].at("reason"), "not selected automatically for water in a framework");
+  EXPECT_EQ(report.at("MBXSwitchesLeftOff")[0].at("switches"),
+            nlohmann::json({"MBXGPUInductionGraph", "MBXGPUWaterPCGFusion"}));
+  EXPECT_EQ(report.at("MBXSwitchesLeftOff")[1].at("switches"), nlohmann::json({"MBXGPUWaterPairTensorReuse"}));
+}

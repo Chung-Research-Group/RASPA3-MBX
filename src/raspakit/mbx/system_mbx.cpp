@@ -2185,6 +2185,39 @@ RunningEnergy System::computeMBXEnergies(bool* overlap, std::span<double> mbxEne
   return result;
 }
 
+namespace
+{
+// What the acceleration plan did not select, with its reasons. Empty for a run on the CPU and for a plan that
+// selected everything it has.
+std::string writeMBXPlanReasons(const MBXMCAcceleration& plan)
+{
+  if (plan.planRouteReason.empty() && plan.planLeftOff.empty()) return {};
+  std::string text = std::format("MBX acceleration plan: {}\n", plan.accelerationPlan);
+  if (!plan.planRouteReason.empty())
+    text += std::format("No dedicated device route for this system: {}.\n", plan.planRouteReason);
+  if (!plan.planLeftOff.empty())
+  {
+    text += "Switches of the dedicated route that the plan left off (a switch set in the input is not listed):\n";
+    for (const auto& [why, switches] : plan.planLeftOff)
+    {
+      text += std::format("  - {}:\n", why);
+      std::string line = "     ";
+      for (const std::string& name : switches)
+      {
+        if (line.size() + name.size() + 1 > 110)
+        {
+          text += line + "\n";
+          line = "     ";
+        }
+        line += " " + name;
+      }
+      text += line + "\n";
+    }
+  }
+  return text + "\n";
+}
+}  // namespace
+
 std::string System::writeMBXStatus() const
 {
   if (!usesMBX()) return {};
@@ -2235,7 +2268,7 @@ std::string System::writeMBXStatus() const
                        "Induction: {}\n"
                        "{}Pressure estimator: {}\n"
                        "Current retained MBX guest energy: {: .6e} [{}]\n"
-                       "Bare-framework permanent electrostatics removed from MBX: {: .6e} [{}]\n\n",
+                       "Bare-framework permanent electrostatics removed from MBX: {: .6e} [{}]\n\n{}",
                        mbx.settingsFilePath, settingOverrides,
                        mbx.gpuFlexibleWaterElectrostatics
                            ? "CUDA (flexible-water permanent and induced energies; native CPU forces)"
@@ -2256,7 +2289,7 @@ std::string System::writeMBXStatus() const
                        mbx.flexibleWater ? "Flexible water: MB-pol one-body deformation energy included\n" : "",
                        mbxPressureEstimator() + ".", runningEnergies.mbxEnergy * Units::EnergyToKelvin,
                        Units::displayedUnitOfEnergyString, frameworkPermanentInternal * Units::EnergyToKelvin,
-                       Units::displayedUnitOfEnergyString);
+                       Units::displayedUnitOfEnergyString, writeMBXPlanReasons(mbx.acceleration));
 }
 
 nlohmann::json System::jsonMBXMCExecution() const
@@ -2361,6 +2394,13 @@ nlohmann::json System::jsonMBXMCExecution() const
     result["MBXMCInputOverrides"][intKey] = intVal;
   }
   if (!mbx.acceleration.planNotes.empty()) result["MBXPlanNotes"] = mbx.acceleration.planNotes;
+  if (!mbx.acceleration.planRouteReason.empty()) result["MBXNoDedicatedRoute"] = mbx.acceleration.planRouteReason;
+  if (!mbx.acceleration.planLeftOff.empty())
+  {
+    nlohmann::json& leftOff = result["MBXSwitchesLeftOff"] = nlohmann::json::array();
+    for (const auto& [why, switches] : mbx.acceleration.planLeftOff)
+      leftOff.push_back({{"reason", why}, {"switches", switches}});
+  }
   const auto& diagnostics = mbx.engine.statistics;
   if (const auto& sink = energyTermsLogSink; sink.numerical)
   {

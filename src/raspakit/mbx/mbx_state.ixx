@@ -69,6 +69,10 @@ export struct MBXMCAcceleration
   std::string accelerationPlan{};
   std::vector<std::string> automaticOptions{};
   std::vector<std::string> planNotes{};
+  // What the plan did not select: why a system on the device has no dedicated route, and the switches of the
+  // dedicated route that were left off, under the requirement that did not hold. Made anew when the input is read.
+  std::string planRouteReason{};
+  std::vector<std::pair<std::string, std::vector<std::string>>> planLeftOff{};
   bool autoTune{}, autoTunePressure{}, tuneWater{}, tuneCO2{}, tunePairs{}, tuneGeneric{};
   std::size_t tuneSteps{128}, tuneRepeats{2};
   double tuneMinGain{0.02};
