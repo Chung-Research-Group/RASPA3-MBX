@@ -54,8 +54,12 @@ def main():
                 raise AssertionError("The binary continuation changed the energy of the isolated minimum")
             # From these starts the last steps change the energy by less than MBX resolves, while the gradient is
             # still above the tolerance: the line search has to go by the gradient there.
-            for seed in (1, 5, 7):
-                shifted = work / f"shifted{seed}"
+            # The last start has tolerances a thousand times tighter, near the rounding of the MBX gradient along
+            # the motion of the cluster as a whole. The line search has to measure the gradient of a trial without
+            # that motion, as the step does: with it, no trial was inside the tolerances and the run stopped with
+            # "could not resolve a downhill step".
+            for seed, tighter in ((1, 1.0), (5, 1.0), (7, 1.0), (1, 1.0e-3)):
+                shifted = work / f"shifted{seed}-{tighter}"
                 shifted.mkdir()
                 for path in work.glob("*.json"):
                     shutil.copy2(path, shifted)
@@ -63,6 +67,10 @@ def main():
                 generator = random.Random(seed)
                 start["h2o"] = [[x + generator.uniform(-0.04, 0.04) for x in site] for site in start["h2o"]]
                 (shifted / "start.json").write_text(json.dumps(start))
+                card = json.loads((shifted / "simulation.json").read_text())
+                for key in ("RMSGradientTolerance", "MaxGradientTolerance"):
+                    card[key] *= tighter
+                (shifted / "simulation.json").write_text(json.dumps(card))
                 subprocess.run([str(executable)], cwd=shifted, check=True, env={**os.environ, "OMP_NUM_THREADS": "1"})
                 other = json.loads((shifted / "output/minimization.s0.json").read_text())
                 if not other["converged"] or not math.isclose(other["mbx"]["energyKcalPerMol"],

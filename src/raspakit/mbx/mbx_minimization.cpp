@@ -95,6 +95,23 @@ std::string mbxMinimizationHeader(const System& system)
                      system.mbx.minimizationGPUWaterTrimerCalls ? "CUDA MB-pol water trimer" : "native CPU");
 }
 
+namespace
+{
+// Take the components along the orthonormal 'modes' out of the gradient.
+void projectOutOfGradient(std::span<const std::vector<double>> modes, std::span<double> gradient)
+{
+  for (const std::vector<double>& mode : modes)
+  {
+    if (mode.size() != gradient.size())
+    {
+      throw std::invalid_argument("removeMBXClusterMotion: gradient and mode extents do not match");
+    }
+    const double along = std::inner_product(mode.begin(), mode.end(), gradient.begin(), 0.0);
+    for (std::size_t i = 0; i < mode.size(); ++i) gradient[i] -= along * mode[i];
+  }
+}
+}  // namespace
+
 void removeMBXClusterMotion(const System& system, const MinimizationDofLayout& layout, GeneralizedHessian& hessian,
                             std::span<double> gradient)
 {
@@ -107,15 +124,7 @@ void removeMBXClusterMotion(const System& system, const MinimizationDofLayout& l
   // step leaves a mode without curvature out only while the gradient along it is below a tenth of the tolerance.
   // Near the minimum that rounding is above it: the step followed the turns again, and the trimer of the test
   // took two thousand steps. The gradient is taken without these components (the modes are orthonormal).
-  for (const std::vector<double>& mode : modes)
-  {
-    if (mode.size() != gradient.size())
-    {
-      throw std::invalid_argument("removeMBXClusterMotion: gradient and mode extents do not match");
-    }
-    const double along = std::inner_product(mode.begin(), mode.end(), gradient.begin(), 0.0);
-    for (std::size_t i = 0; i < mode.size(); ++i) gradient[i] -= along * mode[i];
-  }
+  projectOutOfGradient(modes, gradient);
 }
 
 double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, const MinimizationOptions& options,
@@ -155,6 +164,10 @@ double applyMBXDescentStep(System& system, const MinimizationDofLayout& layout, 
       if (!isFiniteValue(candidate.energy) ||
           !std::ranges::all_of(trialGradient, [](double g) { return isFiniteValue(g); }))
         continue;
+      // The gradient of the step is that of removeMBXClusterMotion, without the motion of an isolated cluster as a
+      // whole. The gradient of the trial is measured in the same way, with the modes of its own geometry: with
+      // the rounding of MBX along them left in, a trial inside the tolerances was not seen to be.
+      if (system.mbx.minimizationCluster) projectOutOfGradient(rigidBodyModes(trial, layout), trialGradient);
       const bool downhill =
           candidate.energy < energy - resolution && candidate.energy <= energy + 1.0e-4 * alpha * slope;
       // Near a minimum a step can change the energy by less than MBX resolves, and the sign of the change is then
